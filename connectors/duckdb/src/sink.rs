@@ -117,6 +117,21 @@ impl DuckDb {
         Ok(())
     }
 
+    /// The target has no rows, is nothing more than its columns, and the staged table has the same
+    /// ones in the same order.
+    fn can_take_place(&mut self, load: &Apply) -> Result<bool> {
+        let same = |a: &Column, b: &Column| {
+            (&a.name, &a.duck, &a.comment) == (&b.name, &b.duck, &b.comment)
+        };
+        let (now, staged) = (self.columns(&load.target)?, self.columns(&load.staged)?);
+        if now.len() != staged.len() || !now.iter().zip(&staged).all(|(a, b)| same(a, b)) {
+            return Ok(false);
+        }
+        let any =
+            format!("SELECT CAST(count(*) AS VARCHAR) FROM (FROM {} LIMIT 1)", load.target.sql());
+        Ok(self.count(&any, &[])? == 0 && self.can_swap(&load.target)?)
+    }
+
     fn mark_numeric(&mut self, table: &Table, column: &str) -> Result<()> {
         let sql = format!(
             "COMMENT ON COLUMN {}.{} IS {}",
@@ -282,8 +297,13 @@ impl Dialect for DuckDb {
         Ok(())
     }
 
+    /// An empty target takes the staged table instead of a copy of its rows. Its state, the count of
+    /// its rows and the receipts are part of the same transaction either way.
     fn append(&mut self, load: &Apply) -> Result<()> {
         self.refuse_lossy(load)?;
+        if self.can_take_place(load)? {
+            return self.swap(&load.staged, &load.target);
+        }
         self.execute(&load.insert(), &[])
     }
 

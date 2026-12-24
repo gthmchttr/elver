@@ -445,6 +445,43 @@ fn views_keys_and_foreign_keys_survive_a_replace() {
     assert_eq!(query(&to, &format!("{text} parent")), ["1 | merged"]);
 }
 
+/// The first append may put the staged table in the place of an empty target.
+#[test]
+fn an_append_to_an_empty_table_keeps_what_the_user_made() {
+    let files = Files::new();
+    let to = files.db(
+        "to.db",
+        "CREATE TABLE plain (id BIGINT, v VARCHAR); CREATE VIEW seen AS SELECT v FROM plain;
+         CREATE TABLE keyed (id BIGINT PRIMARY KEY, v VARCHAR DEFAULT 'd');
+         CREATE TABLE turned (v VARCHAR, id BIGINT);
+         CREATE TABLE wider (id BIGINT, v VARCHAR, note INTEGER)",
+    );
+    let row = |id, v| vec![Cell::Int(id), Cell::text(v)];
+    let columns = [("id", T::Int64), ("v", T::Text)];
+    let kinds = |name: &str| {
+        query(&to, &format!(
+            "SELECT concat_ws(' ', column_index, column_name, data_type, is_nullable, column_default) \
+             FROM duckdb_columns() WHERE table_name = '{name}'"
+        ))
+    };
+    for name in ["plain", "keyed", "turned", "wider"] {
+        let before = kinds(name);
+        // The key is never null in the load, but the user's column allows it.
+        let table = TableDef::new(name, &columns, &["id"]);
+        put(&files, &to, &table, WriteMode::Append, None, &[row(1, "a"), row(2, "b")]).unwrap();
+        assert_eq!(kinds(name), before);
+        put(&files, &to, &table, WriteMode::Append, None, &[row(3, "c")]).unwrap();
+        let all = format!("SELECT CAST(id AS VARCHAR), v FROM {name}");
+        assert_eq!(query(&to, &all), ["1 | a", "2 | b", "3 | c"], "{name}");
+    }
+    assert_eq!(query(&to, "SELECT v FROM seen"), ["a", "b", "c"]);
+    let left = "SELECT table_name FROM duckdb_tables() WHERE starts_with(table_name, '_elver')";
+    assert!(query(&to, left).is_empty());
+    let twice = TableDef::new("keyed", &columns, &["id"]);
+    let refused = put(&files, &to, &twice, WriteMode::Append, None, &[row(3, "again")]);
+    assert_eq!(refused.unwrap_err().class, ErrorClass::BadData);
+}
+
 #[test]
 fn a_users_own_column_and_types_survive() {
     let files = Files::new();
