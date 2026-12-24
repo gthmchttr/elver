@@ -149,4 +149,4 @@ cargo build --release --locked
 ELVER_TEST_POSTGRES=postgres://postgres@127.0.0.1:5432 cargo test --locked
 ```
 
-The build needs a C compiler, for the cryptography library. The tests need a server of any supported version and a superuser; each test makes its own database and removes it. The server needs `wal_level=logical`, `max_connections=300`, `max_wal_senders=60` and `max_replication_slots=60`. `ELVER_KILL_ROUNDS` sets how often the pipeline of the change tests is killed.
+The build needs a C compiler, for the cryptography library. The tests need a server of any supported version and a superuser; each test makes its own database and removes it. One test crashes a server; it only runs if `ELVER_TEST_POSTGRES_CRASH` names another server, without a password, that may be crashed. The server needs `wal_level=logical`, `max_connections=300`, `max_wal_senders=60` and `max_replication_slots=60`. `ELVER_KILL_ROUNDS` sets how often the pipeline of the change tests is killed.

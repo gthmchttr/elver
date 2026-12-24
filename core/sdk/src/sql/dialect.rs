@@ -142,6 +142,22 @@ pub trait Dialect: Send + 'static {
 
     // Applying a load. All of these run inside the transaction.
 
+    /// How many rows are in this stage, if the database said so while they were written, and reading
+    /// the table again would be expensive. `None` has them counted with a query, which is always
+    /// right. Not asked for a merge.
+    ///
+    /// An answer replaces proof that the rows are there, so it must be as good. Give one only if
+    /// - it adds up what the database itself reported to each writer after its rows were committed;
+    /// - every writer opened for this table since [`create_stage`](Self::create_stage) has finished:
+    ///   one that failed or was given up may still have left rows;
+    /// - the lock was held all the time since then by the connection that will commit, so neither
+    ///   the server nor this process can have restarted. A crash empties unlogged tables.
+    ///
+    /// [`append`](Self::append) must then check that it moved as many, unless it moves the table.
+    fn staged(&mut self, _stage: &Stage) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// Can this load go straight into its target? Say yes only if [`writer`](Self::writer) can then
     /// add rows to the transaction open on this connection. Asked for appends that need no schema
     /// change and commit alone. Nothing else uses the connection until the commit.

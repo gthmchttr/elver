@@ -16,6 +16,10 @@ const PREFIX: &str = "elver-connector-";
 /// Names a directory with connectors.
 pub const VARIABLE: &str = "ELVER_CONNECTORS";
 
+/// Shared by every thread that still passes on what a connector logs.
+#[derive(Default)]
+struct Logs(Arc<()>);
+
 #[derive(Clone)]
 pub struct Connectors {
     /// Next to this program.
@@ -26,8 +30,7 @@ pub struct Connectors {
     pub home: PathBuf,
     pub scrub: Scrub,
     ui: Arc<Ui>,
-    /// Shared by every thread that still passes on what a connector logs.
-    logs: Arc<()>,
+    logs: Arc<Logs>,
 }
 
 impl Connectors {
@@ -113,7 +116,7 @@ impl Connectors {
         let (log, theirs) = std::io::pipe()?;
         command.current_dir(&self.home).stderr(theirs);
         let (ui, scrub, name) = (self.ui.clone(), self.scrub.clone(), name.to_owned());
-        let running = self.logs.clone();
+        let running = self.logs.0.clone();
         std::thread::spawn(move || {
             let mut log = BufReader::new(log);
             let mut line = vec![];
@@ -127,10 +130,14 @@ impl Connectors {
         Ok(command)
     }
 
+    fn logging(&self) -> bool {
+        Arc::strong_count(&self.logs.0) > 1
+    }
+
     /// Gives the last words of connectors that have ended a moment to be shown.
     pub fn last_words(&self) {
         let until = Instant::now() + Duration::from_millis(200);
-        while Arc::strong_count(&self.logs) > 1 && Instant::now() < until {
+        while self.logging() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -224,5 +231,22 @@ impl Connector {
     pub fn stop(self) {
         let _ = self.inner.send(Request::Cancel);
         self.inner.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise every command would wait for nothing before it ends.
+    #[test]
+    fn only_a_connector_that_may_still_log_is_waited_for() {
+        let connectors = Connectors::new(Arc::new(Ui::new()));
+        let clone = connectors.clone();
+        assert!(!connectors.logging());
+        let thread = clone.logs.0.clone();
+        assert!(connectors.logging());
+        drop(thread);
+        assert!(!connectors.logging());
     }
 }

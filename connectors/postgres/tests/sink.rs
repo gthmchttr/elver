@@ -50,9 +50,13 @@ fn stage(
         dedup_cursor: None,
     };
     sink.call(Request::Prepare { streams: vec![load] })?;
+    write_lanes(sink, table, lanes, 0)
+}
+
+fn write_lanes(sink: &Client, table: &TableDef, lanes: &[&[Row]], first: u32) -> Result<()> {
     let sockets = Lanes::new();
     let mut waiting = vec![];
-    for (partition, rows) in (0..).zip(lanes) {
+    for (partition, rows) in (first..).zip(lanes) {
         let lane = sockets.next();
         sink.call(Request::BindLane { lane: lane.clone() })?;
         let slot = Slot { stream: 0, partition, chunk: 0 };
@@ -368,6 +372,218 @@ fn staging_is_unlogged_where_a_crash_does_not_need_it() {
     }
 }
 
+/// A server that a test may crash: every connection to it ends, and unlogged tables are emptied.
+fn crash(url: &str) {
+    let client = || postgres::Client::connect(url, postgres::NoTls);
+    // The shell's parent is the server process of this connection, and losing one restarts all.
+    let kill = "COPY (SELECT) TO PROGRAM 'kill -9 $PPID'";
+    assert!(client().unwrap().batch_execute(kill).is_err());
+    let up = |_: &i32| client().is_ok_and(|mut c| c.batch_execute("SELECT 1").is_ok());
+    assert!((0..600).any(|i| {
+        std::thread::sleep(Duration::from_millis(50));
+        up(&i)
+    }));
+}
+
+/// Like a pooler that hides from its client that the server restarted. Only for logins without a
+/// password.
+fn hide_restarts(address: String) -> u16 {
+    fn login(address: &str, startup: &[u8]) -> Option<TcpStream> {
+        let mut server = TcpStream::connect(address).ok()?;
+        server.write_all(startup).ok()?;
+        Some(server)
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, address) = (client.unwrap(), address.clone());
+            std::thread::spawn(move || -> Option<()> {
+                let mut startup = vec![0; 4];
+                client.read_exact(&mut startup).ok()?;
+                let length = u32::from_be_bytes(startup[..].try_into().unwrap()) as usize;
+                startup.resize(length, 0);
+                client.read_exact(&mut startup[4..]).ok()?;
+                let mut server = login(&address, &startup)?;
+                client.set_nonblocking(true).unwrap();
+                let mut buffer = vec![0; 1 << 16];
+                loop {
+                    server.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+                    match server.read(&mut buffer) {
+                        Ok(n) if n > 0 => {
+                            client.set_nonblocking(false).unwrap();
+                            client.write_all(&buffer[..n]).ok()?;
+                            client.set_nonblocking(true).unwrap();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        _ => {
+                            // The server died. Log in again, and keep its greeting.
+                            server = loop {
+                                std::thread::sleep(Duration::from_millis(50));
+                                let Some(mut s) = login(&address, &startup) else { continue };
+                                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                                let mut greeting = vec![];
+                                while !greeting.ends_with(b"Z\0\0\0\x05I") {
+                                    match s.read(&mut buffer) {
+                                        Ok(n) if n > 0 => greeting.extend(&buffer[..n]),
+                                        _ => break,
+                                    }
+                                }
+                                if greeting.ends_with(b"Z\0\0\0\x05I") {
+                                    break s;
+                                }
+                            };
+                        }
+                    }
+                    match client.read(&mut buffer) {
+                        Ok(0) => return None,
+                        Ok(n) => drop(server.write_all(&buffer[..n])),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => return None,
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Rows were staged, and then the server crashed. Nothing that was counted before may be trusted.
+#[test]
+fn a_server_crash_between_staging_and_commit_is_noticed() {
+    let Ok(server) = std::env::var("ELVER_TEST_POSTGRES_CRASH") else {
+        println!("skipped: ELVER_TEST_POSTGRES_CRASH names no server that may crash");
+        return;
+    };
+    let url = format!("{server}/postgres");
+    let run = |sql: &str| {
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        client.batch_execute(sql).unwrap();
+    };
+    let count = || -> i64 {
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        client.query_one("SELECT count(*) FROM t", &[]).unwrap().get(0)
+    };
+    let address = server.rsplit(['@', '/']).next().unwrap().to_string();
+    let hidden = json!({ "url": url, "host": "127.0.0.1", "port": hide_restarts(address), "sslmode": "disable" });
+    let (table, rows) = numbers("t", 0..100);
+    // Of this type rows are staged in an unlogged table, and moved. An empty table of the usual
+    // types is replaced by the staging table.
+    for (config, ty) in [
+        (json!({ "url": url }), "varchar(100)"),
+        (json!({ "url": url }), "text"),
+        (hidden.clone(), "varchar(100)"),
+        (hidden, "text"),
+    ] {
+        run(&format!("DROP TABLE IF EXISTS t, _etl_commits; CREATE TABLE t (id int8, v {ty})"));
+        let sink = connector(Role::Sink, &config);
+        lock(&sink, &[stream("t")], "r").unwrap();
+        stage(&sink, &table, &[&rows], WriteMode::Append, vec![]).unwrap();
+        crash(&url);
+        let e = commit(&sink, 100).unwrap_err();
+        assert_ne!(e.class, ErrorClass::CommitUnknown, "{e}");
+        assert_eq!(count(), 0, "{e}");
+        // The same process goes on with a new connection, and the old numbers must be gone.
+        lock(&sink, &[stream("t")], "r").unwrap();
+        assert!(lookup(&sink, "r", 0).unwrap().is_none());
+        let load = StreamLoad {
+            schema: table.schema.clone(),
+            mode: WriteMode::Append,
+            key: vec![],
+            changes: false,
+            alter: vec![],
+            dedup_cursor: None,
+        };
+        sink.call(Request::Prepare { streams: vec![load] }).unwrap();
+        let e = commit(&sink, 100).unwrap_err();
+        assert!(e.message.contains("refusing to commit"), "{e}");
+        assert_eq!(count(), 0);
+        drop(sink);
+        put(&config, &table, &[&rows], WriteMode::Append, "r2").unwrap();
+        assert_eq!(count(), 100);
+    }
+}
+
+/// The server took the rows of a lane, but its answer was lost, so the lane is tried again. (The
+/// SDK takes every partition only once, so this one has another number.)
+#[test]
+fn a_lane_that_was_repeated_never_counts_twice() {
+    for (ty, mode) in [
+        ("text", WriteMode::Append),
+        ("varchar(100)", WriteMode::Append),
+        ("text", WriteMode::Replace),
+    ] {
+        let db = Database::new();
+        db.run(&format!("CREATE TABLE t (id int8, v {ty})"));
+        let proxy = Proxy::start(Cut::AfterCopy);
+        let config = json!({ "url": db.url(), "host": "127.0.0.1", "port": proxy.port, "sslmode": "disable" });
+        let (table, rows) = numbers("t", 0..100);
+        let sink = connector(Role::Sink, &config);
+        lock(&sink, &[stream("t")], "r").unwrap();
+        proxy.cut.store(true, Relaxed);
+        stage(&sink, &table, &[&rows], mode, vec![]).unwrap_err();
+        proxy.cut.store(false, Relaxed);
+        write_lanes(&sink, &table, &[&rows], 1).unwrap();
+        let e = commit(&sink, 100).unwrap_err();
+        assert!(e.message.contains("refusing to commit"), "{e}");
+        assert_eq!(db.value("SELECT count(*)::text FROM t").unwrap(), "0");
+    }
+}
+
+#[test]
+fn a_wrong_number_of_rows_is_refused() {
+    for (ty, mode) in [
+        ("text", WriteMode::Append),
+        ("varchar(100)", WriteMode::Append),
+        ("text", WriteMode::Replace),
+        ("varchar(100)", WriteMode::Replace),
+        ("text", WriteMode::Merge),
+    ] {
+        for claimed in [199, 201] {
+            let db = Database::new();
+            db.run(&format!(
+                "CREATE TABLE t (id int8, v {ty}); INSERT INTO t SELECT -1 WHERE 'text' <> '{ty}'"
+            ));
+            let before = db.value("SELECT count(*)::text FROM t");
+            let (table, rows) = numbers("t", 0..200);
+            let sink = connector(Role::Sink, &db.settings());
+            lock(&sink, &[stream("t")], "r").unwrap();
+            stage(&sink, &table, &[&rows[..50], &rows[50..]], mode, vec![]).unwrap();
+            let e = commit(&sink, claimed).unwrap_err();
+            assert!(e.message.contains("refusing to commit"), "{e}");
+            assert_eq!(db.value("SELECT count(*)::text FROM t"), before);
+        }
+    }
+}
+
+/// Someone emptied the staging table before its rows were moved. A trigger may do the same to the
+/// rows on their way, and that is its good right.
+#[test]
+fn rows_that_vanish_from_staging_are_missed_but_not_those_a_trigger_drops() {
+    for tampered in [true, false] {
+        let db = Database::new();
+        db.run(
+            "CREATE TABLE t (id int8, v varchar(100)); \
+             CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS \
+             'BEGIN IF new.id < 30 THEN RETURN NULL; END IF; RETURN new; END'; \
+             CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+        );
+        let (table, rows) = numbers("t", 0..100);
+        let sink = connector(Role::Sink, &db.settings());
+        lock(&sink, &[stream("t")], "r").unwrap();
+        stage(&sink, &table, &[&rows], WriteMode::Append, vec![]).unwrap();
+        if tampered {
+            let name = "SELECT relname::text FROM pg_class WHERE relname LIKE '\\_elver\\_stage%'";
+            db.run(&format!("DELETE FROM {} WHERE id = 50", db.value(name).unwrap()));
+            let e = commit(&sink, 100).unwrap_err();
+            assert!(e.message.contains("100 rows were staged, 99 are there"), "{e}");
+        } else {
+            commit(&sink, 100).unwrap();
+            assert_eq!(db.value("SELECT count(*)::text FROM t").unwrap(), "70");
+        }
+    }
+}
+
 /// Passes bytes on, until told to cut the connection right after it passed on a `COMMIT`, which it
 /// can also hold back from the server or answer never.
 struct Proxy {
@@ -379,6 +595,8 @@ struct Proxy {
 enum Cut {
     BeforeTheServerSeesIt,
     AfterTheServerSeesIt,
+    /// Not at a `COMMIT`, but when the server says that it took the rows of a `COPY`.
+    AfterCopy,
 }
 
 impl Proxy {
@@ -393,8 +611,16 @@ impl Proxy {
                 let client = client.unwrap();
                 let server = TcpStream::connect(&address).unwrap();
                 let (mut c, mut s) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                let cut = armed.clone();
                 std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut s, &mut c);
+                    let mut buffer = [0; 65536];
+                    while let Ok(n) = s.read(&mut buffer) {
+                        let copied = buffer[..n].windows(5).any(|w| w == b"COPY ");
+                        let lose = copied && matches!(kind, Cut::AfterCopy) && cut.load(Relaxed);
+                        if n == 0 || lose || c.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
+                    }
                     let _ = c.shutdown(std::net::Shutdown::Both);
                 });
                 let armed = armed.clone();
@@ -409,7 +635,7 @@ fn pump(mut client: TcpStream, mut server: TcpStream, armed: &AtomicBool, kind: 
     let mut buffer = [0; 65536];
     while let Ok(n) = client.read(&mut buffer) {
         let commit = buffer[..n].windows(7).any(|w| w == b"COMMIT\0");
-        if commit && armed.load(Relaxed) {
+        if commit && armed.load(Relaxed) && !matches!(kind, Cut::AfterCopy) {
             if let Cut::AfterTheServerSeesIt = kind {
                 let _ = server.write_all(&buffer[..n]);
             }

@@ -10,6 +10,7 @@ use elver_sdk::cancel::HookGuard;
 use elver_sdk::protocol::{ColumnType, Field, Schema, SchemaChange, Slot, StreamId, StreamLoad};
 use elver_sdk::sql::{quote, Apply, Dialect, SqlTarget, Stage, Table};
 use elver_sdk::{Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,7 @@ impl Sink for PostgresSink {
             targets: vec![],
             direct: Mutex::new(None),
             created: vec![],
+            tallies: HashMap::new(),
             _guard: cancel.on_cancel(move || canceller.cancel()),
         };
         Ok(Box::new(SqlTarget::open(db, pipeline, streams, run_id)?))
@@ -62,6 +64,26 @@ struct Shared {
     copying: bool,
 }
 
+/// What the server said about the rows of one staging table. Every table has its own, so a lane
+/// that outlives its table cannot add to the next one of that name.
+#[derive(Default)]
+struct Tally {
+    rows: u64,
+    /// Lanes that have not finished. One that failed stays here, because its rows may be there.
+    open: u32,
+}
+
+impl Tally {
+    fn finish(&mut self, rows: u64) {
+        self.rows += rows;
+        self.open -= 1;
+    }
+
+    fn rows(&self) -> Option<u64> {
+        (self.open == 0).then_some(self.rows)
+    }
+}
+
 struct Db {
     shared: Arc<Mutex<Shared>>,
     /// For the connections of lanes, to the very same server.
@@ -73,6 +95,9 @@ struct Db {
     direct: Mutex<Option<Direct>>,
     /// Staging tables made by this process, by the number that stays when they are renamed.
     created: Vec<u32>,
+    /// For the staging tables made over this very connection. Whatever restarts the server ends the
+    /// connection too, and these with it.
+    tallies: HashMap<Table, Arc<Mutex<Tally>>>,
     _guard: HookGuard,
 }
 
@@ -113,6 +138,11 @@ impl Db {
 
     fn find(&self, table: &Table) -> Result<Relation> {
         catalog::find(&mut self.shared()?.connection, table)
+    }
+
+    fn tally(&self, table: &Table) -> Result<Option<u64>> {
+        let Some(tally) = self.tallies.get(table) else { return Ok(None) };
+        Ok(tally.lock().map_err(|_| poisoned())?.rows())
     }
 
     /// Decides how to append to the only target of this load.
@@ -291,6 +321,10 @@ impl Dialect for Db {
         };
         let names = column_list(stage.schema.fields.iter().map(|f| &*f.name));
         let copy = format!("COPY {} ({names}) FROM STDIN (FORMAT binary)", stage.table.sql());
+        let tally = self.tallies.get(&stage.table).cloned();
+        if let Some(tally) = &tally {
+            tally.lock().map_err(|_| poisoned())?.open += 1;
+        }
         let (to, guard) = if stage.direct {
             self.start_direct(&copy)?;
             (To::Shared(self.shared.clone()), None)
@@ -308,6 +342,7 @@ impl Dialect for Db {
             buffer: vec![],
             rows: 0,
             cancel: cancel.clone(),
+            tally,
             _guard: guard,
         }))
     }
@@ -378,6 +413,7 @@ impl Dialect for Db {
         self.execute(&format!("CREATE {kind}TABLE {table} ({columns}){options}"), &[])?;
         let oid = self.find(&stage.table)?.oid;
         self.created.push(oid);
+        self.tallies.insert(stage.table.clone(), Arc::default());
         Ok(())
     }
 
@@ -432,6 +468,13 @@ impl Dialect for Db {
         shared.connection.end_copy()
     }
 
+    /// The first query to read a row after its transaction ended notes that in the row. With
+    /// checksums, the default from version 18 on, this writes the whole table to the log again.
+    /// [`commit`](Self::commit) proves that the lock was never lost.
+    fn staged(&mut self, stage: &Stage) -> Result<Option<u64>> {
+        self.tally(&stage.table)
+    }
+
     fn append(&mut self, load: &Apply) -> Result<()> {
         // Nobody sees the target change, because the first query of this transaction that uses it
         // is this one, and swapping locks it.
@@ -444,7 +487,20 @@ impl Dialect for Db {
             }
         }
         let (load, relation) = self.guard(load)?;
-        self.execute(&overriding(&load, &relation, load.insert()), &[])
+        let insert = overriding(&load, &relation, load.insert());
+        let (_, done) = self.shared()?.connection.run(&insert, &[])?;
+        let Some(staged) = self.tally(&load.staged)? else { return Ok(()) };
+        if done == format!("INSERT 0 {staged}") {
+            return Ok(());
+        }
+        // Either rows are missing, or a trigger of the target left some out, which it may.
+        let count = format!("SELECT count(*)::text FROM {}", load.staged.sql());
+        let found = self.one(&count, &[])?.unwrap_or_default();
+        if found == staged.to_string() {
+            return Ok(());
+        }
+        let why = format!("refusing to commit: {staged} rows were staged, {found} are there");
+        Err(Error::fatal(why))
     }
 
     fn merge(&mut self, load: &Apply) -> Result<()> {
@@ -606,6 +662,7 @@ struct Lane {
     jsonb: Vec<bool>,
     buffer: Vec<u8>,
     rows: u64,
+    tally: Option<Arc<Mutex<Tally>>>,
     cancel: Cancel,
     _guard: Option<HookGuard>,
 }
@@ -641,7 +698,26 @@ impl StageWriter for Lane {
                 let why = format!("{} rows sent, but Postgres took {copied}", self.rows);
                 return Err(Error::fatal(why));
             }
+            if let Some(tally) = &self.tally {
+                tally.lock().map_err(|_| poisoned())?.finish(copied);
+            }
         }
         Ok(self.rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tally;
+
+    #[test]
+    fn a_lane_that_never_finished_makes_the_number_unknown() {
+        let mut tally = Tally::default();
+        assert_eq!(tally.rows(), Some(0));
+        tally.open += 2;
+        tally.finish(5);
+        assert_eq!(tally.rows(), None);
+        tally.finish(7);
+        assert_eq!(tally.rows(), Some(12));
     }
 }
