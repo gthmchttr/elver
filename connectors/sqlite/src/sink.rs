@@ -840,8 +840,10 @@ impl StageWriter for Lane {
     fn write(&mut self, batch: RecordBatch) -> Result<()> {
         self.cancel.check()?;
         let columns = batch.columns().iter().zip(batch.schema_ref().fields());
-        let columns: Vec<Values> =
-            columns.map(|(c, f)| Values::new(c.as_ref(), f.data_type())).collect::<Result<_>>()?;
+        // Which values are null is looked up once for the batch, not through the array each time.
+        let columns: Vec<_> = columns
+            .map(|(c, f)| Ok((Values::new(c.as_ref(), f.data_type())?, c.nulls())))
+            .collect::<Result<_>>()?;
         let mut shared = locked(&self.shared)?;
         shared.intact()?;
         let mut scratch = String::new();
@@ -850,13 +852,18 @@ impl StageWriter for Lane {
             let mut statement =
                 shared.connection.prepare_cached(&self.insert).map_err(db::failed)?;
             for row in 0..batch.num_rows() {
-                for (i, (values, check)) in columns.iter().zip(&self.checks).enumerate() {
+                for (i, ((values, nulls), check)) in columns.iter().zip(&self.checks).enumerate() {
+                    let value = Some(row).filter(|&r| nulls.is_none_or(|n| n.is_valid(r)));
                     if let Some((check, refused)) = check {
-                        if !values.passes(*check, row) {
+                        let passes = match value {
+                            Some(row) => values.passes(*check, row),
+                            None => !matches!(check, Check::NotNull),
+                        };
+                        if !passes {
                             return Err(refused.clone());
                         }
                     }
-                    values.bind(&mut statement, i + 1, row, &mut scratch)?;
+                    values.bind(&mut statement, i + 1, value, &mut scratch)?;
                 }
                 added += statement.raw_execute().map_err(db::failed)? as u64;
             }
@@ -916,29 +923,8 @@ impl<'a> Values<'a> {
         })
     }
 
-    fn array(&self) -> &dyn Array {
-        match self {
-            Self::Bool(a) => *a,
-            Self::Int16(a) => *a,
-            Self::Int32(a) => *a,
-            Self::Int64(a) => *a,
-            Self::Float32(a) => *a,
-            Self::Float64(a) => *a,
-            Self::Decimal(a, _) => *a,
-            Self::Text(a) => *a,
-            Self::Binary(a) => *a,
-            Self::Date(a) => *a,
-            Self::Time(a) => *a,
-            Self::Timestamp(a, _) => *a,
-            Self::Uuid(a) => *a,
-        }
-    }
-
     /// Whether a column of the target keeps this value as it is.
     fn passes(&self, check: Check, row: usize) -> bool {
-        if self.array().is_null(row) {
-            return !matches!(check, Check::NotNull);
-        }
         match (check, self) {
             (Check::Number, Self::Text(a)) => types::number_keeps(a.value(row)),
             (Check::Number, Self::Decimal(a, scale)) => {
@@ -955,7 +941,7 @@ impl<'a> Values<'a> {
         &self,
         statement: &mut Statement,
         parameter: usize,
-        row: usize,
+        row: Option<usize>,
         scratch: &mut String,
     ) -> Result<()> {
         let float = |v: f64| {
@@ -967,9 +953,8 @@ impl<'a> Values<'a> {
         };
         let unwritable = || unstorable("a date or time is outside the years 0000 to 9999");
         scratch.clear();
-        let value = if self.array().is_null(row) {
-            ValueRef::Null
-        } else {
+        // `None` is a null.
+        let value = if let Some(row) = row {
             match self {
                 Self::Bool(a) => ValueRef::Integer(a.value(row).into()),
                 Self::Int16(a) => ValueRef::Integer(a.value(row).into()),
@@ -1012,6 +997,8 @@ impl<'a> Values<'a> {
                     ValueRef::Text(scratch.as_bytes())
                 }
             }
+        } else {
+            ValueRef::Null
         };
         let bound = statement.raw_bind_parameter(parameter, value);
         bound.map_err(db::failed)
