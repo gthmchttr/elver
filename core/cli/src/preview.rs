@@ -4,7 +4,8 @@
 use crate::connectors::{failure, Connector, Connectors};
 use crate::ui::{clean, count, table, Cell, Column, Style, Ui};
 use crate::{label, type_name, Outcome};
-use arrow::array::{Array, RecordBatch};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use arrow::datatypes::TimestampMicrosecondType;
 use arrow::ipc::reader::StreamReader;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use elver_config::Pipeline;
@@ -243,12 +244,16 @@ fn format(
     batch: &RecordBatch,
     schema: &Schema,
 ) -> std::result::Result<Vec<Vec<Cell>>, arrow::error::ArrowError> {
-    let options = FormatOptions::default()
-        .with_timestamp_format(Some("%Y-%m-%d %H:%M:%S%.f"))
-        .with_timestamp_tz_format(Some("%Y-%m-%d %H:%M:%S%.f"));
-    let columns = batch.columns().iter();
-    let columns =
-        columns.map(|c| ArrayFormatter::try_new(c, &options)).collect::<Result<Vec<_>, _>>()?;
+    let options = FormatOptions::default().with_timestamp_format(Some("%Y-%m-%d %H:%M:%S%.f"));
+    // Times with a zone are in UTC, which the heading says. Arrow would look the zone up in a
+    // database of all zones, which is not built in.
+    let plain = |c: &ArrayRef| match c.as_primitive_opt::<TimestampMicrosecondType>() {
+        Some(times) => Arc::new(times.clone().with_timezone_opt(None::<Arc<str>>)),
+        None => c.clone(),
+    };
+    let arrays: Vec<ArrayRef> = batch.columns().iter().map(plain).collect();
+    let columns = arrays.iter().map(|c| ArrayFormatter::try_new(c, &options));
+    let columns = columns.collect::<Result<Vec<_>, _>>()?;
     let mut rows = vec![];
     for r in 0..batch.num_rows() {
         let mut row = vec![];
@@ -316,7 +321,7 @@ fn show(style: Style, info: &StreamInfo, rows: Rows, hint: bool, found: &[Stream
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{ArrayRef, FixedSizeBinaryArray, Int64Array};
+    use arrow::array::*;
     use arrow::ipc::writer::StreamWriter;
     use std::io::Write as _;
 
@@ -358,5 +363,56 @@ mod tests {
         assert!(sent(5, Some(3)).is_err());
         // Whoever has seen enough does not wait for the end.
         assert!(!sent(1, None).unwrap().1);
+    }
+
+    /// A value of every type a source can send.
+    #[test]
+    fn every_type_can_be_shown() {
+        let day = 86_400_000_000;
+        let time = TimestampMicrosecondArray::from(vec![Some(day + 1_500_000), None]);
+        let decimal = Decimal128Array::from(vec![Some(-1234), None]);
+        let columns: Vec<(ColumnType, ArrayRef, &str)> = vec![
+            (ColumnType::Bool, Arc::new(BooleanArray::from(vec![Some(true), None])), "true"),
+            (ColumnType::Int16, Arc::new(Int16Array::from(vec![Some(-1), None])), "-1"),
+            (ColumnType::Int32, Arc::new(Int32Array::from(vec![Some(2), None])), "2"),
+            (ColumnType::Int64, Arc::new(Int64Array::from(vec![Some(3), None])), "3"),
+            (ColumnType::Float32, Arc::new(Float32Array::from(vec![Some(0.5), None])), "0.5"),
+            (ColumnType::Float64, Arc::new(Float64Array::from(vec![Some(1.25), None])), "1.25"),
+            (
+                ColumnType::Decimal { precision: 10, scale: 2 },
+                Arc::new(decimal.with_precision_and_scale(10, 2).unwrap()),
+                "-12.34",
+            ),
+            (ColumnType::NumericText, Arc::new(StringArray::from(vec![Some("1e9"), None])), "1e9"),
+            (ColumnType::Text, Arc::new(StringArray::from(vec![Some("a"), None])), "a"),
+            (ColumnType::Json, Arc::new(StringArray::from(vec![Some("[1]"), None])), "[1]"),
+            (
+                ColumnType::Binary,
+                Arc::new(BinaryArray::from(vec![Some(&b"\x01\xff"[..]), None])),
+                "01ff",
+            ),
+            (ColumnType::Date, Arc::new(Date32Array::from(vec![Some(1), None])), "1970-01-02"),
+            (
+                ColumnType::Time,
+                Arc::new(Time64MicrosecondArray::from(vec![Some(1_000_000), None])),
+                "00:00:01",
+            ),
+            (
+                ColumnType::Timestamp { utc: false },
+                Arc::new(time.clone()),
+                "1970-01-02 00:00:01.500",
+            ),
+            (
+                ColumnType::Timestamp { utc: true },
+                Arc::new(time.with_timezone("UTC")),
+                "1970-01-02 00:00:01.500",
+            ),
+        ];
+        for (ty, array, want) in columns {
+            let batch = RecordBatch::try_from_iter_with_nullable([("c", array, true)]).unwrap();
+            let schema = Schema { fields: vec![Field::new("c", ty.clone(), true)] };
+            let got = format(&batch, &schema).unwrap_or_else(|e| panic!("{ty:?}: {e}"));
+            assert_eq!(got, [[Some(want.to_owned())], [None]], "{ty:?}");
+        }
     }
 }
