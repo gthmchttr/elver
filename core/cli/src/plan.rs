@@ -1,0 +1,262 @@
+//! `elver check` and `elver plan`: everything there is to know before moving data.
+
+use crate::connectors::{failure, Connector, Connectors};
+use crate::ui::{clean, count, number, Style, Ui};
+use crate::{
+    failure_json, label, print_json, shell_word, type_name, Outcome, CANCELLED, FAILED, REFUSED,
+};
+use elver_config::{Endpoint, Pipeline, Read};
+use elver_protocol::{ErrorClass, Request, Role, SchemaChange};
+use elver_runner::{Cancel, Choice, Failure, Plan, Runner, StreamPlan, ALL};
+use serde_json::{json, Value};
+use std::fmt::Write;
+use std::path::Path;
+use std::sync::Arc;
+
+pub fn check(
+    ui: &Arc<Ui>,
+    connectors: &Connectors,
+    file: &Path,
+    pipeline: &Pipeline,
+    as_json: bool,
+    cancel: &Cancel,
+) -> Result<Outcome, Vec<Failure>> {
+    let ends = [(Role::Source, &pipeline.source), (Role::Sink, &pipeline.sink)];
+    connectors.require(&ends.map(|(_, end)| end.connector.as_str()))?;
+    let reach = |role, end: &Endpoint| {
+        let key = if role == Role::Source { "from" } else { "to" };
+        let done = Connector::configured(connectors, role, end, cancel).and_then(|c| {
+            c.call(Request::Check)?;
+            let version = c.info().version.clone();
+            c.stop();
+            Ok(version)
+        });
+        done.map_err(|e| {
+            let next = match e.class {
+                ErrorClass::Config => format!("correct `{key}` in {}", file.display()),
+                _ => "make sure that it is running and can be reached from here, then try again"
+                    .into(),
+            };
+            failure(connectors.scrub.apply(&e.message), e.class, next)
+        })
+    };
+    let waiting = ui.waiting(connecting(pipeline));
+    // Side by side, so nobody waits twice.
+    let reached: Vec<_> = std::thread::scope(|s| {
+        let threads = ends.map(|(role, end)| s.spawn(move || reach(role, end)));
+        threads.map(|t| t.join().expect("does not panic")).into()
+    });
+    drop(waiting);
+    connectors.last_words();
+
+    let problems: Vec<_> = reached.iter().filter_map(|r| r.as_ref().err()).collect();
+    let code = if problems.is_empty() {
+        0
+    } else if cancel.is_set() {
+        CANCELLED
+    } else if problems.iter().any(|f| f.class == ErrorClass::Config) {
+        REFUSED
+    } else {
+        FAILED
+    };
+    let printed = if as_json {
+        let status = match code {
+            0 => "succeeded",
+            CANCELLED => "cancelled",
+            _ => "failed",
+        };
+        let side = |i: usize| {
+            json!({"connector": ends[i].1.connector, "version": reached[i].as_ref().ok(),
+                   "reached": reached[i].is_ok()})
+        };
+        let problems: Vec<_> = problems.into_iter().map(failure_json).collect();
+        let result = json!({"status": status, "pipeline": pipeline.name, "source": side(0),
+                            "destination": side(1), "problems": problems});
+        print_json(ui, &result)
+    } else {
+        let style = ui.out();
+        let named = pipeline.streams.iter().filter(|s| s.source.name != ALL).count() as u64;
+        let streams = match pipeline.streams.len() as u64 - named {
+            0 => count(named, "stream"),
+            _ if named == 0 => "every matching stream".into(),
+            _ => format!("{} and every matching one", count(named, "stream")),
+        };
+        let file_name = clean(&file.display().to_string());
+        let mut out =
+            format!("{}      {file_name} is valid and names {streams}\n", style.good("ok"));
+        for ((role, end), reached) in ends.iter().zip(&reached) {
+            let side = if *role == Role::Source { "source" } else { "destination" };
+            match reached {
+                Ok(version) => {
+                    let version = clean(version);
+                    writeln!(
+                        out,
+                        "{}      {side} {} can be reached (connector {version})",
+                        style.good("ok"),
+                        end.connector
+                    )
+                }
+                Err(f) => {
+                    let what = crate::ui::clean_lines(&f.what);
+                    let what = style.wrap(&what, 8);
+                    writeln!(
+                        out,
+                        "{}  {what}\n        next: {}",
+                        style.bad("failed"),
+                        style.wrap(&f.next, 8)
+                    )
+                }
+            }
+            .unwrap();
+        }
+        if code == 0 {
+            writeln!(out, "\nNext: elver plan {}", shell_word(file)).unwrap();
+        }
+        ui.print(&out)
+    };
+    Ok(if code == 0 { Outcome::said(printed) } else { Outcome(code) })
+}
+
+pub fn connecting(pipeline: &Pipeline) -> String {
+    match (&pipeline.source.connector, &pipeline.sink.connector) {
+        (a, b) if a == b => format!("connecting to {a}, both source and destination"),
+        (a, b) => format!("connecting to {a} and {b}"),
+    }
+}
+
+pub fn plan(
+    ui: &Arc<Ui>,
+    runner: &Runner,
+    file: &Path,
+    pipeline: &Pipeline,
+    as_json: bool,
+    cancel: &Cancel,
+) -> Result<Outcome, Vec<Failure>> {
+    let waiting = ui.waiting(connecting(pipeline));
+    let plan = runner.plan(pipeline, cancel);
+    drop(waiting);
+    let plan = plan?;
+    let printed = if as_json {
+        print_json(ui, &plan_json(pipeline, &plan))
+    } else {
+        let mut out = plan_text(ui.out(), pipeline, &plan);
+        writeln!(out, "\nNothing was moved. To load: elver run {}", shell_word(file)).unwrap();
+        ui.print(&out)
+    };
+    Ok(Outcome::said(printed))
+}
+
+fn plan_text(style: Style, pipeline: &Pipeline, plan: &Plan) -> String {
+    let streams: usize = plan.units.iter().map(|u| u.streams.len()).sum();
+    let mut out = format!(
+        "{}: {} from {} to {}, {} at a time\n",
+        style.bold(&clean(&plan.pipeline)),
+        count(streams as u64, "stream"),
+        pipeline.source.connector,
+        pipeline.sink.connector,
+        count(plan.lanes.into(), "lane"),
+    );
+    // Streams that follow each other and are treated alike share one explanation.
+    let mut alike: Vec<(Vec<&StreamPlan>, bool)> = vec![];
+    for unit in &plan.units {
+        let together = unit.streams.len() > 1;
+        for (i, s) in unit.streams.iter().enumerate() {
+            match alike.last_mut() {
+                Some((group, t))
+                    if (*t == together && (i > 0 || !together))
+                        && group[0].choices == s.choices
+                        && group[0].alter == s.alter =>
+                {
+                    group.push(s)
+                }
+                _ => alike.push((vec![s], together)),
+            }
+        }
+    }
+    for (group, together) in alike {
+        out.push('\n');
+        for s in &group {
+            let (from, to) = (clean(&label(&s.source)), clean(&label(&s.target)));
+            let name = if from == to { from } else { format!("{from} -> {to}") };
+            let columns = count(s.schema.fields.len() as u64, "column");
+            let size = match s.est_rows {
+                Some(n) => format!("about {}, {columns}", count(n, "row")),
+                None => columns,
+            };
+            writeln!(out, "{}  {}", style.bold(&name), style.dim(&size)).unwrap();
+        }
+        let mut choices = group[0].choices.clone();
+        if together {
+            let why = "you asked for it: read from one moment and committed at once".into();
+            choices.push(Choice { what: "together", chosen: "yes".into(), why });
+        }
+        match group[0].alter.as_deref() {
+            None | Some([]) => {}
+            Some(changes) => {
+                let chosen = changes.iter().map(change).collect::<Vec<_>>().join(", ");
+                let why = "so that the rows fit; nothing in it is lost".into();
+                choices.push(Choice { what: "alter", chosen, why });
+            }
+        }
+        if group[0].max_rejected > 0
+            && group.iter().all(|s| s.max_rejected == group[0].max_rejected)
+        {
+            let chosen = format!("up to {}", number(group[0].max_rejected));
+            choices.push(Choice { what: "bad rows", chosen, why: "you allowed that many".into() });
+        }
+        let wide = choices.iter().map(|c| c.chosen.chars().count()).filter(|n| *n <= 24).max();
+        let wide = wide.unwrap_or(0);
+        for c in choices {
+            let chosen = clean(&c.chosen);
+            let pad = wide.saturating_sub(chosen.chars().count());
+            let line = format!("{:<8}  {chosen}{:pad$}", c.what, "");
+            // Beside the choice if that leaves room for it, or else below.
+            let room = style.width.is_none_or(|w| w >= 14 + wide + 30);
+            if chosen.chars().count() <= wide && room {
+                let why = style.wrap(&clean(&c.why), 14 + wide);
+                writeln!(out, "  {line}  {}", style.dim(&why)).unwrap();
+            } else {
+                let line = format!("{:<8}  {}", c.what, style.wrap(&chosen, 12));
+                let why = style.wrap(&clean(&c.why), 12);
+                writeln!(out, "  {line}\n            {}", style.dim(&why)).unwrap();
+            }
+        }
+    }
+    out
+}
+
+fn change(change: &SchemaChange) -> String {
+    match change {
+        SchemaChange::AddColumn { field } => {
+            format!("add column {} ({})", field.name, type_name(&field.ty))
+        }
+        SchemaChange::Widen { column, to } => format!("widen {column} to {}", type_name(to)),
+        SchemaChange::AllowNull { column } => format!("allow null in {column}"),
+    }
+}
+
+fn plan_json(pipeline: &Pipeline, plan: &Plan) -> Value {
+    let stream = |s: &StreamPlan| {
+        let read = match &s.read {
+            Read::Full => json!({"mode": "full"}),
+            Read::Cursor { column } => json!({"mode": "cursor", "column": column}),
+            Read::Resume => json!({"mode": "resume"}),
+        };
+        let choices = s.choices.iter();
+        let choices = choices.map(|c| json!({"what": c.what, "chosen": c.chosen, "why": c.why}));
+        json!({
+            "source": label(&s.source), "target": label(&s.target), "read": read,
+            "write": s.write, "key": s.key, "columns": s.schema.fields,
+            "max_rejected": s.max_rejected, "estimated_rows": s.est_rows, "alter": s.alter,
+            "choices": choices.collect::<Vec<_>>(),
+        })
+    };
+    let units = plan.units.iter().map(|u| {
+        json!({"several_commits": u.large, "streams": u.streams.iter().map(stream).collect::<Vec<_>>()})
+    });
+    json!({
+        "status": "succeeded", "pipeline": plan.pipeline, "source": pipeline.source.connector,
+        "destination": pipeline.sink.connector, "lanes": plan.lanes,
+        "units": units.collect::<Vec<_>>(),
+    })
+}

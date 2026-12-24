@@ -1,0 +1,418 @@
+//! The `elver` command.
+
+mod connectors;
+mod init;
+mod plan;
+mod preview;
+mod run;
+mod status;
+mod ui;
+
+use clap::{Args, Parser, Subcommand};
+use connectors::{failure, Connectors, Scrub};
+use elver_config::Pipeline;
+use elver_protocol::{ColumnType, ErrorClass, StreamId};
+use elver_runner::{Cancel, Changed, Failure, Runner};
+use serde_json::{json, Value};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use ui::Ui;
+
+const FAILED: u8 = 1;
+/// Also what clap uses for a wrong command line.
+const REFUSED: u8 = 2;
+/// What a shell reports for a program that Ctrl-C ended.
+const CANCELLED: u8 = 130;
+
+/// Load tables from one system into another, fast, without ever leaving a half-finished load.
+#[derive(Parser)]
+#[command(
+    name = "elver",
+    version,
+    arg_required_else_help = true,
+    after_help = "\
+Start here:
+  elver init orders.yaml --from postgres --to duckdb
+  elver check orders.yaml
+  elver plan orders.yaml
+  elver run orders.yaml
+
+Exit codes:
+  0    success
+  1    something failed: a load, or reaching a system
+  2    wrong command line, pipeline file or settings; nothing was loaded
+  130  cancelled by Ctrl-C or SIGTERM
+
+Connectors are programs named elver-connector-<name>. They are looked for next to
+elver, then in the directory ELVER_CONNECTORS names, then in PATH."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Write a pipeline file to start from
+    #[command(after_help = "\
+Examples:
+  elver init
+  elver init orders.yaml --from postgres --to duckdb
+
+An existing file is never overwritten.")]
+    Init {
+        /// The file to write
+        #[arg(default_value = "pipeline.yaml")]
+        file: PathBuf,
+        /// Connector to read from, such as postgres. If left out, one that is installed
+        #[arg(long, value_name = "CONNECTOR")]
+        from: Option<String>,
+        /// Connector to write to, such as duckdb. If left out, one that is installed
+        #[arg(long, value_name = "CONNECTOR")]
+        to: Option<String>,
+    },
+    /// Is the file valid, are the connectors installed, can both ends be reached?
+    #[command(after_help = "\
+Example:
+  elver check orders.yaml")]
+    Check {
+        /// The pipeline file
+        file: PathBuf,
+        #[command(flatten)]
+        json: Json,
+    },
+    /// Show what a run would do and why, without moving data
+    #[command(after_help = "\
+Examples:
+  elver plan orders.yaml
+  elver plan orders.yaml --json | jq '.units[].streams[].write'")]
+    Plan {
+        /// The pipeline file
+        file: PathBuf,
+        #[command(flatten)]
+        state: State,
+        #[command(flatten)]
+        json: Json,
+    },
+    /// Show a few rows of a source stream, without touching the destination
+    #[command(after_help = "\
+Examples:
+  elver preview orders.yaml
+  elver preview orders.yaml public.customers --rows 50 | less -S
+
+The stream need not be in the file. If none is named, it is the file's first one.")]
+    Preview {
+        /// The pipeline file
+        file: PathBuf,
+        /// A stream of the source, as in public.orders
+        stream: Option<String>,
+        /// How many rows to show
+        #[arg(short = 'n', long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        rows: u32,
+    },
+    /// Load
+    #[command(after_help = "\
+Examples:
+  elver run orders.yaml
+  elver run orders.yaml --json > result.json
+
+Ctrl-C stops in good order; pressing it again quits at once. Either way the next
+run carries on correctly. Progress goes to stderr, the result to stdout.")]
+    Run {
+        /// The pipeline file
+        file: PathBuf,
+        #[command(flatten)]
+        state: State,
+        #[command(flatten)]
+        json: Json,
+    },
+    /// Show past runs and how far each stream is loaded
+    #[command(after_help = "\
+Examples:
+  elver status                 all pipelines run from this directory
+  elver status orders.yaml     one pipeline, in detail")]
+    Status {
+        /// The pipeline file
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        state: State,
+        #[command(flatten)]
+        json: Json,
+    },
+}
+
+#[derive(Args)]
+struct Json {
+    /// Write the result as one JSON document
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct State {
+    /// Database with the history of runs [default: .elver/state.db next to the pipeline file]
+    #[arg(long, value_name = "PATH")]
+    state: Option<PathBuf>,
+}
+
+/// How a command ended, once it has shown its result.
+pub struct Outcome(u8);
+
+impl Outcome {
+    /// A result that could not be written is a failure.
+    fn said(printed: bool) -> Self {
+        Self(if printed { 0 } else { FAILED })
+    }
+}
+
+/// Why a command got nowhere.
+enum Refusal {
+    File(elver_config::Error),
+    Failures(Vec<Failure>),
+}
+impl From<Vec<Failure>> for Refusal {
+    fn from(failures: Vec<Failure>) -> Self {
+        Self::Failures(failures)
+    }
+}
+
+fn main() -> ExitCode {
+    let command = Cli::parse().command;
+    let ui = Arc::new(Ui::new());
+    let cancel = Cancel::default();
+    if let Err(e) = listen(&ui, &cancel) {
+        ui.say(&format!("cannot listen for signals: {e}"));
+        return FAILED.into();
+    }
+    let json = match &command {
+        Command::Check { json, .. }
+        | Command::Plan { json, .. }
+        | Command::Run { json, .. }
+        | Command::Status { json, .. } => json.json,
+        Command::Init { .. } | Command::Preview { .. } => false,
+    };
+    let mut connectors = Connectors::new(ui.clone());
+    let result = execute(command, &ui, &mut connectors, &cancel);
+    connectors.last_words();
+    let code = match result {
+        Ok(Outcome(code)) => code,
+        Err(refusal) => refuse(&ui, refusal, json, &connectors.scrub, &cancel),
+    };
+    if cancel.is_set() {
+        // A connector that was still starting is not known to anyone else.
+        connectors::kill_all();
+    }
+    code.into()
+}
+
+/// The first signal cancels, which leaves everything in order. The second one does not wait.
+fn listen(ui: &Arc<Ui>, cancel: &Cancel) -> std::io::Result<()> {
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
+    let (ui, cancel) = (ui.clone(), cancel.clone());
+    std::thread::spawn(move || {
+        for _ in signals.forever() {
+            if cancel.is_set() {
+                connectors::kill_all();
+                std::process::exit(CANCELLED.into());
+            }
+            cancel.cancel();
+            ui.say("Stopping. Press Ctrl-C again to quit at once.");
+        }
+    });
+    Ok(())
+}
+
+fn execute(
+    command: Command,
+    ui: &Arc<Ui>,
+    connectors: &mut Connectors,
+    cancel: &Cancel,
+) -> Result<Outcome, Refusal> {
+    let mut load = |file: &Path| {
+        let pipeline = Pipeline::load(file).map_err(Refusal::File)?;
+        connectors.scrub = Scrub::new(&[&pipeline.source, &pipeline.sink]);
+        connectors.home = home(file);
+        Ok::<_, Refusal>(pipeline)
+    };
+    match command {
+        Command::Init { file, from, to } => {
+            Ok(init::init(ui, connectors, &file, from, to, cancel)?)
+        }
+        Command::Check { file, json } => {
+            let pipeline = load(&file)?;
+            Ok(plan::check(ui, connectors, &file, &pipeline, json.json, cancel)?)
+        }
+        Command::Plan { file, state, json } => {
+            let pipeline = load(&file)?;
+            let runner = runner(connectors, &pipeline, state_path(state.state, Some(&file))?)?;
+            Ok(plan::plan(ui, &runner, &file, &pipeline, json.json, cancel)?)
+        }
+        Command::Preview { file, stream, rows } => {
+            let pipeline = load(&file)?;
+            let rows = rows as usize;
+            Ok(preview::preview(ui, connectors, &pipeline, stream.as_deref(), rows, cancel)?)
+        }
+        Command::Run { file, state, json } => {
+            let pipeline = load(&file)?;
+            let runner = runner(connectors, &pipeline, state_path(state.state, Some(&file))?)?;
+            Ok(run::run(ui, connectors, &runner, &pipeline, json.json, cancel)?)
+        }
+        Command::Status { file, state, json } => {
+            let pipeline = match &file {
+                Some(file) => Some(status::name(file).map_err(Refusal::File)?),
+                None => None,
+            };
+            let state = match state.state {
+                Some(path) => path,
+                None => default_state(file.as_deref()),
+            };
+            Ok(status::status(ui, &state, pipeline, file.as_deref(), json.json)?)
+        }
+    }
+}
+
+fn runner(
+    connectors: &Connectors,
+    pipeline: &Pipeline,
+    state: PathBuf,
+) -> Result<Runner, Vec<Failure>> {
+    connectors.require(&[&pipeline.source.connector, &pipeline.sink.connector])?;
+    let mut runner = Runner::new(state);
+    let connectors = connectors.clone();
+    runner.find = Box::new(move |name| connectors.command(name));
+    Ok(runner)
+}
+
+fn home(file: &Path) -> PathBuf {
+    match file.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.into(),
+        _ => ".".into(),
+    }
+}
+
+/// Next to the file, so it does not matter from where a pipeline is run, and pipelines of the same
+/// name in other places are kept apart.
+fn default_state(file: Option<&Path>) -> PathBuf {
+    file.map_or_else(|| ".".into(), home).join(".elver/state.db")
+}
+
+fn state_path(given: Option<PathBuf>, file: Option<&Path>) -> Result<PathBuf, Vec<Failure>> {
+    if let Some(path) = given {
+        return Ok(path);
+    }
+    let path = default_state(file);
+    let dir = path.parent().expect("just joined");
+    // The history belongs to this machine, not in version control.
+    let made = std::fs::create_dir_all(dir).and_then(|()| match dir.join(".gitignore") {
+        ignore if ignore.exists() => Ok(()),
+        ignore => std::fs::write(ignore, "*\n"),
+    });
+    made.map(|()| path.clone()).map_err(|e| {
+        let what = format!("cannot create {}: {e}", dir.display());
+        vec![failure(what, ErrorClass::Config, "say where to keep the history with --state")]
+    })
+}
+
+/// Shows why a command got nowhere, and returns the exit code.
+fn refuse(ui: &Ui, refusal: Refusal, as_json: bool, scrub: &Scrub, cancel: &Cancel) -> u8 {
+    let failures = match refusal {
+        Refusal::File(e) => {
+            if as_json {
+                let problems = e.problems.iter().map(|p| {
+                    json!({"what": p.message, "class": "config", "file": e.file,
+                           "line": p.line, "column": p.column})
+                });
+                print_json(
+                    ui,
+                    &json!({"status": "failed", "problems": problems.collect::<Vec<_>>()}),
+                );
+            } else {
+                ui.say(&ui::clean_lines(&e.to_string()));
+                let what = ui::count(e.problems.len() as u64, "problem");
+                ui.say(&format!("{} in the pipeline file. Nothing was done.", ui.err().bad(&what)));
+            }
+            return REFUSED;
+        }
+        Refusal::Failures(failures) => failures,
+    };
+    let failures: Vec<_> = failures.into_iter().map(|f| scrub.failure(f)).collect();
+    let code = if cancel.is_set() {
+        CANCELLED
+    } else if failures.iter().any(|f| f.class == ErrorClass::Config) {
+        REFUSED
+    } else {
+        FAILED
+    };
+    if as_json {
+        let status = if code == CANCELLED { "cancelled" } else { "failed" };
+        let problems: Vec<_> = failures.iter().map(failure_json).collect();
+        print_json(ui, &json!({"status": status, "problems": problems}));
+    } else if code == CANCELLED {
+        ui.say("Cancelled. Nothing was loaded.");
+    } else {
+        failures.iter().for_each(|f| ui.say(&failure_text(ui, f)));
+    }
+    code
+}
+
+fn failure_text(ui: &Ui, f: &Failure) -> String {
+    let style = ui.err();
+    format!("{} {}", style.bad("failed:"), style.wrap(&ui::clean_lines(&f.to_string()), 0))
+}
+
+fn failure_json(f: &Failure) -> Value {
+    let (changed, detail) = match &f.changed {
+        Changed::No(how) => ("no", how),
+        Changed::Yes(how) => ("yes", how),
+        Changed::Unknown(how) => ("unknown", how),
+    };
+    json!({"stream": f.stream, "what": f.what, "class": f.class,
+           "destination_changed": changed, "destination": detail, "next": f.next})
+}
+
+fn print_json(ui: &Ui, value: &Value) -> bool {
+    ui.print(&format!("{value:#}\n"))
+}
+
+pub fn label(id: &StreamId) -> String {
+    match &id.namespace {
+        Some(namespace) => format!("{namespace}.{}", id.name),
+        None => id.name.clone(),
+    }
+}
+
+pub fn type_name(ty: &ColumnType) -> String {
+    use ColumnType::*;
+    match ty {
+        Bool => "true or false",
+        Int16 => "int16",
+        Int32 => "int32",
+        Int64 => "int64",
+        Float32 => "float32",
+        Float64 => "float64",
+        Decimal { precision, scale } => return format!("decimal({precision},{scale})"),
+        NumericText => "decimal",
+        Text => "text",
+        Binary => "binary",
+        Date => "date",
+        Time => "time",
+        Timestamp { utc: true } => "timestamp, UTC",
+        Timestamp { utc: false } => "timestamp",
+        Uuid => "uuid",
+        Json => "json",
+    }
+    .into()
+}
+
+/// A path as it can be typed into a shell.
+pub fn shell_word(path: &Path) -> String {
+    let text = ui::clean(&path.display().to_string());
+    let plain = |c: char| c.is_alphanumeric() || "/._-+=:@%,".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
