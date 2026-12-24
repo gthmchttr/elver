@@ -102,10 +102,13 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 
 **Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), endless streaming (use repeated bounded reads), and nested types other than JSON text.
 
+## Versions
+Everything is 0.0.1 and nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides when it becomes 0.1, after every connector has been tested on real data.
+
 ## Plan
 | Phase | Work |
 |---|---|
-| 0 | Protocol 0.2, SDK contracts, two test connectors, CI (**done**) |
+| 0 | Protocol, SDK contracts, two test connectors, CI (**done**) |
 | 1 | SDK helpers · runner and SQLite state · conformance suite that tests every feature a connector does not declare as a limit |
 | 2 | CSV · DuckDB |
 | 3 | Postgres, including change capture · SQLite · JSON |
