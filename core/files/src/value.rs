@@ -424,12 +424,12 @@ pub fn decimal(b: &[u8], precision: u8, scale: i8) -> Result<i128, Bad> {
     Ok(if number.negative { -value } else { value })
 }
 
-/// Days since 1970-01-01 in the calendar used today, extended to all years.
+/// Days since 1970-01-01 in the calendar used today, extended to all years up to seven digits.
 fn days(year: i64, month: u32, day: u32) -> Option<i64> {
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let leap = || year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let length = match month {
         4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
+        2 if leap() => 29,
         2 => 28,
         1..=12 => 31,
         _ => return None,
@@ -437,12 +437,14 @@ fn days(year: i64, month: u32, day: u32) -> Option<i64> {
     if day == 0 || day > length {
         return None;
     }
-    // Years start in March here, so that the leap day comes last.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let of_era = y.rem_euclid(400);
-    let of_year = i64::from((153 * ((month + 9) % 12) + 2) / 5 + day - 1);
-    Some(era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468)
+    // Years start in March here, so that the leap day comes last. The calendar repeats every 400
+    // years, so counting from far back changes nothing and leaves only positive numbers, which
+    // divide faster.
+    const BACK: i64 = 10_000_000;
+    let y = (year + BACK - i64::from(month <= 2)) as u64;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let total = y * 365 + y / 4 - y / 100 + y / 400 + u64::from(of_year);
+    Some(total as i64 - (BACK / 400 * 146_097 + 719_468))
 }
 
 /// The opposite of [`days`].
@@ -698,6 +700,30 @@ impl TextGuess {
             ColumnType::Timestamp { utc: true }
         } else {
             ColumnType::Text
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_are_the_opposite_of_civil_in_every_year() {
+        assert_eq!(days(1970, 1, 1), Some(0));
+        assert_eq!(days(2000, 2, 29), Some(11_016));
+        assert_eq!(days(-1, 12, 31), Some(-719_529));
+        for wrong in [(1900, 2, 29), (2023, 2, 29), (2024, 4, 31), (2024, 13, 1), (2024, 1, 0)] {
+            assert_eq!(days(wrong.0, wrong.1, wrong.2), None);
+        }
+        // Whole cycles of 400 years, at both ends and in the middle, and then one day a decade.
+        let near = [-9_999_999, -400, 1600, 9_999_600].map(|y| days(y, 3, 1).unwrap());
+        let near = near.into_iter().flat_map(|d| d..d + 146_097);
+        for day in near.chain((-3_600_000_000..3_600_000_000).step_by(3659)) {
+            let (year, month, of_month) = civil(day);
+            if year.abs() <= 9_999_999 {
+                assert_eq!(days(year, month, of_month), Some(day), "{year}-{month}-{of_month}");
+            }
         }
     }
 }
