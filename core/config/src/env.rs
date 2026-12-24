@@ -14,9 +14,8 @@ pub(crate) fn substitute(node: &mut Node, env: Lookup, problems: &mut Problems) 
         Kind::Map(entries) => entries.iter_mut().for_each(|(_, n)| substitute(n, env, problems)),
         Kind::Scalar(s) if s.value.is_string() && s.text.contains('$') => {
             match expand(&s.text, env) {
-                Ok((text, whole)) => {
-                    s.value =
-                        if whole && s.plain { typed(&text) } else { Value::String(text.clone()) };
+                Ok(text) => {
+                    s.value = Value::String(text.clone());
                     s.text = text;
                 }
                 Err(whys) => {
@@ -29,18 +28,9 @@ pub(crate) fn substitute(node: &mut Node, env: Lookup, problems: &mut Problems) 
     }
 }
 
-/// An unquoted value that is nothing but one variable may be a number or a boolean, but only if
-/// writing it back gives the very same characters. `007`, `+1`, `TRUE` and `1.0` stay text.
-fn typed(text: &str) -> Value {
-    if let Ok(b) = text.parse::<bool>() {
-        return b.into();
-    }
-    let number = text.parse::<i64>().ok().filter(|n| n.to_string() == text);
-    number.map_or_else(|| text.into(), Value::from)
-}
-
-/// The expanded text, and whether all of it was a single variable.
-pub(crate) fn expand(text: &str, env: Lookup) -> Result<(String, bool), Vec<String>> {
+/// The result is always text. Whatever wants a number or a boolean reads it from that text, so a
+/// password that happens to be all digits is safe.
+pub(crate) fn expand(text: &str, env: Lookup) -> Result<String, Vec<String>> {
     let is_name = |n: &str| {
         !n.starts_with(|c: char| c.is_ascii_digit())
             && !n.is_empty()
@@ -49,7 +39,7 @@ pub(crate) fn expand(text: &str, env: Lookup) -> Result<(String, bool), Vec<Stri
     if text.strip_prefix('$').is_some_and(is_name) {
         return Err(vec!["a variable is written ${NAME}, with braces (write $$ for a $)".into()]);
     }
-    let (mut out, mut errors, mut whole) = (String::new(), vec![], false);
+    let (mut out, mut errors) = (String::new(), vec![]);
     let mut rest = text;
     while let Some(at) = rest.find('$') {
         out.push_str(&rest[..at]);
@@ -67,7 +57,6 @@ pub(crate) fn expand(text: &str, env: Lookup) -> Result<(String, bool), Vec<Stri
                 Some((name, default)) => (name, Some(default)),
                 None => (&body[..end], None),
             };
-            whole = at == 0 && rest.len() == text.len() && end + 1 == body.len();
             if !is_name(name) {
                 errors.push(
                     "expected ${NAME} or ${NAME:-default}, where NAME is letters, digits and _"
@@ -94,7 +83,7 @@ pub(crate) fn expand(text: &str, env: Lookup) -> Result<(String, bool), Vec<Stri
     }
     out.push_str(rest);
     if errors.is_empty() {
-        Ok((out, whole))
+        Ok(out)
     } else {
         Err(errors)
     }

@@ -172,7 +172,7 @@ fn braces_need_no_quotes_and_values_cannot_add_structure() {
         ("a: ${PG_URL}", json!({"a": env("PG_URL").unwrap()})),
         ("a: ${TRICKY}, b: 1", json!({"a": env("TRICKY").unwrap(), "b": 1})),
         ("a: ${NO:-x, y: [z] # w}, b: 1", json!({"a": "x, y: [z] # w", "b": 1})),
-        ("a: [${PORT}, ${SCHEMA}]", json!({"a": [5432, "sales"]})),
+        ("a: [${PORT}, ${SCHEMA}]", json!({"a": ["5432", "sales"]})),
         ("a: pre-${SCHEMA}-${PORT}", json!({"a": "pre-sales-5432"})),
         ("a: ${DOLLAR}", json!({"a": "${PORT}"})),
         ("a: $${PORT}", json!({"a": "${PORT}"})),
@@ -185,27 +185,19 @@ fn braces_need_no_quotes_and_values_cannot_add_structure() {
     }
     // Block style, block scalars and comments.
     let p = ok("from:\n  x:\n    a: ${PORT} # ${NOT_SET}\n    b: |-\n      ${PORT}: {x}\nto: y\nstreams: [a]");
-    assert_eq!(p.source.settings, json!({"a": 5432, "b": "5432: {x}"}));
+    assert_eq!(p.source.settings, json!({"a": "5432", "b": "5432: {x}"}));
 }
 
+/// The connector knows which settings are numbers. Guessing here would break numeric passwords.
 #[test]
-fn only_a_lone_unquoted_variable_can_be_a_number_or_boolean() {
-    for (body, want) in [
-        ("a: ${PORT}", json!(5432)),
-        ("a: ${NO:-12}", json!(12)),
-        ("a: ${YES}", json!(true)),
-        (r#"a: "${PORT}""#, json!("5432")),
-        ("a: '${YES}'", json!("true")),
-        ("a: ${PORT}0", json!("54320")),
-        ("a: ${ZEROS}", json!("007")),
-        ("a: ${NO:-1.0}", json!("1.0")),
-        ("a: ${NO:-+1}", json!("+1")),
-        ("a: ${NO:-TRUE}", json!("TRUE")),
-        ("a: ${NO:-null}", json!("null")),
-        ("a: ${NO:-99999999999999999999}", json!("99999999999999999999")),
-    ] {
-        assert_eq!(settings(body)["a"], want, "{body}");
+fn variables_are_text_and_options_still_accept_them() {
+    for (body, want) in [("${PORT}", "5432"), ("${YES}", "true"), ("${ZEROS}", "007")] {
+        assert_eq!(settings(&format!("a: {body}"))["a"], want, "{body}");
     }
+    let p = ok("from: x\nto: y\nstreams: [{a: {max_rejected: '${PORT}'}}]\n\
+                options: {parallelism: ${NO:-8}, together: ${YES}}");
+    assert_eq!((p.options.parallelism, p.options.together), (Some(8), true));
+    assert_eq!(p.streams[0].max_rejected, 5432);
 }
 
 #[test]
@@ -282,7 +274,6 @@ fn each_mistake_has_its_message() {
         (s("[a: { key: [x, x] }]"), "a column is listed twice in key"),
         (s("[a: { columns: [{}] }]"), "each column in columns must be a name"),
         (s("[a: { max_rejected: -1 }]"), "max_rejected must be a whole number, 0 or more"),
-        (s("[a: { max_rejected: '3' }]"), "max_rejected must be a whole number"),
         (s("[a: { as: '*' }]"), "as: must be one name, not a pattern"),
         (s("[public.*: { as: x }]"), "cannot rename many streams to one name"),
         (s("[a.]"), "this stream name cannot be read"),

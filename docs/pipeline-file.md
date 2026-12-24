@@ -57,10 +57,9 @@ options:
 `localhost` if it is unset or empty. Write `$$` for a `$`. A variable that is not set, with no
 fallback, is an error. A variable's content is always one value: it cannot add settings or lines.
 
-Is it text or a number? **A variable that is the whole value, without quotes, can be a number or
-`true`/`false`**, so `port: ${PG_PORT}` works. It stays text if it would not read back exactly the
-same (`007`, `1.5`, `TRUE`), is part of a longer value, or is quoted. So quote a value that must be
-text but may be all digits: `password: "${PG_PASSWORD}"`.
+A variable works for any setting: `port: ${PG_PORT}` becomes a number because the connector expects
+one, and a password made only of digits stays text. A number typed straight into the file needs
+quotes where text is expected: `password: "0123"`.
 
 ## YAML to know about
 This is YAML 1.2: only `true` and `false` are booleans (`no` and `on` are text), and `010` is ten.

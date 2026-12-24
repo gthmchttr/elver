@@ -225,7 +225,7 @@ impl File<'_, '_> {
                     return None;
                 }
                 match env::expand(&key.text, self.env) {
-                    Ok((name, _)) => (key.pos, name, Some(value)),
+                    Ok(name) => (key.pos, name, Some(value)),
                     Err(whys) => {
                         whys.into_iter().for_each(|why| self.add(key.pos, why));
                         return None;
@@ -395,7 +395,7 @@ impl File<'_, '_> {
 
     fn number(&mut self, node: Node, what: &str, min: u64) -> Option<u64> {
         let n = match &node.kind {
-            Kind::Scalar(s) => s.value.as_u64(),
+            Kind::Scalar(s) => s.value.as_u64().or_else(|| s.text.parse().ok()),
             Kind::Bad => return None,
             _ => None,
         };
@@ -445,7 +445,8 @@ impl File<'_, '_> {
                     }
                 }
                 _ => match value.kind {
-                    Kind::Scalar(s) if s.value.is_boolean() => o.together = s.value == true,
+                    Kind::Scalar(s) if s.value == true || s.text == "true" => o.together = true,
+                    Kind::Scalar(s) if s.value == false || s.text == "false" => o.together = false,
                     Kind::Bad => {}
                     _ => self.add(value.pos, "together must be true or false"),
                 },
