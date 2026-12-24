@@ -1,0 +1,17 @@
+# Core crates only. Connectors are independent projects and must never join this workspace.
+[workspace]
+resolver = "2"
+members = ["protocol", "sdk", "testkit"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+# Panics are caught and reported as errors; never switch this to "abort".
+panic = "unwind"

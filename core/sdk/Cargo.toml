@@ -1,0 +1,15 @@
+[package]
+name = "elver-sdk"
+description = "Everything an Elver connector needs except its own source and sink logic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+elver-protocol = { path = "../protocol", version = "0.1.0" }
+arrow = { version = "60.2.0", default-features = false, features = ["ipc"] }
+serde_json = "1"
