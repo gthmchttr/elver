@@ -54,6 +54,9 @@ impl Dir {
     fn open_alone(&self, name: &str) -> Result<()> {
         let path = self.dir.join(name);
         let Ok(file) = File::open(&path) else { return Ok(()) };
+        // Or else someone could see the lock before the name of its holder.
+        let turn = File::open(&self.dir)?;
+        turn.lock()?;
         if std::fs::read_to_string(&path)? == std::process::id().to_string() {
             return Ok(()); // It is this one.
         }
