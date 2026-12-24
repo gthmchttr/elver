@@ -1,0 +1,503 @@
+//! The tree of a pipeline file to a [`Pipeline`].
+
+use crate::env::{self, Lookup};
+use crate::error::{nearest, shown, Pos, Problems};
+use crate::yaml::{self, Key, Kind, Node};
+use crate::{Endpoint, Error, Options, Pipeline, Problem, Profile, Read, Stream};
+use elver_protocol::{StreamId, WriteMode};
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+const TOP: &[&str] = &["name", "from", "to", "streams", "defaults", "options"];
+const STREAM: &[&str] = &["as", "read", "write", "key", "columns", "max_rejected"];
+const OPTIONS: &[&str] = &["profile", "parallelism", "together"];
+
+impl Pipeline {
+    /// Reads a pipeline file, taking `${VAR}` from the environment.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
+        let file = path.display().to_string();
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            let message = format!("cannot read the file: {e}");
+            let problems = vec![Problem { line: None, column: None, message }];
+            Error { file: Some(file.clone()), problems }
+        })?;
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let env = |name: &str| std::env::var(name).ok();
+        Self::parse(&text, &stem, env).map_err(|e| Error { file: Some(file), ..e })
+    }
+
+    /// Like [`Pipeline::load`], touching neither files nor the environment.
+    pub fn parse(
+        text: &str,
+        default_name: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, Error> {
+        let mut problems = Problems::default();
+        let pipeline = yaml::parse(text, &mut problems)
+            .and_then(|root| File { env: &env, problems: &mut problems }.read(root, default_name));
+        match pipeline {
+            Some(pipeline) if problems.is_empty() => Ok(pipeline),
+            _ => Err(problems.into_error()),
+        }
+    }
+}
+
+/// The per-stream options, from a stream or from `defaults`.
+#[derive(Default, Clone)]
+struct Choices {
+    target: Option<(Pos, StreamId)>,
+    read: Option<Read>,
+    write: Option<WriteMode>,
+    key: Option<Vec<String>>,
+    columns: Option<Vec<String>>,
+    max_rejected: Option<u64>,
+}
+
+struct File<'a, 'p> {
+    env: Lookup<'a>,
+    problems: &'p mut Problems,
+}
+
+impl File<'_, '_> {
+    fn add(&mut self, pos: Pos, message: impl Into<String>) {
+        self.problems.add(pos, message);
+    }
+
+    fn read(&mut self, mut root: Node, default_name: &str) -> Option<Pipeline> {
+        env::substitute(&mut root, self.env, self.problems);
+        let entries = match root.kind {
+            Kind::Map(entries) => entries,
+            _ => {
+                self.add(root.pos, "a pipeline file needs from:, to: and streams:");
+                return None;
+            }
+        };
+        let (mut name, mut from, mut to, mut streams) = (None, None, None, None);
+        let (mut defaults, mut options) = (None, None);
+        for (key, value) in entries {
+            match key.text.as_str() {
+                "name" => name = Some(value),
+                "from" => from = Some(value),
+                "to" => to = Some(value),
+                "streams" => streams = Some(value),
+                "defaults" => defaults = Some(value),
+                "options" => options = Some(value),
+                _ => self.unknown(&key, "option", TOP),
+            }
+        }
+        for (key, value) in [("from", &from), ("to", &to), ("streams", &streams)] {
+            if value.is_none() {
+                self.add(None, format!("missing {key}:"));
+            }
+        }
+        let name = match name {
+            Some(node) if !is_null(&node) => self.text(node, "name"),
+            _ => Some(default_name.to_owned()),
+        };
+        let source = from.and_then(|n| self.endpoint(n, "from"));
+        let sink = to.and_then(|n| self.endpoint(n, "to"));
+        let defaults = defaults.map(|n| self.defaults(n)).unwrap_or_default();
+        let streams = streams.map(|n| self.streams(n, &defaults));
+        let options = options.map(|n| self.options(n)).unwrap_or_default();
+        Some(Pipeline { name: name?, source: source?, sink: sink?, streams: streams?, options })
+    }
+
+    fn unknown(&mut self, key: &Key, what: &str, known: &[&str]) {
+        // Words people bring from other tools, too far off for spelling to find.
+        let meant = match key.text.as_str() {
+            "source" => Some("from"),
+            "sink" | "target" | "destination" => Some("to"),
+            "tables" => Some("streams"),
+            "mode" => Some("write"),
+            text => nearest(text, known),
+        };
+        let hint = match meant.filter(|m| known.contains(m)) {
+            Some(m) => format!("did you mean {m:?}?"),
+            None => format!("expected one of: {}", known.join(", ")),
+        };
+        self.add(key.pos, format!("unknown {what}{}, {hint}", shown(&key.text)));
+    }
+
+    /// The text of a name. Numbers and booleans count, as written.
+    fn text(&mut self, node: Node, what: &str) -> Option<String> {
+        match node.kind {
+            Kind::Scalar(s) if !s.value.is_null() && !s.text.is_empty() => return Some(s.text),
+            Kind::Bad => {}
+            _ => self.add(node.pos, format!("{what} must be a name")),
+        }
+        None
+    }
+
+    fn endpoint(&mut self, node: Node, side: &str) -> Option<Endpoint> {
+        let shape = format!(
+            "{side}: takes one connector and its settings, as in \
+             {side}: {{ duckdb: {{ path: warehouse.db }} }}"
+        );
+        let (pos, connector, settings) = match node.kind {
+            Kind::Scalar(s) if s.value.is_string() => (node.pos, s.text, None),
+            Kind::Map(mut entries) if entries.len() == 1 => {
+                let (key, settings) = entries.pop().expect("one entry");
+                (key.pos, key.text, Some(settings))
+            }
+            Kind::Bad => return None,
+            _ => {
+                self.add(node.pos, shape);
+                return None;
+            }
+        };
+        // It becomes part of a program name, so nothing that could be a path.
+        let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+        if !connector.starts_with(|c: char| c.is_ascii_lowercase()) || !connector.chars().all(ok) {
+            let why = "is not a connector name (lower case, as in postgres or duckdb)";
+            self.add(pos, format!("{side}: {why}"));
+            return None;
+        }
+        let settings = match settings {
+            None => Value::Object(Map::new()),
+            Some(node) => match node.kind {
+                Kind::Map(_) => json(node)?,
+                Kind::Bad => return None,
+                _ if is_null(&node) => Value::Object(Map::new()),
+                _ => {
+                    self.add(node.pos, format!("settings of {connector} must be `name: value`"));
+                    return None;
+                }
+            },
+        };
+        Some(Endpoint { connector, settings })
+    }
+
+    fn streams(&mut self, node: Node, defaults: &Choices) -> Vec<Stream> {
+        let items = match node.kind {
+            Kind::List(items) if items.is_empty() => {
+                self.add(node.pos, "streams is empty: list at least one, or write streams: all");
+                return vec![];
+            }
+            Kind::List(items) => items,
+            Kind::Scalar(ref s) if s.text == "all" || s.text.ends_with('*') => vec![node],
+            Kind::Bad => return vec![],
+            _ => {
+                let why = "streams must be a list, as in [public.orders], or all";
+                self.add(node.pos, why);
+                return vec![];
+            }
+        };
+        let mut out = vec![];
+        let mut targets = HashMap::new();
+        for item in items {
+            let Some((pos, stream)) = self.stream(item, defaults) else { continue };
+            match targets.get(&(stream.target.namespace.clone(), stream.target.name.clone())) {
+                Some(&Some((line, _))) => {
+                    let why = format!(
+                        "two streams load into the same target (the other is on line {line}); \
+                         give one another name with as:"
+                    );
+                    self.add(pos, why);
+                }
+                _ => {
+                    targets
+                        .insert((stream.target.namespace.clone(), stream.target.name.clone()), pos);
+                    out.push(stream);
+                }
+            }
+        }
+        out
+    }
+
+    /// One entry of `streams`: a name, or `name: {options}`.
+    fn stream(&mut self, node: Node, defaults: &Choices) -> Option<(Pos, Stream)> {
+        let shape = "a stream is a name, or `name: { options }`";
+        let (pos, name, options) = match node.kind {
+            Kind::Scalar(s) if !s.value.is_null() => (node.pos, s.text, None),
+            Kind::Map(mut entries) if !entries.is_empty() => {
+                let (key, value) = entries.remove(0);
+                if !entries.is_empty() {
+                    let dented = is_null(&value)
+                        && entries.iter().all(|(k, _)| STREAM.contains(&k.text.as_str()));
+                    let why = if dented {
+                        "indent the options further than the stream name"
+                    } else {
+                        "each stream needs its own `-`"
+                    };
+                    self.add(key.pos, why);
+                    return None;
+                }
+                match env::expand(&key.text, self.env) {
+                    Ok((name, _)) => (key.pos, name, Some(value)),
+                    Err(whys) => {
+                        whys.into_iter().for_each(|why| self.add(key.pos, why));
+                        return None;
+                    }
+                }
+            }
+            Kind::Bad => return None,
+            _ => {
+                self.add(node.pos, shape);
+                return None;
+            }
+        };
+        let source = self.stream_id(pos, &name);
+        let own = options.map(|n| self.choices(n, STREAM)).unwrap_or_default();
+        let source = source?;
+        if source.name == "*" && own.target.is_some() {
+            let at = own.target.as_ref().and_then(|t| t.0);
+            self.add(at, "as: cannot rename many streams to one name; list the stream by itself");
+        }
+        let d = defaults.clone();
+        let stream = Stream {
+            target: own.target.map_or_else(|| source.clone(), |t| t.1),
+            source,
+            read: own.read.or(d.read),
+            write: own.write.or(d.write),
+            key: own.key.or(d.key),
+            columns: own.columns.or(d.columns),
+            max_rejected: own.max_rejected.or(d.max_rejected).unwrap_or(0),
+        };
+        Some((pos, stream))
+    }
+
+    /// `namespace.name`, split at the first dot outside double quotes.
+    fn stream_id(&mut self, pos: Pos, text: &str) -> Option<StreamId> {
+        if text == "all" || text == "*" {
+            return Some(StreamId { namespace: None, name: "*".into() });
+        }
+        let parts = part(text, true).and_then(|(first, quoted, rest)| match rest {
+            None => Some((None, (first, quoted))),
+            Some(rest) => match part(rest, false)? {
+                (name, quoted_name, None) => Some((Some((first, quoted)), (name, quoted_name))),
+                _ => None,
+            },
+        });
+        let Some((namespace, (name, quoted))) = parts else {
+            let why = "this stream name cannot be read: write schema.table, with double quotes \
+                       around a part that contains a dot, as in public.\"odd.name\"";
+            self.add(pos, why);
+            return None;
+        };
+        let pattern =
+            |(part, quoted): &(String, bool)| part.contains('*') && (*quoted || part != "*");
+        if namespace.as_ref().is_some_and(|n| n.0.contains('*')) || pattern(&(name.clone(), quoted))
+        {
+            let why = "the only patterns are all, \"*\" and schema.*";
+            self.add(pos, why);
+            return None;
+        }
+        Some(StreamId { namespace: namespace.map(|n| n.0), name })
+    }
+
+    fn defaults(&mut self, node: Node) -> Choices {
+        self.choices(node, &STREAM[1..])
+    }
+
+    fn choices(&mut self, node: Node, known: &[&str]) -> Choices {
+        let mut c = Choices::default();
+        let Some(entries) = self.entries(node, "stream options") else { return c };
+        for (key, value) in entries {
+            if !known.contains(&key.text.as_str()) {
+                self.unknown(&key, "stream option", known);
+                continue;
+            }
+            // `write:` with nothing after it is the same as leaving it out.
+            if is_null(&value) {
+                continue;
+            }
+            let pos = value.pos;
+            match key.text.as_str() {
+                "as" => {
+                    let id = self.text(value, "as:").and_then(|t| self.stream_id(pos, &t));
+                    if id.as_ref().is_some_and(|id| id.name == "*") {
+                        self.add(pos, "as: must be one name, not a pattern");
+                    }
+                    c.target = id.map(|id| (pos, id));
+                }
+                "read" => c.read = self.read_mode(value),
+                "write" => {
+                    let modes = [
+                        ("append", WriteMode::Append),
+                        ("replace", WriteMode::Replace),
+                        ("merge", WriteMode::Merge),
+                    ];
+                    c.write = self.choice(value, "write", &modes);
+                }
+                "key" => c.key = self.names(value, "key"),
+                "columns" => c.columns = self.names(value, "columns"),
+                _ => c.max_rejected = self.number(value, "max_rejected", 0),
+            }
+        }
+        c
+    }
+
+    fn read_mode(&mut self, node: Node) -> Option<Read> {
+        let why = "read must be full, resume or { cursor: column }";
+        match node.kind {
+            Kind::Scalar(s) if s.text == "full" => Some(Read::Full),
+            Kind::Scalar(s) if s.text == "resume" => Some(Read::Resume),
+            Kind::Map(mut entries) if entries.len() == 1 && entries[0].0.text == "cursor" => {
+                let (_, column) = entries.pop().expect("one entry");
+                self.text(column, "cursor").map(|column| Read::Cursor { column })
+            }
+            Kind::Bad => None,
+            Kind::Scalar(s) => {
+                let hint = nearest(&s.text, &["full", "resume"])
+                    .map(|m| format!("; did you mean {m:?}?"))
+                    .unwrap_or_default();
+                self.add(node.pos, format!("{why}{hint}"));
+                None
+            }
+            _ => {
+                self.add(node.pos, why);
+                None
+            }
+        }
+    }
+
+    fn choice<T: Copy>(&mut self, node: Node, what: &str, options: &[(&str, T)]) -> Option<T> {
+        let names: Vec<_> = options.iter().map(|o| o.0).collect();
+        let text = match node.kind {
+            Kind::Scalar(s) => s.text,
+            Kind::Bad => return None,
+            _ => String::new(),
+        };
+        if let Some(found) = options.iter().find(|o| o.0 == text) {
+            return Some(found.1);
+        }
+        let hint =
+            nearest(&text, &names).map(|m| format!("; did you mean {m:?}?")).unwrap_or_default();
+        self.add(node.pos, format!("{what} must be one of: {}{hint}", names.join(", ")));
+        None
+    }
+
+    /// One column name or a list of them, without repeats.
+    fn names(&mut self, node: Node, what: &str) -> Option<Vec<String>> {
+        let items = match node.kind {
+            Kind::List(items) if items.is_empty() => {
+                self.add(node.pos, format!("{what} is empty: name a column, or leave it out"));
+                return None;
+            }
+            Kind::List(items) => items,
+            _ => vec![node],
+        };
+        let mut seen = HashSet::new();
+        let mut out = vec![];
+        for item in items {
+            let pos = item.pos;
+            let Some(name) = self.text(item, &format!("each column in {what}")) else { continue };
+            if seen.insert(name.clone()) {
+                out.push(name);
+            } else {
+                self.add(pos, format!("a column is listed twice in {what}"));
+            }
+        }
+        Some(out)
+    }
+
+    fn number(&mut self, node: Node, what: &str, min: u64) -> Option<u64> {
+        let n = match &node.kind {
+            Kind::Scalar(s) => s.value.as_u64(),
+            Kind::Bad => return None,
+            _ => None,
+        };
+        let n = n.filter(|n| *n >= min);
+        if n.is_none() {
+            self.add(node.pos, format!("{what} must be a whole number, {min} or more"));
+        }
+        n
+    }
+
+    fn entries(&mut self, node: Node, what: &str) -> Option<Vec<(Key, Node)>> {
+        match node.kind {
+            Kind::Map(entries) => return Some(entries),
+            Kind::Bad => {}
+            _ if is_null(&node) => {}
+            _ => self.add(node.pos, format!("{what} must be `name: value` pairs")),
+        }
+        None
+    }
+
+    fn options(&mut self, node: Node) -> Options {
+        let mut o = Options::default();
+        let Some(entries) = self.entries(node, "options") else { return o };
+        for (key, value) in entries {
+            if !OPTIONS.contains(&key.text.as_str()) {
+                self.unknown(&key, "option", OPTIONS);
+                continue;
+            }
+            if is_null(&value) {
+                continue;
+            }
+            match key.text.as_str() {
+                "profile" => {
+                    let profiles = [
+                        ("auto", Profile::Auto),
+                        ("small", Profile::Small),
+                        ("large", Profile::Large),
+                    ];
+                    o.profile = self.choice(value, "profile", &profiles).unwrap_or_default();
+                }
+                "parallelism" => {
+                    let pos = value.pos;
+                    let n = self.number(value, "parallelism", 1);
+                    o.parallelism = n.and_then(|n| u32::try_from(n).ok());
+                    if n.is_some() && o.parallelism.is_none() {
+                        self.add(pos, "parallelism is too large");
+                    }
+                }
+                _ => match value.kind {
+                    Kind::Scalar(s) if s.value.is_boolean() => o.together = s.value == true,
+                    Kind::Bad => {}
+                    _ => self.add(value.pos, "together must be true or false"),
+                },
+            }
+        }
+        o
+    }
+}
+
+fn is_null(node: &Node) -> bool {
+    matches!(&node.kind, Kind::Scalar(s) if s.value.is_null())
+}
+
+/// One part of a stream name: the text, whether it was quoted, and what follows its dot. The last
+/// part keeps any further dots.
+fn part(text: &str, split: bool) -> Option<(String, bool, Option<&str>)> {
+    let Some(mut rest) = text.strip_prefix('"') else {
+        let (part, rest) = match text.split_once('.').filter(|_| split) {
+            Some((part, rest)) => (part, Some(rest)),
+            None => (text, None),
+        };
+        let good = !part.is_empty() && !part.contains('"');
+        return good.then(|| (part.to_owned(), false, rest));
+    };
+    let mut out = String::new();
+    loop {
+        let (before, after) = rest.split_once('"')?;
+        out.push_str(before);
+        // A doubled quote is one quote, as in SQL.
+        if let Some(more) = after.strip_prefix('"') {
+            out.push('"');
+            rest = more;
+            continue;
+        }
+        let next = match after.strip_prefix('.') {
+            Some(next) => Some(next),
+            None if after.is_empty() => None,
+            None => return None,
+        };
+        return (!out.is_empty()).then_some((out, true, next));
+    }
+}
+
+/// Settings as the connector receives them.
+fn json(node: Node) -> Option<Value> {
+    Some(match node.kind {
+        Kind::Scalar(s) => s.value,
+        Kind::List(items) => Value::Array(items.into_iter().map(json).collect::<Option<_>>()?),
+        Kind::Map(entries) => {
+            let entry = |(k, v): (Key, Node)| Some((k.text, json(v)?));
+            Value::Object(entries.into_iter().map(entry).collect::<Option<_>>()?)
+        }
+        Kind::Bad => return None,
+    })
+}
