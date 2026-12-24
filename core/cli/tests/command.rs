@@ -398,6 +398,17 @@ fn trying_to_connect_again_is_said() {
 }
 
 #[test]
+fn one_database_on_both_ends_is_explained_if_it_opens_only_once() {
+    let p = Place::new(9);
+    p.write("a/exclusive-check", "");
+    p.write("p.yaml", "from: { table: { dir: a } }\nto: { table: { dir: a } }\nstreams: [t]\n");
+    let why = "source and destination are the same table database";
+    has(&p.elver(&["check", "p.yaml"]).code(2).out, &[why]);
+    has(&p.elver(&["plan", "p.yaml"]).code(2).err, &[why]);
+    p.nothing_left();
+}
+
+#[test]
 fn one_ctrl_c_is_enough_for_a_stuck_connector_in_every_command() {
     let p = Place::new(9);
     p.fault("a", "read_freeze");

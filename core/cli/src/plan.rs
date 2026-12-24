@@ -5,8 +5,8 @@ use crate::ui::{clean, count, duration, number, warn, Style, Ui};
 use crate::{
     failure_json, label, print_json, shell_word, type_name, Outcome, CANCELLED, FAILED, REFUSED,
 };
-use elver_config::{Endpoint, Pipeline, Read};
-use elver_protocol::{ErrorClass, Request, Role, SchemaChange};
+use elver_config::{Pipeline, Read};
+use elver_protocol::{Error, ErrorClass, Request, Role, SchemaChange};
 use elver_runner::{Cancel, Choice, Event, Failure, Plan, Runner, StreamPlan, ALL};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -24,29 +24,43 @@ pub fn check(
 ) -> Result<Outcome, Vec<Failure>> {
     let ends = [(Role::Source, &pipeline.source), (Role::Sink, &pipeline.sink)];
     connectors.require(&ends.map(|(_, end)| end.connector.as_str()))?;
-    let reach = |role, end: &Endpoint| {
-        let key = if role == Role::Source { "from" } else { "to" };
-        let done = Connector::configured(connectors, role, end, cancel).and_then(|c| {
-            c.call(Request::Check)?;
-            let version = c.info().version.clone();
-            c.stop();
-            Ok(version)
-        });
-        done.map_err(|e| {
-            let next = match e.class {
-                ErrorClass::Config => format!("correct `{key}` in {}", file.display()),
-                _ => "make sure that it is running and can be reached from here, then try again"
-                    .into(),
-            };
-            failure(connectors.scrub.apply(&e.message), e.class, next)
-        })
+    let connect = |i: usize| {
+        let (role, end) = ends[i];
+        let connector = Connector::configured(connectors, role, end, cancel)?;
+        connector.call(Request::Check)?;
+        Ok::<_, Error>(connector)
     };
     let waiting = ui.waiting(connecting(pipeline));
     // Side by side, so nobody waits twice.
-    let reached: Vec<_> = std::thread::scope(|s| {
-        let threads = ends.map(|(role, end)| s.spawn(move || reach(role, end)));
-        threads.map(|t| t.join().expect("does not panic")).into()
+    let [source, sink] = std::thread::scope(|s| {
+        let threads = [0, 1].map(|i| s.spawn(move || connect(i)));
+        threads.map(|t| t.join().expect("does not panic"))
     });
+    // Before either is stopped, since one may be what the other complains about.
+    let (source, sink) = match (source, sink) {
+        (Ok(a), Err(e)) => {
+            let e = a.in_the_way(e);
+            (Ok(a), Err(e))
+        }
+        (Err(e), Ok(b)) => (Err(b.in_the_way(e)), Ok(b)),
+        both => both,
+    };
+    let stopped = |c: Connector| {
+        let version = c.info().version.clone();
+        c.stop();
+        version
+    };
+    let explain = |e: Error, key: &str| {
+        let next = match e.class {
+            ErrorClass::Config => format!("correct `{key}` in {}", file.display()),
+            _ => "make sure that it is running and can be reached from here, then try again".into(),
+        };
+        failure(connectors.scrub.apply(&e.message), e.class, next)
+    };
+    let reached = [
+        source.map(stopped).map_err(|e| explain(e, "from")),
+        sink.map(stopped).map_err(|e| explain(e, "to")),
+    ];
     drop(waiting);
     connectors.last_words();
 

@@ -215,6 +215,17 @@ impl Connector {
         Err(self.blame(Error::fatal(format!("answered with {kind:?}, which was not asked for"))))
     }
 
+    /// If the other end of the pipeline failed because this process is in its way, says so. Only a
+    /// connector whose system names the process that holds a lock can tell.
+    pub fn in_the_way(&self, e: Error) -> Error {
+        let holder = format!("(PID {})", self.client.pid());
+        if e.class == ErrorClass::Transient && e.message.contains(&holder) {
+            one_database(&self.client.info.name)
+        } else {
+            e
+        }
+    }
+
     /// Lets it finish on its own, as nothing is going on.
     pub fn close(self) {
         let _ = self.client.send(Request::Shutdown);
@@ -236,12 +247,25 @@ impl Drop for Connector {
     }
 }
 
+/// Said instead of "another process has it open", which is true but no help.
+fn one_database(connector: &str) -> Error {
+    Error::config(format!(
+        "source and destination are the same {connector} database, which only one process can have \
+         open at a time. Name another database in `from` or `to`"
+    ))
+}
+
 pub(crate) struct Pair {
     pub source: Connector,
     pub sink: Connector,
 }
 
 impl Pair {
+    /// See [`Connector::in_the_way`].
+    pub fn explain(&self, e: Error) -> Error {
+        self.sink.in_the_way(self.source.in_the_way(e))
+    }
+
     /// Lets both finish on their own, as nothing is going on.
     pub fn close(self) {
         self.source.close();

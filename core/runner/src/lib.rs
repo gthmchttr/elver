@@ -270,9 +270,10 @@ impl Runner {
         });
         let pair = match (source, sink) {
             (Ok(source), Ok(sink)) => Pair { source, sink },
-            (a, b) => {
-                let problems = [a.err(), b.err()].into_iter().flatten();
-                return Err(problems.map(|e| Failure::early(None, e)).collect());
+            (Ok(source), Err(e)) => return Err(whole(source.in_the_way(e))),
+            (Err(e), Ok(sink)) => return Err(whole(sink.in_the_way(e))),
+            (Err(a), Err(b)) => {
+                return Err([a, b].map(|e| Failure::early(None, e)).into());
             }
         };
         let found = match pair.source.call(Request::Discover, &patience).map_err(whole)? {

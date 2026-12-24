@@ -50,6 +50,22 @@ impl Dir {
         }
         true
     }
+    /// Like a database that only one process may open, if there is a file of this name.
+    fn open_alone(&self, name: &str) -> Result<()> {
+        let path = self.dir.join(name);
+        let Ok(file) = File::open(&path) else { return Ok(()) };
+        if std::fs::read_to_string(&path)? == std::process::id().to_string() {
+            return Ok(()); // It is this one.
+        }
+        if file.try_lock().is_err() {
+            let holder = std::fs::read_to_string(path)?;
+            let why = format!("another process has it open (PID {holder})");
+            return Err(Error::new(ErrorClass::Transient, why));
+        }
+        std::fs::write(path, std::process::id().to_string())?;
+        std::mem::forget(file); // Until this process ends.
+        Ok(())
+    }
     fn transient(&self, name: &str) -> Result<()> {
         if self.fault(name) {
             return Err(Error::new(ErrorClass::Transient, format!("injected {name}")));
@@ -144,7 +160,8 @@ struct View {
 
 impl Source for Dir {
     fn check(&self, _: &Cancel) -> Result<()> {
-        self.transient("check")
+        self.transient("check")?;
+        self.open_alone("exclusive-check")
     }
     fn discover(&self, _: &Cancel) -> Result<Vec<StreamInfo>> {
         let tables: Tables = load(&self.dir.join("source.json"))?;
@@ -159,6 +176,7 @@ impl Source for Dir {
     }
     fn open(&self, spec: &OpenSpec, _: &Cancel) -> Result<Box<dyn Snapshot>> {
         self.transient("open")?;
+        self.open_alone("exclusive-use")?;
         let mut all: Tables = load(&self.dir.join("source.json"))?;
         let mut take = |s: &StreamOpen| {
             all.remove(&s.stream.name).ok_or_else(|| Error::config("no such table"))
@@ -281,7 +299,7 @@ struct Locked {
 
 impl elver_sdk::Sink for Dir {
     fn check(&self, _: &Cancel) -> Result<()> {
-        Ok(())
+        self.open_alone("exclusive-check")
     }
     fn lock(
         &self,
@@ -290,6 +308,7 @@ impl elver_sdk::Sink for Dir {
         run_id: &str,
         _: &Cancel,
     ) -> Result<Box<dyn Target>> {
+        self.open_alone("exclusive-use")?;
         let lock = File::create(self.dir.join("target.lock"))?;
         lock.try_lock().map_err(|e| Error::new(ErrorClass::Transient, format!("locked: {e}")))?;
         let path = self.dir.join("target.json");

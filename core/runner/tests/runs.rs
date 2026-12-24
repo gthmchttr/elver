@@ -628,3 +628,34 @@ fn the_side_that_failed_is_the_one_that_is_reported() {
     let f = bad(d.path(), &p);
     assert!(f.what.contains("sink table: injected write_error"), "{f}");
 }
+
+#[test]
+fn one_database_on_both_ends_is_refused_at_once_if_it_opens_only_once() {
+    for name in ["exclusive-check", "exclusive-use"] {
+        let d = dir();
+        set_source(d.path(), &rows(0..5));
+        std::fs::write(d.path().join(name), "").unwrap();
+        let p = table(d.path(), None, None);
+        let mut again = 0;
+        let mut events = |e| {
+            again += u32::from(matches!(e, Event::Reconnecting { .. } | Event::Retrying { .. }));
+        };
+        let f = match runner(d.path()).run(&p, &Cancel::default(), &mut events) {
+            Err(mut problems) => problems.remove(0),
+            Ok(mut report) => report.streams.remove(0).failure.unwrap(),
+        };
+        assert!(f.class == ErrorClass::Config && f.what.contains("the same table database"), "{f}");
+        assert_eq!(again, 0, "{name}");
+
+        // Someone else has it open: that may pass.
+        let path = d.path().join(name);
+        std::fs::write(&path, "1").unwrap();
+        let other = std::fs::File::open(path).unwrap();
+        other.lock().unwrap();
+        let f = match run(d.path(), &p) {
+            Err(mut problems) => problems.remove(0),
+            Ok(mut report) => report.streams.remove(0).failure.unwrap(),
+        };
+        assert_eq!(f.class, ErrorClass::Transient, "{f}");
+    }
+}

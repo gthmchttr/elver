@@ -137,9 +137,14 @@ impl Run<'_> {
                 Err(e) => e,
             };
             // Whatever state these processes are in, the next attempt gets new ones.
-            if let Some(pair) = self.pair.take() {
-                pair.stop();
-            }
+            let e = match self.pair.take() {
+                Some(pair) => {
+                    let e = pair.explain(e);
+                    pair.stop();
+                    e
+                }
+                None => e,
+            };
             if std::mem::take(&mut tally.refused) {
                 tally.part = None;
                 let why = format!("{}. The load starts again from the beginning", e.message);
