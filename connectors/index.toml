@@ -20,3 +20,17 @@ path = "connectors/sqlite"
 [[connector]]
 name = "json"
 path = "connectors/json"
+
+[[connector]]
+name = "postgres"
+path = "connectors/postgres"
+
+[connector.service]
+image = "postgres"
+versions = ["15", "16", "17", "18", "19"]
+port = 5432
+variable = "ELVER_TEST_POSTGRES"
+url = "postgres://postgres:secret@127.0.0.1:5432"
+ready = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+environment = { POSTGRES_PASSWORD = "secret" }
+args = ["-c", "wal_level=logical", "-c", "max_connections=300", "-c", "max_replication_slots=60", "-c", "max_wal_senders=60"]

@@ -1,0 +1,84 @@
+//! PostgreSQL 15 to 19, as a source and a sink. See docs/connectors.md for the rules.
+
+mod catalog;
+mod cdc;
+mod changes;
+mod decode;
+mod encode;
+mod numeric;
+mod settings;
+mod sink;
+mod source;
+mod text;
+mod tls;
+mod types;
+mod wire;
+
+use elver_sdk::protocol::settings::{Setting, SettingKind};
+use elver_sdk::protocol::Capabilities;
+use elver_sdk::{serve, Connector, Result, Sink, Source};
+use serde_json::Value;
+use settings::Settings;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    serve(Postgres)
+}
+
+struct Postgres;
+
+impl Connector for Postgres {
+    fn name(&self) -> &str {
+        "postgres"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn capabilities(&self) -> Capabilities {
+        let mut source_settings = settings::connection();
+        source_settings.extend([
+            Setting::optional(
+                "publication",
+                SettingKind::Text,
+                "for reading changes: a publication that you made; by default Elver makes its own",
+            ),
+            Setting::optional(
+                "keep_dropped_partitions",
+                SettingKind::Bool,
+                "for reading changes: rows of a partition that was dropped or detached stay in the \
+                 destination; by default that is an error",
+            ),
+        ]);
+        let mut sink_settings = settings::connection();
+        sink_settings.extend([
+            Setting::optional(
+                "json_type",
+                SettingKind::Choice { options: vec!["json".into(), "jsonb".into()] },
+                "type of new JSON columns: json keeps every byte, jsonb is faster to search but \
+                 drops duplicate keys and spaces; default json",
+            ),
+            Setting::optional(
+                "lock_timeout",
+                SettingKind::Int,
+                "seconds a statement may wait for others to release the target; default 300",
+            ),
+        ]);
+        Capabilities { source_settings, sink_settings, ..Capabilities::default() }
+    }
+    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
+        Ok(Box::new(source::PostgresSource {
+            settings: Settings::new(&config)?,
+            changes: cdc::Options {
+                publication: config["publication"].as_str().map(Into::into),
+                keep_dropped_partitions: config["keep_dropped_partitions"] == true,
+            },
+        }))
+    }
+    fn sink(&self, config: Value) -> Result<Box<dyn Sink>> {
+        Ok(Box::new(sink::PostgresSink {
+            settings: Settings::new(&config)?,
+            json: config["json_type"].as_str().unwrap_or("json").into(),
+            lock_timeout: config["lock_timeout"].as_i64().unwrap_or(300).clamp(1, 86_400),
+        }))
+    }
+}
