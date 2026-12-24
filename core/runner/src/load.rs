@@ -6,10 +6,10 @@
 use crate::cursor::{self, Step};
 use crate::failure::{advice, Changed, Failure};
 use crate::memory::{self, start, Reached, Saved, Start};
-use crate::plan::{label, Plan, StreamPlan, Unit};
+use crate::plan::{label, load_at_once, Plan, StreamPlan, Unit};
 use crate::process::{Cancel, Connector, Pair, Patience};
 use crate::store::{NewCommit, Store};
-use crate::{Event, Runner};
+use crate::{Event, Runner, Waiting};
 use elver_config::{Pipeline, Read};
 use elver_protocol::*;
 use std::collections::{HashMap, VecDeque};
@@ -50,6 +50,8 @@ pub(crate) struct Tally {
     pub rejected: Vec<Rejected>,
     pub commits: u32,
     pub retries: u32,
+    /// Only known once everything else is loaded.
+    pub waiting: Vec<Option<Waiting>>,
     /// Set if a commit's outcome could not be found out.
     unknown: Option<String>,
     /// Set if only some targets of a group were committed.
@@ -123,8 +125,12 @@ impl Run<'_> {
     /// Retries what is worth retrying until the unit is loaded.
     pub fn unit(&mut self, unit: &Unit) -> (Tally, Result<(), Failure>) {
         let n = unit.streams.len();
-        let mut tally =
-            Tally { rows: vec![0; n], rejected: vec![Rejected::default(); n], ..Tally::default() };
+        let mut tally = Tally {
+            rows: vec![0; n],
+            rejected: vec![Rejected::default(); n],
+            waiting: vec![None; n],
+            ..Tally::default()
+        };
         let mut failures = 0;
         loop {
             let commits = tally.commits;
@@ -303,6 +309,7 @@ impl Run<'_> {
         let exists = unit.streams.iter().all(|s| s.read != Read::Full)
             && load.targets.iter().all(|t| t.schema.is_some());
         if exists && steps.iter().all(|s| s.as_ref().is_some_and(|s| s.idle)) {
+            tally.waiting = self.waiting(&steps, &vec![0; steps.len()]);
             return Ok(End::Done);
         }
 
@@ -327,8 +334,10 @@ impl Run<'_> {
                 let seen = self.open(unit, ReadMode::Table)?;
                 let nulls = |s: &Option<CursorBounds>| s.as_ref().is_some_and(|s| s.has_nulls);
                 if unit.streams[0].write == WriteMode::Append && seen.iter().any(nulls) {
-                    let why = "rows without a cursor value appeared while loading";
-                    return Err(Error::new(ErrorClass::BadData, why));
+                    return Err(Error::config(
+                        "rows without a cursor value appeared while loading. Give them one, or \
+                         merge by key instead",
+                    ));
                 }
             }
             let windows = now.iter().map(|s| s.as_ref().map(|s| s.window.clone())).collect();
@@ -339,6 +348,7 @@ impl Run<'_> {
             };
             self.source(Request::FinishRead)?;
             if exists && last && load.chunk == load.first && moved.rows.iter().all(|n| *n == 0) {
+                tally.waiting = self.waiting(&now, &moved.rows);
                 tally.reject(&moved);
                 return Ok(End::Done);
             }
@@ -360,6 +370,7 @@ impl Run<'_> {
             });
             let same_session = self.commit(load, tally, &moved, last, reached.collect())?;
             if last {
+                tally.waiting = self.waiting(&now, &moved.rows);
                 return Ok(End::Done);
             }
             if !same_session {
@@ -368,6 +379,18 @@ impl Run<'_> {
             width = width.map(|w| cursor::next_width(w, moved.rows[0], wanted));
             load.chunk += 1;
         }
+    }
+
+    /// What an append leaves for later, given the last window of each stream and its rows.
+    fn waiting(&self, steps: &[Option<Step>], rows: &[u64]) -> Vec<Option<Waiting>> {
+        let merge = pair_sink(self.pair.as_ref()).capabilities().require(Feature::Merge).is_ok();
+        let each = steps.iter().zip(rows).map(|(step, rows)| {
+            let step = step.as_ref()?;
+            let (value, certain) = step.waiting(*rows)?;
+            let (column, value) = (step.window.cursor.clone(), value.clone());
+            Some(Waiting { column, value, certain, next: load_at_once(merge) })
+        });
+        each.collect()
     }
 
     /// Reads whatever is new since a position, until there is no more.

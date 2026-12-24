@@ -124,7 +124,20 @@ pub struct StreamReport {
     /// Zero if there was nothing new.
     pub commits: u32,
     pub retries: u32,
+    pub waiting: Option<Box<Waiting>>,
     pub failure: Option<Failure>,
+}
+
+/// Append leaves out the rows with the cursor's newest value until a newer one appears, because
+/// more of them may still arrive. This load stopped before them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    pub column: String,
+    pub value: CursorValue,
+    /// Otherwise all of them may already be loaded, and only the source could tell.
+    pub certain: bool,
+    /// How to load them without waiting.
+    pub next: &'static str,
 }
 
 impl Runner {
@@ -358,7 +371,12 @@ impl Run<'_> {
             source: report.source.clone(),
             read: word("read").unwrap_or_default(),
             write: word("write").unwrap_or_default(),
-            status: if report.commits > 0 { "loaded" } else { "up_to_date" }.into(),
+            status: match (report.commits, &report.waiting) {
+                (0, None) => "up_to_date",
+                (0, Some(_)) => "nothing_new",
+                _ => "loaded",
+            }
+            .into(),
             rows: report.rows,
             rejected: report.rejected.count,
             commits: report.commits.into(),
@@ -390,6 +408,7 @@ fn report(s: &StreamPlan, tally: &Tally, i: usize, failure: Option<&Failure>) ->
         rejected: tally.rejected[i].clone(),
         commits: tally.commits,
         retries: tally.retries,
+        waiting: tally.waiting[i].clone().map(Box::new),
         failure: failure.cloned(),
     }
 }

@@ -339,6 +339,17 @@ impl Planner<'_> {
             }
             _ => {}
         }
+        if let (Read::Cursor { column }, WriteMode::Append) = (&read, write) {
+            // Whether another column is unique is only known once the read is open.
+            if info.primary_key != [column.as_str()] {
+                let why = format!(
+                    "unless the source keeps {column} unique, rows with its newest value wait \
+                     until a newer one appears, because more may still arrive. {}",
+                    load_at_once(self.sink.can(Feature::Merge).is_ok())
+                );
+                choices.push(choice("newest", "may wait", &why));
+            }
+        }
         if !key.is_empty() {
             let why = if own_key { YOU } else { "the source's primary key" };
             choices.push(choice("key", key.join(", "), why));
@@ -542,6 +553,15 @@ impl Planner<'_> {
     }
 }
 
+/// How to avoid that an append waits.
+pub(crate) fn load_at_once(merge: bool) -> &'static str {
+    if merge {
+        "To load them at once, use a cursor whose values are unique, or `write: merge` with a key"
+    } else {
+        "To load them at once, use a cursor whose values are unique"
+    }
+}
+
 fn describe(read: &Read) -> String {
     match read {
         Read::Full => "full".into(),
@@ -718,6 +738,26 @@ mod tests {
                 (got, _) => panic!("case {n}: {got:?}"),
             }
         }
+    }
+
+    #[test]
+    fn an_append_that_may_wait_is_announced() {
+        let said = |cursor: Option<&str>, write, key: &[&str], limits: &[Feature]| {
+            let read = Some(cursor.map_or(Read::Full, |c| Read::Cursor { column: c.into() }));
+            let s = Stream { read, write: Some(write), ..wanted(id(None, "t")) };
+            let plan = go(&pipeline(vec![s]), &[], limits, &[table(id(None, "t"), key)]).unwrap();
+            let mut choices = plan.units[0].streams[0].choices.iter();
+            choices.find(|c| c.what == "newest").map(|c| c.why.clone())
+        };
+        use WriteMode::{Append, Merge, Replace};
+        assert!(said(Some("at"), Append, &["id"], &[]).unwrap().contains("write: merge"));
+        assert!(!said(Some("at"), Append, &[], &[Feature::Merge]).unwrap().contains("merge"));
+        // One column of a key can repeat.
+        assert!(said(Some("id"), Append, &["id", "at"], &[]).is_some());
+        assert_eq!(said(Some("id"), Append, &["id"], &[]), None);
+        assert_eq!(said(Some("at"), Merge, &["id"], &[]), None);
+        assert_eq!(said(None, Append, &["id"], &[]), None);
+        assert_eq!(said(None, Replace, &["id"], &[]), None);
     }
 
     #[test]

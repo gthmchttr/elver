@@ -45,6 +45,10 @@ off.
 
 If a system cannot be reached, a warning says why and when Elver tries again.
 
+After an append by cursor, `run` says if rows with the newest value are not loaded yet, and why
+(see [cursors](pipeline-file.md#streams)). A stream without new rows is then `nothing new` instead of
+`up to date`, and `status` says it holds everything *before* that value.
+
 `status` shows a run as `running`, `succeeded`, `failed`, `cancelled`, or `interrupted` if it was
 killed.
 
@@ -53,6 +57,10 @@ killed.
 `yes` or `unknown`), `destination` (how that is known) and `next`. If nothing could be started,
 failures are in `problems`; for a mistake in the file these have `file`, `line` and `column`
 instead. Failures of single streams are in `streams[].failure`.
+
+Rows that wait are in `streams[].waiting` of `run`, with `column`, `value` and `certain`: `false` if
+only the source can tell whether there are any. `plan` has `newest_may_wait`, and `status` has
+`up_to`, where `inclusive` tells if rows with that very value are loaded.
 
 The value of a setting is never shown. Where a connector's message contains one, its name stands
 there instead, as in `cannot open <path>`.

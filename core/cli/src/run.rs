@@ -6,7 +6,7 @@ use crate::ui::*;
 use crate::{failure_json, failure_text, label, print_json, Outcome, CANCELLED, FAILED};
 use elver_config::{Pipeline, Read};
 use elver_protocol::ErrorClass;
-use elver_runner::{Cancel, Event, Failure, Runner, StreamReport};
+use elver_runner::{Cancel, Event, Failure, Runner, StreamReport, Waiting};
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -129,7 +129,11 @@ impl Follower {
                 self.mark = Instant::now();
                 let how = match &report.failure {
                     Some(_) => "failed".into(),
-                    None => format!("done, {} in {}", count(report.rows, "row"), duration(time)),
+                    None => {
+                        let wait = report.waiting.as_ref().map(|w| "; ".to_owned() + &waiting(w));
+                        let rows = count(report.rows, "row");
+                        format!("done, {rows} in {}{}", duration(time), wait.unwrap_or_default())
+                    }
                 };
                 self.plain(format!("{}: {how}", report.target));
                 let (done, of) = (now.done + 1, now.of);
@@ -198,6 +202,9 @@ pub fn run(
                 "seconds": time.as_secs_f64(),
                 "rejected": {"count": s.rejected.count, "samples": s.rejected.samples},
                 "commits": s.commits, "retries": s.retries,
+                "waiting": s.waiting.as_ref().map(|w| json!({
+                    "column": w.column, "value": cursor_value(&w.value), "certain": w.certain,
+                })),
                 "failure": s.failure.as_ref().map(failure_json),
             })
         });
@@ -245,6 +252,7 @@ fn summary(
         let result = match &s.failure {
             Some(f) if f.class == ErrorClass::Cancelled => "cancelled",
             Some(_) => "failed",
+            None if s.commits == 0 && s.waiting.is_some() => "nothing new",
             None if s.commits == 0 => "up to date",
             None => "loaded",
         };
@@ -259,6 +267,18 @@ fn summary(
         ]
     };
     out += &table(style, &columns, &streams.iter().zip(times).map(line).collect::<Vec<_>>()).0;
+    let held: Vec<_> = streams.iter().filter_map(|s| Some((s, s.waiting.as_ref()?))).collect();
+    if let Some((_, first)) = held.first() {
+        out.push('\n');
+        for (s, w) in &held {
+            let line = clean(&format!("{}: {}", s.target, waiting(w)));
+            writeln!(out, "{}", style.wrap(&line, 2)).unwrap();
+        }
+        let why =
+            "Append waits for a newer value, because more rows with this one may still arrive";
+        // The same for all, as it depends on the destination.
+        writeln!(out, "{}", style.wrap(&format!("{why}. {}.", first.next), 0)).unwrap();
+    }
     for s in streams.iter().filter(|s| s.rejected.count > 0) {
         let (n, name) = (s.rejected.count, clean(&s.target));
         writeln!(out, "\n{name}: {} rejected", style.warn(&count(n, "row"))).unwrap();
@@ -270,6 +290,12 @@ fn summary(
         }
     }
     out
+}
+
+fn waiting(w: &Waiting) -> String {
+    let may = if w.certain { "are" } else { "may be" };
+    let value = fit(&cursor_value(&w.value), 40);
+    format!("rows with the newest {}, {value}, {may} not loaded yet", w.column)
 }
 
 fn failures(ui: &Ui, streams: &[StreamReport]) {

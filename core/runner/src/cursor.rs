@@ -19,6 +19,16 @@ pub struct Step {
     /// There is certainly nothing in the window.
     pub idle: bool,
     pub warning: Option<String>,
+    held: Held,
+}
+
+/// Are rows tied on the newest value left out?
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Held {
+    No,
+    Yes,
+    /// Only the source can compare the newest value with what was loaded. New rows prove it.
+    IfRows,
 }
 
 impl Step {
@@ -29,6 +39,17 @@ impl Step {
     /// moves backwards, and only the source knows how it sorts text.
     pub fn after(&self, loaded: Option<&Bound>, rows: u64) -> Option<Bound> {
         if rows == 0 { loaded } else { self.upto.as_ref() }.cloned()
+    }
+
+    /// The value whose rows wait for a newer one, and whether there are certainly any, once `rows`
+    /// rows were loaded.
+    pub fn waiting(&self, rows: u64) -> Option<(&CursorValue, bool)> {
+        let certain = match self.held {
+            Held::No => return None,
+            Held::Yes => true,
+            Held::IfRows => rows > 0,
+        };
+        Some((&self.upto.as_ref()?.value, certain))
     }
 
     /// Takes a window of at most `width` off the front, leaving the rest in `self`. `None` if it
@@ -80,9 +101,9 @@ pub fn next(
     if seen.has_nulls && !merge {
         let why = format!(
             "some rows have no value in cursor {column:?}, so append cannot tell whether they \
-             were already loaded"
+             were already loaded. Give them one, or merge by key instead"
         );
-        return Err(Error::new(ErrorClass::BadData, why));
+        return Err(Error::config(why));
     }
     let went_back = match (loaded, &seen.max) {
         (Some(b), Some(max)) => place(max).zip(place(&b.value)).is_some_and(|(m, b)| m < b),
@@ -106,7 +127,8 @@ pub fn next(
         let mut window = window(lower, upper(true));
         window.include_nulls = seen.has_nulls;
         let idle = seen.max.is_none() && !seen.has_nulls;
-        return Ok(Step { upto: window.upper.clone(), window, idle, warning });
+        let upto = window.upper.clone();
+        return Ok(Step { upto, window, idle, warning, held: Held::No });
     }
     let upper = upper(seen.unique);
     let idle = match (loaded, &upper) {
@@ -114,8 +136,28 @@ pub fn next(
         (Some(b), Some(u)) => went_back || (b.value == u.value && (b.inclusive || !u.inclusive)),
         (None, _) => false,
     };
+    let held = match (loaded, &seen.max) {
+        _ if seen.unique => Held::No,
+        (_, None) => Held::No,
+        (None, _) => Held::Yes,
+        (Some(b), Some(max)) if b.value == *max => {
+            if b.inclusive {
+                warning = Some(format!(
+                    "cursor {column:?} is not unique, but the rows with its newest value are \
+                     loaded. Any that were added with that same value since are missed"
+                ));
+                Held::No
+            } else {
+                Held::Yes
+            }
+        }
+        (Some(_), Some(max)) if place(max).is_none() => Held::IfRows,
+        // What was held back has been deleted, and the rest is loaded.
+        _ if went_back => Held::No,
+        _ => Held::Yes,
+    };
     let lower = loaded.map(|b| Bound { value: b.value.clone(), inclusive: !b.inclusive });
-    Ok(Step { window: window(lower, upper.clone()), upto: upper, idle, warning })
+    Ok(Step { window: window(lower, upper.clone()), upto: upper, idle, warning, held })
 }
 
 /// The rest of a whole table that is read in key order. Rows added meanwhile are included.
@@ -123,7 +165,7 @@ pub fn rest_of_table(key: &str, loaded: Option<&Bound>, seen: &CursorBounds) -> 
     let upper = seen.max.clone().map(|value| Bound { value, inclusive: true });
     let lower = loaded.map(|b| Bound { inclusive: false, ..b.clone() });
     let window = Window { cursor: key.into(), lower, upper, include_nulls: false };
-    Step { window, upto: None, idle: false, warning: None }
+    Step { window, upto: None, idle: false, warning: None, held: Held::No }
 }
 
 /// Opens the end of the last window of [`rest_of_table`], the only one to hold rows without a key.
@@ -230,9 +272,43 @@ mod tests {
     }
 
     #[test]
+    fn rows_that_wait_are_reported() {
+        let run = |loaded, newest, unique, rows| {
+            let step = step(false, loaded, seen(newest, unique, false));
+            step.waiting(rows).map(|(v, certain)| (v.clone(), certain))
+        };
+        let nine = Some((CursorValue::Int(9), true));
+        assert_eq!(run(None, Some(9), false, 0), nine);
+        assert_eq!(run(int(5, false), Some(9), false, 3), nine);
+        assert_eq!(run(int(9, false), Some(9), false, 0), nine);
+        for (loaded, newest, unique) in [
+            (None, Some(9), true),
+            (int(9, false), Some(9), true),
+            (None, None, false),
+            (int(9, false), Some(8), false),
+            (int(9, true), Some(9), false),
+        ] {
+            assert_eq!(run(loaded, newest, unique, 0), None);
+        }
+        assert!(step(true, None, seen(Some(9), false, false)).waiting(9).is_none(), "merge");
+        // Rows that come after the uniqueness was dropped cannot be told apart.
+        assert!(step(false, int(9, true), seen(Some(9), false, false)).warning.is_some());
+
+        // Text may have gone back, which only new rows disprove.
+        let text = |v: &str| CursorValue::Text(v.into());
+        let now = CursorBounds { max: Some(text("b")), unique: false, has_nulls: false };
+        let certain = |loaded: &str, rows| {
+            let loaded = Bound { value: text(loaded), inclusive: false };
+            let step = next("c", false, Some(&loaded), &now, LOOKBACK).unwrap();
+            step.waiting(rows).unwrap().1
+        };
+        assert_eq!([certain("a", 0), certain("a", 1), certain("b", 0)], [false, true, true]);
+    }
+
+    #[test]
     fn append_refuses_rows_it_cannot_track() {
         let e = next("c", false, None, &seen(Some(1), true, true), LOOKBACK).unwrap_err();
-        assert_eq!(e.class, ErrorClass::BadData);
+        assert!(e.class == ErrorClass::Config && e.message.contains("merge by key"), "{e}");
     }
 
     #[test]
@@ -343,6 +419,7 @@ mod tests {
         mut load: impl FnMut(usize, Row),
     ) -> (BTreeMap<usize, Row>, BTreeSet<(usize, Row)>) {
         let (mut table, mut clock, mut loaded) = (BTreeMap::<usize, Row>::new(), 1, None);
+        let mut history = BTreeSet::<(usize, Row)>::new();
         // A version replaced before any run is rightly never loaded.
         let (mut due, mut ids) = (BTreeSet::new(), 0..);
         for op in ops.into_iter().chain([Op::Run(1000, 99)]) {
@@ -379,12 +456,21 @@ mod tests {
                             table.iter().filter(|(_, r)| inside(&now.window, r.0)).collect();
                         assert!(!now.idle || rows.is_empty());
                         rows.iter().for_each(|(id, r)| load(**id, **r));
+                        history.extend(rows.iter().map(|(id, r)| (**id, **r)));
                         loaded = now.after(loaded.as_ref(), rows.len() as u64);
                         if piece.is_none() {
                             // Rows tied on the newest value may wait; all others must be there.
                             let held = |r: &Row| !merge && !unique && r.0 == max;
                             let all = table.iter().filter(|(_, r)| !held(r));
                             due.extend(all.map(|(id, r)| (*id, *r)));
+                            // Nobody is told of rows that do not wait, nor left to wonder.
+                            let left =
+                                table.iter().any(|(id, r)| !merge && !history.contains(&(*id, *r)));
+                            match now.waiting(rows.len() as u64) {
+                                Some((_, true)) => assert!(left),
+                                Some((_, false)) => assert!(text),
+                                None => assert!(!left),
+                            }
                             break;
                         }
                     }

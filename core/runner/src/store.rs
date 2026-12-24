@@ -27,7 +27,7 @@ CREATE TABLE streams (
     source TEXT NOT NULL,
     read_mode TEXT NOT NULL,
     write_mode TEXT NOT NULL,
-    status TEXT NOT NULL,       -- loaded, up_to_date, failed
+    status TEXT NOT NULL,       -- loaded, up_to_date, nothing_new (but rows wait), failed
     rows INTEGER NOT NULL,
     rejected INTEGER NOT NULL,
     commits INTEGER NOT NULL,
