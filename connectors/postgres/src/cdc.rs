@@ -413,8 +413,11 @@ fn track(
         let (a, b) = (row.next().flatten(), row.next().flatten());
         a.zip(b).ok_or_else(garbled)
     };
-    let files = "SELECT relid::oid::text, coalesce(pg_relation_filenode(relid), 0)::text \
-                 FROM pg_partition_tree($1::oid) WHERE isleaf ORDER BY relid::oid";
+    // A table without partitions is not in its own tree.
+    let files = "SELECT oid::text, coalesce(pg_relation_filenode(oid), 0)::text FROM pg_class \
+                 WHERE relkind <> 'p' AND (oid = $1::oid \
+                 OR oid IN (SELECT relid FROM pg_partition_tree($1::oid) WHERE isleaf)) \
+                 ORDER BY pg_class.oid";
     let numbered = "SELECT relnatts::text FROM pg_class WHERE oid = $1::oid";
     let numbered = db.query(numbered, &[&oid])?.into_iter().flatten().flatten().next();
     Ok(Tracked {
@@ -809,10 +812,12 @@ fn follow(
     let mut relations = vec![];
     for was in &tracked {
         let table = was.table();
-        relations.push(
-            catalog::look_for(&mut db, &table)?
-                .ok_or_else(|| position_lost(format!("{} was dropped or renamed", table.sql())))?,
-        );
+        let found = catalog::look_for(&mut db, &table)?;
+        // Before the publication is looked at, which does not have a new table of this name.
+        let found = found.filter(|relation| relation.oid == was.oid).ok_or_else(|| {
+            position_lost(format!("{} was dropped, renamed or created again", table.sql()))
+        })?;
+        relations.push(found);
     }
     let mut now = track_all(&mut db, &old.publication, &relations)?;
     for ((was, now), relation) in tracked.iter().zip(&now).zip(&relations) {
@@ -878,9 +883,6 @@ fn same_table(
 ) -> Result<()> {
     let name = relation.table.sql();
     let lost = |why: String| Err(position_lost(format!("{name} {why}")));
-    if was.oid != now.oid {
-        return lost("was dropped and created again".into());
-    }
     if was.member != now.member {
         return lost("was taken out of the publication for a while".into());
     }
@@ -895,6 +897,12 @@ fn same_table(
                 return lost(format!(
                     "got column {column:?} with a default, which filled old rows without a trace in \
                      the log"
+                ));
+            }
+            if was.columns.iter().any(|c| c.name == *column) {
+                return lost(format!(
+                    "had column {column:?} replaced by a new one, which emptied it in old rows \
+                     without a trace in the log"
                 ));
             }
             altered = true;
@@ -924,7 +932,7 @@ fn same_table(
     }
     let has = |t: &Tracked, part: u32| t.files.iter().any(|f| f.0 == part);
     for (part, _) in now.files.iter().filter(|p| !has(was, p.0)) {
-        if attached_with_rows(db, *part)? {
+        if attached_with_rows(db, now.oid, *part)? {
             return lost(format!(
                 "got a partition (number {part}) that already had rows, which are not in the log"
             ));
@@ -952,18 +960,25 @@ pub fn same_values((a, a_mod): (u32, i32), (b, b_mod): (u32, i32)) -> bool {
 
 /// A partition is usually created as one, and then everything in it is in the log. If it was a
 /// table before, look for rows older than the moment it was attached.
-fn attached_with_rows(db: &mut Connection, part: u32) -> Result<bool> {
-    let sql = "SELECT i.xmin::text, c.oid::regclass::text FROM pg_inherits i \
-               JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_type t ON t.oid = c.reltype \
-               WHERE c.oid = $1::oid AND i.xmin <> t.xmin";
-    let Some(row) = db.query(sql, &[&part.to_string()])?.pop() else { return Ok(false) };
-    let row: Vec<String> = row.into_iter().flatten().collect();
-    let [attached, table] = &row[..] else { return Err(garbled()) };
-    let older = format!(
-        "SELECT 'yes' FROM {table} WHERE age(xmin) > age('{attached}'::xid) \
-         AND xmin <> '{attached}'::xid LIMIT 1"
-    );
-    Ok(one(db, &older)?.is_some())
+fn attached_with_rows(db: &mut Connection, root: u32, part: u32) -> Result<bool> {
+    // Rows can also have come with a partition that has partitions itself.
+    let sql = "SELECT i.xmin::text, i.cmin::text, $2::oid::regclass::text FROM pg_inherits i \
+               WHERE inhrelid IN (SELECT relid FROM pg_partition_ancestors($2::oid)) \
+               AND inhrelid IN (SELECT relid FROM pg_partition_tree($1::oid)) \
+               AND inhrelid <> $1::oid";
+    for row in db.query(sql, &[&root.to_string(), &part.to_string()])? {
+        let row: Vec<String> = row.into_iter().flatten().collect();
+        let [attached, command, table] = &row[..] else { return Err(garbled()) };
+        // A negative age is one of more than two billion transactions.
+        let older = format!(
+            "SELECT 'yes' FROM {table} WHERE age(xmin) > age('{attached}'::xid) OR age(xmin) < 0 \
+             OR (xmin = '{attached}'::xid AND cmin::text::int8 < {command}) LIMIT 1"
+        );
+        if one(db, &older)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct Later {
