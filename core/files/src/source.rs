@@ -664,7 +664,8 @@ impl<F: Format> Snapshot for View<F> {
         let partitions =
             (0..).zip(self.pieces(stream, spec.target_partitions)?).map(|(index, p)| {
                 let window = spec.window.clone();
-                let descriptor = json!(Descriptor { pieces: p, columns: columns.clone(), all, window });
+                let descriptor =
+                    json!(Descriptor { pieces: p, columns: columns.clone(), all, window });
                 Partition { index, descriptor }
             });
         let fields: Vec<_> = columns.iter().map(|c| s.schema.fields[*c].clone()).collect();
