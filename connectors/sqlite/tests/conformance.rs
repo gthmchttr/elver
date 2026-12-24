@@ -129,8 +129,11 @@ fn insert(connection: &Connection, table: &TableDef, rows: &[Row]) -> rusqlite::
     for row in rows {
         let bound = table.schema.fields.iter().zip(row).map(|(f, c)| bind(&f.ty, c));
         let (values, params): (Vec<_>, Vec<_>) = bound.unzip();
-        let values: Vec<_> =
-            values.iter().enumerate().map(|(i, v)| v.replace("?1", &format!("?{}", i + 1))).collect();
+        let values: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v.replace("?1", &format!("?{}", i + 1)))
+            .collect();
         let sql = format!("INSERT INTO {} VALUES ({})", quote(&table.name), values.join(", "));
         connection.prepare_cached(&sql)?.execute(params_from_iter(params))?;
     }

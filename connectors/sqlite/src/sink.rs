@@ -180,7 +180,8 @@ fn info(connection: &Connection, table: &str) -> Result<Option<Info>> {
     let rows = db::query(connection, columns, &[name])?;
     let index = "SELECT name FROM pragma_index_list($1) WHERE origin = 'pk'";
     let keys = rows.iter().filter(|r| r[3].as_deref() != Some("0")).count();
-    let has_alias = !without_rowid && keys == 1 && db::query(connection, index, &[name])?.is_empty();
+    let has_alias =
+        !without_rowid && keys == 1 && db::query(connection, index, &[name])?.is_empty();
 
     let mut columns = vec![];
     let mut unknown = vec![];
@@ -436,9 +437,13 @@ impl Sqlite {
                     && types::affinity(&c.declared) != Affinity::Text
             });
             // SQLite writes a floating point number with 15 digits, which may not be all of it.
-            let lost = format!("typeof({name}) = 'real' AND CAST(CAST({name} AS TEXT) AS REAL) <> {name}");
+            let lost =
+                format!("typeof({name}) = 'real' AND CAST(CAST({name} AS TEXT) AS REAL) <> {name}");
             if becomes_text && self.any(table, &lost)? {
-                return Err(unable(format!("column {:?} holds numbers that text would cut off", c.name)));
+                return Err(unable(format!(
+                    "column {:?} holds numbers that text would cut off",
+                    c.name
+                )));
             }
             selected.push(match widened {
                 Some((_, T::Decimal { scale, .. })) => format!("elver_rescale({name}, {scale})"),
@@ -492,7 +497,8 @@ impl Sqlite {
 
     /// Broken references, for every table with a foreign key from or to a target.
     fn broken_references(&mut self) -> Result<HashMap<String, u64>> {
-        let sql = "SELECT DISTINCT m.name, lower(m.name), lower(f.\"table\") FROM sqlite_schema m, \
+        let sql =
+            "SELECT DISTINCT m.name, lower(m.name), lower(f.\"table\") FROM sqlite_schema m, \
                    pragma_foreign_key_list(m.name) f WHERE m.type = 'table' \
                    AND m.name NOT LIKE '\\_elver\\_%' ESCAPE '\\'";
         let mut broken = HashMap::new();
@@ -556,12 +562,7 @@ impl Dialect for Sqlite {
         Ok(rows.into_iter().flatten().flatten().map(|name| like.sibling(name)).collect())
     }
 
-    fn writer(
-        &mut self,
-        stage: &Stage,
-        _: Slot,
-        cancel: &Cancel,
-    ) -> Result<Box<dyn StageWriter>> {
+    fn writer(&mut self, stage: &Stage, _: Slot, cancel: &Cancel) -> Result<Box<dyn StageWriter>> {
         // Rows appended straight into the user's table meet its declarations here.
         let target = match stage.direct {
             true => Some(self.existing(&stage.table)?),
@@ -574,10 +575,8 @@ impl Dialect for Sqlite {
             .iter()
             .map(|f| {
                 let column = target.as_ref()?.column(&f.name)?;
-                let numbers = !matches!(
-                    types::affinity(&column.declared),
-                    Affinity::Text | Affinity::Blob
-                );
+                let numbers =
+                    !matches!(types::affinity(&column.declared), Affinity::Text | Affinity::Blob);
                 let check = match f.ty {
                     _ if column.alias => Check::NotNull,
                     T::Decimal { .. } | T::NumericText if numbers => Check::Number,

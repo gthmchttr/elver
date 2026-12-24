@@ -280,8 +280,8 @@ pub fn number_keeps(text: &str) -> bool {
 /// a number into one.
 pub fn text_keeps(text: &str) -> bool {
     let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
-    let numeric = trimmed.bytes().all(|b| b"0123456789+-.eE".contains(&b))
-        && trimmed.parse::<f64>().is_ok();
+    let numeric =
+        trimmed.bytes().all(|b| b"0123456789+-.eE".contains(&b)) && trimmed.parse::<f64>().is_ok();
     !numeric || text.parse::<i64>().is_ok_and(|n| n.to_string() == text)
 }
 

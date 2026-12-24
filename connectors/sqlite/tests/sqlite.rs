@@ -156,13 +156,7 @@ fn copy(from: &Path, to: &Path, names: &[&str], mode: WriteMode, run_id: &str) -
 }
 
 /// One load of rows straight into the sink.
-fn put(
-    files: &Files,
-    path: &Path,
-    table: &TableDef,
-    mode: WriteMode,
-    rows: &[Row],
-) -> Result<()> {
+fn put(files: &Files, path: &Path, table: &TableDef, mode: WriteMode, rows: &[Row]) -> Result<()> {
     let sink = connector(Role::Sink, path);
     // Every load is a run of its own.
     let run = files.lane().token;
@@ -302,8 +296,7 @@ fn every_partition_starts_from_the_same_version_while_another_program_commits() 
             open(&source, "t", None).unwrap();
             let plan = plan(&source, spec(4)).unwrap();
             let (rows, _) = read(&files, &source, &plan).unwrap();
-            let total: i64 =
-                rows.iter().map(|r| if let Cell::Int(v) = r[1] { v } else { 0 }).sum();
+            let total: i64 = rows.iter().map(|r| if let Cell::Int(v) = r[1] { v } else { 0 }).sum();
             if total != 400_000 || rows.len() != 400 {
                 wrong.push(total);
             }
@@ -509,7 +502,13 @@ fn cursors_order_as_the_values_mean_and_claim_uniqueness_only_when_true() {
         ("dec", decimal("10.00"), false, decimal("9.5"), 1),
         ("num", decimal("10"), true, decimal("9.5"), 1),
         ("r", decimal("1.5"), false, decimal("0.5"), 1),
-        ("at", time.clone(), false, CursorValue::TimestampMicros { micros: 978_339_600_000_000, utc: false }, 1),
+        (
+            "at",
+            time.clone(),
+            false,
+            CursorValue::TimestampMicros { micros: 978_339_600_000_000, utc: false },
+            1,
+        ),
         ("d", CursorValue::Date(11_688), true, CursorValue::Date(11_323), 1),
         ("name", CursorValue::Text("B".into()), true, CursorValue::Text("A".into()), 1),
         ("loose", CursorValue::Text("B".into()), false, CursorValue::Text("A".into()), 1),
@@ -537,7 +536,10 @@ const KEPT: &str = "
     DELETE FROM log";
 
 fn schema_of(path: &Path) -> Vec<String> {
-    query(path, "SELECT type, name, sql FROM sqlite_schema WHERE tbl_name NOT LIKE '\\_%' ESCAPE '\\'")
+    query(
+        path,
+        "SELECT type, name, sql FROM sqlite_schema WHERE tbl_name NOT LIKE '\\_%' ESCAPE '\\'",
+    )
 }
 
 #[test]
@@ -612,15 +614,21 @@ fn nothing_on_the_target_may_skip_or_replace_rows_unnoticed() {
     let one = vec![Cell::Int(1)];
     let cases = [
         (ids("ignored"), vec![one.clone(), one.clone()]),
-        (table("replaced", &[("id", T::Int64), ("v", T::Text)], &[]), vec![vec![
-            Cell::Int(1),
-            Cell::text("theirs"),
-        ]]),
+        (
+            table("replaced", &[("id", T::Int64), ("v", T::Text)], &[]),
+            vec![vec![Cell::Int(1), Cell::text("theirs")]],
+        ),
         (ids("skipping"), vec![one]),
     ];
     for (target, rows) in cases {
         let refused = put(&files, &to, &target, WriteMode::Append, &rows);
         assert!(refused.is_err(), "{}", target.name);
+    }
+    // A replace of such a table stages its rows first and moves them over at the commit.
+    for name in ["ignored", "skipping"] {
+        let rows = [vec![Cell::Int(1)], vec![Cell::Int(1)]];
+        let refused = put(&files, &to, &ids(name), WriteMode::Replace, &rows);
+        assert_eq!(refused.unwrap_err().class, ErrorClass::BadData, "{name}");
     }
     assert_eq!(query(&to, "SELECT * FROM replaced"), ["1 | mine"]);
     assert_eq!(query(&to, "SELECT count(*) FROM ignored"), ["0"]);
@@ -705,7 +713,10 @@ fn widening_a_column_keeps_rows_ids_indexes_triggers_and_values() {
     assert_eq!(query(&to, "SELECT count(*) FROM log"), ["1"]);
     assert_eq!(query(&to, "SELECT count(*) FROM seen"), ["4"]);
     let sql = query(&to, "SELECT sql FROM sqlite_schema WHERE name = 't'").remove(0);
-    assert!(sql.contains("INTEGER NOT NULL") && sql.contains("DECIMAL_TEXT(20,4) DEFAULT"), "{sql}");
+    assert!(
+        sql.contains("INTEGER NOT NULL") && sql.contains("DECIMAL_TEXT(20,4) DEFAULT"),
+        "{sql}"
+    );
     assert_eq!(query(&to, "SELECT name FROM pragma_index_list('t')"), ["by_v"]);
 }
 

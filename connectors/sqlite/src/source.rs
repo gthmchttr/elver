@@ -174,7 +174,8 @@ impl SqliteSource {
         let has_rowid = kind == "table" && without_rowid == "0";
         // `INTEGER PRIMARY KEY` is the row id itself, which is never null.
         let index = "SELECT name FROM pragma_index_list($1) WHERE origin = 'pk'";
-        let is_rowid = has_rowid && key.len() == 1 && db::query(connection, index, &[name])?.is_empty();
+        let is_rowid =
+            has_rowid && key.len() == 1 && db::query(connection, index, &[name])?.is_empty();
 
         let mut columns = vec![];
         let mut unknown = vec![];
@@ -317,7 +318,9 @@ impl Source for SqliteSource {
         for stream in &spec.streams {
             let id = &stream.stream;
             if let Some(n) = id.namespace.as_deref().filter(|n| !n.eq_ignore_ascii_case("main")) {
-                return Err(Error::config(format!("SQLite has no schema {n:?}; name the table only")));
+                return Err(Error::config(format!(
+                    "SQLite has no schema {n:?}; name the table only"
+                )));
             }
             let relation = self.describe(&guard, &id.name).map_err(|e| self.settings.context(e))?;
             bounds.push(match &stream.cursor {
@@ -491,7 +494,8 @@ fn unique(connection: &Connection, relation: &Relation, column: &str) -> Result<
         return Ok(true);
     }
     let indexes = "SELECT name FROM pragma_index_list($1) WHERE \"unique\" AND NOT partial";
-    for index in db::query(connection, indexes, &[&relation.name])?.into_iter().flatten().flatten() {
+    for index in db::query(connection, indexes, &[&relation.name])?.into_iter().flatten().flatten()
+    {
         let columns = "SELECT name, coll FROM pragma_index_xinfo($1) WHERE key";
         let columns = db::query(connection, columns, &[&index])?;
         let [only] = &columns[..] else { continue };
@@ -499,11 +503,10 @@ fn unique(connection: &Connection, relation: &Relation, column: &str) -> Result<
             continue;
         }
         // Unique under another collation says nothing about the column's own.
-        let collation = connection
-            .column_metadata(Some("main"), &relation.name, column)
-            .map_err(db::failed)?
-            .1;
-        let collation = collation.map_or_else(|| "BINARY".into(), |c| c.to_string_lossy().into_owned());
+        let collation =
+            connection.column_metadata(Some("main"), &relation.name, column).map_err(db::failed)?.1;
+        let collation =
+            collation.map_or_else(|| "BINARY".into(), |c| c.to_string_lossy().into_owned());
         if only[1].as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&collation)) {
             return Ok(true);
         }
@@ -643,9 +646,8 @@ impl View {
         let sql = format!(
             "SELECT (SELECT min({rowid}) FROM {table}), (SELECT max({rowid}) FROM {table})"
         );
-        let ends: (Option<i64>, Option<i64>) = connection
-            .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(db::failed)?;
+        let ends: (Option<i64>, Option<i64>) =
+            connection.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db::failed)?;
         let (Some(first), Some(last)) = ends else { return whole() };
         let (first, last) = (i128::from(first), i128::from(last));
         let wanted = i128::from(wanted);
@@ -767,7 +769,7 @@ fn read(
     let mut scratch = String::new();
     while let Some(row) = found.next().map_err(db::failed)? {
         seen += 1;
-        if seen % 4096 == 0 {
+        if seen.is_multiple_of(4096) {
             cancel.check()?;
         }
         let mut wrong = None;
@@ -841,7 +843,10 @@ fn append(
         Builder::Int64(b) => put!(b, value.as_i64().ok()),
         Builder::Float64(b) => put!(b, float()),
         Builder::Float32(b) => {
-            put!(b, float().map(|v| (v, v as f32)).filter(|(v, s)| f64::from(*s) == *v).map(|v| v.1))
+            put!(
+                b,
+                float().map(|v| (v, v as f32)).filter(|(v, s)| f64::from(*s) == *v).map(|v| v.1)
+            )
         }
         Builder::Decimal(b) => {
             let T::Decimal { precision, scale } = *ty else { return false };
@@ -864,10 +869,14 @@ fn append(
         Builder::Text(b) => match (ty, value) {
             (T::Text, _) => put!(b, text()),
             (T::NumericText, Integer(v)) => put!(b, Some(v.to_string())),
-            (T::NumericText, Real(v)) => put!(b, Some(v).filter(|v| v.is_finite()).map(|v| v.to_string())),
+            (T::NumericText, Real(v)) => {
+                put!(b, Some(v).filter(|v| v.is_finite()).map(|v| v.to_string()))
+            }
             (T::NumericText, _) => put!(b, text().filter(|t| types::is_decimal(t))),
             (T::Json, Integer(v)) => put!(b, Some(v.to_string())),
-            (T::Json, Real(v)) => put!(b, Some(v).filter(|v| v.is_finite()).map(|v| format!("{v:?}"))),
+            (T::Json, Real(v)) => {
+                put!(b, Some(v).filter(|v| v.is_finite()).map(|v| format!("{v:?}")))
+            }
             (T::Json, _) => put!(b, text().filter(|t| is_json(t))),
             _ => false,
         },

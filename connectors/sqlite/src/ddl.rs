@@ -8,9 +8,8 @@ fn tokens(sql: &str) -> Vec<(usize, usize)> {
     let b = sql.as_bytes();
     let mut out = vec![];
     let mut i = 0;
-    let until = |from: usize, end: &str| {
-        sql[from..].find(end).map_or(b.len(), |at| from + at + end.len())
-    };
+    let until =
+        |from: usize, end: &str| sql[from..].find(end).map_or(b.len(), |at| from + at + end.len());
     while i < b.len() {
         let start = i;
         let rest = &b[i..];
@@ -66,8 +65,17 @@ fn unquoted(token: &str) -> String {
 /// The statement with another type for one column. `None` if the column is not found.
 pub fn retype(sql: &str, column: &str, ty: &str) -> Option<String> {
     const CONSTRAINTS: [&str; 11] = [
-        "constraint", "primary", "not", "null", "unique", "check", "default", "collate",
-        "references", "generated", "as",
+        "constraint",
+        "primary",
+        "not",
+        "null",
+        "unique",
+        "check",
+        "default",
+        "collate",
+        "references",
+        "generated",
+        "as",
     ];
     let all = tokens(sql);
     let text = |i: usize| all.get(i).map_or("", |&(s, e)| &sql[s..e]);

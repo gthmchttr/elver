@@ -1,12 +1,12 @@
 //! Opening a database file, the SQL functions every connection has, and what errors mean.
 
 use crate::types::{self, Form};
+use elver_sdk::protocol::ColumnType as T;
+use elver_sdk::{Error, ErrorClass, Result};
 use rusqlite::ffi;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
-use elver_sdk::protocol::ColumnType as T;
-use elver_sdk::{Error, ErrorClass, Result};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -148,10 +148,12 @@ pub fn failed(e: rusqlite::Error) -> Error {
         Some(C::OperationInterrupted) => (Cancelled, ""),
         Some(C::NotADatabase) => (Config, "the file is not a SQLite database: "),
         Some(C::DatabaseCorrupt) => (Fatal, "the database is damaged: "),
-        Some(C::CannotOpen | C::PermissionDenied | C::ReadOnly | C::AuthorizationForStatementDenied) => {
-            (Config, "check that the file and its directory can be read and written: ")
+        Some(
+            C::CannotOpen | C::PermissionDenied | C::ReadOnly | C::AuthorizationForStatementDenied,
+        ) => (Config, "check that the file and its directory can be read and written: "),
+        _ if message.contains("no such column") || message.contains("no such table") => {
+            (Schema, "")
         }
-        _ if message.contains("no such column") || message.contains("no such table") => (Schema, ""),
         _ if message.contains("no such collation") || message.contains("no such function") => (
             Schema,
             "the database uses a collation or function that only your own program defines: ",
@@ -167,9 +169,8 @@ mod tests {
 
     #[test]
     fn errors_are_classed_by_what_the_user_can_do() {
-        let class = |code| {
-            failed(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None)).class
-        };
+        let class =
+            |code| failed(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None)).class;
         assert_eq!(class(ffi::SQLITE_BUSY), ErrorClass::Transient);
         assert_eq!(class(ffi::SQLITE_CONSTRAINT), ErrorClass::BadData);
         assert_eq!(class(ffi::SQLITE_NOTADB), ErrorClass::Config);
