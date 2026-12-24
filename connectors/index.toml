@@ -12,3 +12,7 @@ path = "connectors/csv"
 [[connector]]
 name = "duckdb"
 path = "connectors/duckdb"
+
+[[connector]]
+name = "sqlite"
+path = "connectors/sqlite"

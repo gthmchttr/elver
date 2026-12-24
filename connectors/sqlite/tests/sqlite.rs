@@ -1,0 +1,834 @@
+//! What the conformance suite cannot know about: SQLite's own types, objects, locks and habits.
+
+use elver_sdk::protocol::{client::Client, ColumnType as T, *};
+use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::peer::{Capture, Feed};
+use elver_testkit::{lock, Load};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
+use std::time::Duration;
+use tempfile::TempDir;
+
+const LIMIT: Duration = Duration::from_secs(30);
+
+fn connector_with(role: Role, config: Value) -> Client {
+    let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-sqlite"));
+    let client = Client::spawn(command, LIMIT).unwrap();
+    client.call(Request::Configure { role, config }).unwrap();
+    client
+}
+
+fn connector(role: Role, path: &Path) -> Client {
+    connector_with(role, json!({ "path": path }))
+}
+
+struct Files {
+    dir: TempDir,
+}
+
+impl Files {
+    fn new() -> Self {
+        Self { dir: tempfile::Builder::new().prefix("elv").tempdir().unwrap() }
+    }
+    fn db(&self, name: &str, sql: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        run(&path, sql);
+        path
+    }
+    /// Lane sockets need names nothing used before.
+    fn lane(&self) -> LaneSpec {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        LaneSpec::new(self.dir.path(), &NEXT.fetch_add(1, Relaxed).to_string()).unwrap()
+    }
+}
+
+fn run(path: &Path, sql: &str) {
+    Connection::open(path).unwrap().execute_batch(sql).unwrap();
+}
+
+/// Each row's values as SQLite writes them, sorted.
+fn query(path: &Path, sql: &str) -> Vec<String> {
+    let connection = Connection::open(path).unwrap();
+    let mut statement = connection.prepare(sql).unwrap();
+    let columns = statement.column_count();
+    let row = |r: &rusqlite::Row| {
+        let values = (0..columns).map(|i| {
+            Ok(match r.get_ref(i)? {
+                rusqlite::types::ValueRef::Null => "-".into(),
+                rusqlite::types::ValueRef::Integer(v) => v.to_string(),
+                rusqlite::types::ValueRef::Real(v) => format!("{v:?}"),
+                rusqlite::types::ValueRef::Text(v) => String::from_utf8_lossy(v).into_owned(),
+                rusqlite::types::ValueRef::Blob(v) => format!("{v:?}"),
+            })
+        });
+        Ok(values.collect::<rusqlite::Result<Vec<String>>>()?.join(" | "))
+    };
+    let mut rows: Vec<String> =
+        statement.query_map([], row).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    rows.sort();
+    rows
+}
+
+fn stream(name: &str) -> StreamId {
+    StreamId { namespace: None, name: name.into() }
+}
+
+fn open(source: &Client, name: &str, cursor: Option<&str>) -> Result<Vec<Option<CursorBounds>>> {
+    let streams = vec![StreamOpen { stream: stream(name), cursor: cursor.map(Into::into) }];
+    let spec = OpenSpec { streams, mode: ReadMode::Table };
+    match source.call(Request::OpenRead(spec))? {
+        Response::ReadOpened(opened) => Ok(opened.cursors),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn spec(partitions: u32) -> ReadSpec {
+    ReadSpec { columns: None, window: None, target_partitions: partitions, max_rejected: 0 }
+}
+
+fn plan(source: &Client, spec: ReadSpec) -> Result<StreamPlan> {
+    match source.call(Request::PlanRead { stream: 0, spec })? {
+        Response::ReadPlan(plan) => Ok(plan),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn read_partition(
+    files: &Files,
+    source: &Client,
+    plan: &StreamPlan,
+    partition: Partition,
+) -> Result<(Vec<Row>, u64)> {
+    let schema = plan.lane_schema()?;
+    let lane = files.lane();
+    let capture = Capture::bind(&lane)?;
+    let waiting = source.send(Request::ReadPartition { stream: 0, partition, lane })?;
+    let mut early = None;
+    let got = capture
+        .accept(|| {
+            early = waiting.wait_timeout(Duration::ZERO);
+            early.as_ref().and_then(|r| r.as_ref().err().cloned())
+        })
+        .and_then(|s| capture.read(s, &schema));
+    let reply = match early {
+        Some(reply) => reply,
+        None => waiting.wait(),
+    };
+    let rejected = match reply? {
+        Response::Read { rejected, .. } => rejected.count,
+        other => panic!("{other:?}"),
+    };
+    Ok((got?, rejected))
+}
+
+/// Reads every partition of a planned stream, one after the other.
+fn read(files: &Files, source: &Client, plan: &StreamPlan) -> Result<(Vec<Row>, u64)> {
+    let (mut rows, mut rejected) = (vec![], 0);
+    for partition in plan.partitions.clone() {
+        let (got, bad) = read_partition(files, source, plan, partition)?;
+        rows.extend(got);
+        rejected += bad;
+    }
+    rows.sort();
+    Ok((rows, rejected))
+}
+
+/// Loads tables from one file into another, as the runner would.
+fn copy(from: &Path, to: &Path, names: &[&str], mode: WriteMode, run_id: &str) -> Result<()> {
+    let (source, sink) = (connector(Role::Source, from), connector(Role::Sink, to));
+    let streams: Vec<_> = names.iter().map(|n| stream(n)).collect();
+    let lanes = tempfile::Builder::new().prefix("elv").tempdir()?;
+    let load = Load {
+        source: &source,
+        sink: &sink,
+        streams: &streams,
+        run_id,
+        mode,
+        resume: None,
+        partitions: 1,
+        max_rejected: 0,
+        lanes: lanes.path(),
+    };
+    load.run().map(drop)
+}
+
+/// One load of rows straight into the sink.
+fn put(files: &Files, path: &Path, table: &TableDef, mode: WriteMode, rows: &[Row]) -> Result<()> {
+    let sink = connector(Role::Sink, path);
+    // Every load is a run of its own.
+    let run = files.lane().token;
+    let status = lock(&sink, &[stream(&table.name)], &run)?;
+    let alter = match &status[0].schema {
+        Some(existing) => table.schema.changes_for(existing)?,
+        None => vec![],
+    };
+    let load = StreamLoad {
+        schema: table.schema.clone(),
+        mode,
+        key: table.key.clone(),
+        changes: false,
+        alter,
+        dedup_cursor: None,
+    };
+    sink.call(Request::Prepare { streams: vec![load] })?;
+    let lane = files.lane();
+    sink.call(Request::BindLane { lane: lane.clone() })?;
+    let slot = Slot { stream: 0, partition: 0, chunk: 0 };
+    let waiting = sink.send(Request::WriteLane { lane: lane.clone(), slot })?;
+    let fed = Feed::connect(&lane, &table.schema).and_then(|mut feed| {
+        feed.send(rows)?;
+        feed.finish()
+    });
+    waiting.wait()?;
+    let commit = StreamCommit { staged_rows: fed?, state: json!({}) };
+    sink.call(Request::Commit(CommitSpec { chunk: 0, last: true, streams: vec![commit] }))?;
+    Ok(())
+}
+
+fn table(name: &str, columns: &[(&str, T)], key: &[&str]) -> TableDef {
+    TableDef::new(name, columns, key)
+}
+
+fn types_of(plan: &StreamPlan) -> Vec<T> {
+    plan.schema.fields.iter().map(|f| f.ty.clone()).collect()
+}
+
+/// Rows in a source, read with four partitions while `write` changes them between two of those.
+fn read_while_writing(mode: &str, write: impl Fn(&Path)) -> (Vec<Row>, usize) {
+    let files = Files::new();
+    let sql = format!(
+        "PRAGMA journal_mode = {mode}; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+         INSERT INTO t SELECT i, 1 FROM n"
+    );
+    let path = files.db("s.db", &sql);
+    let source = connector(Role::Source, &path);
+    open(&source, "t", None).unwrap();
+    let plan = plan(&source, spec(4)).unwrap();
+    assert_eq!(plan.partitions.len(), 4);
+    let mut rows = vec![];
+    for (i, partition) in plan.partitions.clone().into_iter().enumerate() {
+        rows.extend(read_partition(&files, &source, &plan, partition).unwrap().0);
+        if i == 0 {
+            write(&path);
+        }
+    }
+    let changed = query(&path, "SELECT sum(v) FROM t")[0].parse().unwrap();
+    assert_eq!(query(&path, "PRAGMA journal_mode"), [mode.to_lowercase()]);
+    (rows, changed)
+}
+
+const CHANGE: &str = "DELETE FROM t WHERE id > 15000; UPDATE t SET v = 100";
+
+fn all_original(rows: &[Row]) {
+    assert_eq!(rows.len(), 20_000);
+    assert!(rows.iter().all(|r| r[1] == Cell::Int(1)));
+}
+
+#[test]
+fn a_write_during_a_parallel_read_is_not_seen_with_a_write_ahead_log() {
+    let (rows, now) = read_while_writing("WAL", |path| run(path, CHANGE));
+    all_original(&rows);
+    assert_eq!(now, 1_500_000, "the write itself went through");
+}
+
+#[test]
+fn without_a_log_nothing_commits_until_the_read_is_over() {
+    let (rows, now) = read_while_writing("DELETE", |path| {
+        let writer = Connection::open(path).unwrap();
+        writer.busy_timeout(Duration::from_millis(200)).unwrap();
+        let refused = writer.execute_batch(CHANGE).unwrap_err();
+        assert_eq!(refused.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+    });
+    all_original(&rows);
+    assert_eq!(now, 20_000);
+}
+
+#[test]
+fn a_finished_read_lets_writers_go_on() {
+    let files = Files::new();
+    let path = files.db("s.db", "CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1)");
+    let source = connector(Role::Source, &path);
+    open(&source, "t", None).unwrap();
+    let plan = plan(&source, spec(1)).unwrap();
+    read(&files, &source, &plan).unwrap();
+    source.call(Request::FinishRead).unwrap();
+    run(&path, "INSERT INTO t VALUES (2)");
+}
+
+/// Commits land between the connections of one read while they are being opened. Every time, all
+/// partitions must still be of one version: the writer moves amounts between the ends of the table,
+/// so any mix of versions changes the total.
+#[test]
+fn every_partition_starts_from_the_same_version_while_another_program_commits() {
+    let files = Files::new();
+    let sql = "PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF;
+               CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+               WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+               INSERT INTO t SELECT i, 1000 FROM n";
+    let path = files.db("s.db", sql);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let writer = Connection::open(&path).unwrap();
+            writer.busy_timeout(Duration::from_secs(5)).unwrap();
+            writer.execute_batch("PRAGMA synchronous = OFF").unwrap();
+            let mut i = 0;
+            while !stop.load(SeqCst) {
+                i = i % 100 + 1;
+                let (low, high) = (i, 401 - i);
+                writer
+                    .execute_batch(&format!(
+                        "BEGIN IMMEDIATE; UPDATE t SET v = v - 1 WHERE id = {low};
+                         UPDATE t SET v = v + 1 WHERE id = {high}; COMMIT"
+                    ))
+                    .unwrap();
+                // Rows move too, so a mix of versions cannot balance out by chance.
+                std::thread::sleep(Duration::from_micros(300));
+            }
+        });
+        let source = connector(Role::Source, &path);
+        let mut wrong = vec![];
+        for _ in 0..150 {
+            open(&source, "t", None).unwrap();
+            let plan = plan(&source, spec(4)).unwrap();
+            let (rows, _) = read(&files, &source, &plan).unwrap();
+            let total: i64 = rows.iter().map(|r| if let Cell::Int(v) = r[1] { v } else { 0 }).sum();
+            if total != 400_000 || rows.len() != 400 {
+                wrong.push(total);
+            }
+            source.call(Request::FinishRead).unwrap();
+        }
+        stop.store(true, SeqCst);
+        assert!(wrong.is_empty(), "{} reads mixed versions: {wrong:?}", wrong.len());
+    });
+}
+
+#[test]
+fn large_and_odd_tables_are_read_completely() {
+    let files = Files::new();
+    let sql = "CREATE TABLE big (id INTEGER PRIMARY KEY);
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50000)
+        INSERT INTO big SELECT i FROM n;
+        DELETE FROM big WHERE id % 1000 = 0 OR id < 10000;
+        INSERT INTO big VALUES (-9223372036854775808), (9223372036854775807);
+        CREATE TABLE named (rowid INTEGER, _rowid_ INTEGER);
+        INSERT INTO named SELECT id % 3, id FROM big;
+        CREATE TABLE every (rowid INTEGER, _rowid_ INTEGER, oid INTEGER);
+        INSERT INTO every SELECT 1, id, 1 FROM big;
+        CREATE TABLE bare (k TEXT PRIMARY KEY, id INTEGER) WITHOUT ROWID;
+        INSERT INTO bare SELECT 'k' || id, id FROM big;
+        CREATE VIEW seen AS SELECT * FROM big;
+        CREATE TABLE made (id INTEGER, double INTEGER AS (id % 7 * 2),
+            kept TEXT AS (id % 5 || '') STORED);
+        INSERT INTO made (id) SELECT id % 100 FROM big";
+    let path = files.db("big.db", sql);
+    let rows = 39_962;
+    for (name, partitions) in
+        [("big", 8), ("named", 8), ("every", 1), ("bare", 1), ("seen", 1), ("made", 8)]
+    {
+        let source = connector(Role::Source, &path);
+        open(&source, name, None).unwrap();
+        let plan = plan(&source, spec(8)).unwrap();
+        assert!(plan.partitions.len() <= partitions && !plan.partitions.is_empty(), "{name}");
+        if partitions > 1 && name != "big" {
+            assert_eq!(plan.partitions.len(), partitions, "{name}");
+        }
+        let (got, _) = read(&files, &source, &plan).unwrap();
+        assert_eq!(got.len(), rows, "{name}");
+    }
+    let source = connector(Role::Source, &path);
+    open(&source, "made", None).unwrap();
+    let made = plan(&source, spec(1)).unwrap();
+    assert_eq!(types_of(&made), [T::Int64, T::Int64, T::Text]);
+}
+
+#[test]
+fn columns_without_a_clear_declaration_take_the_type_of_their_values() {
+    let files = Files::new();
+    let sql = "CREATE TABLE t (i, r, mixed, s STRING, b, empty, exact, strict_any ANY);
+        INSERT INTO t VALUES (1, 1.5, 1, 'x', x'00', NULL, 9007199254740993, 'a');
+        INSERT INTO t VALUES (2, 2.5, 2.5, 'y', x'01', NULL, 0.5, 'b');
+        CREATE TABLE s (a INTEGER, b REAL, c TEXT, d BLOB, e ANY) STRICT;
+        INSERT INTO s VALUES (1, 2, '3', x'04', 5);
+        CREATE VIEW v AS SELECT i + 1 AS n, count(*) AS c FROM t GROUP BY 1";
+    let path = files.db("u.db", sql);
+    let source = connector(Role::Source, &path);
+    let expect = |name: &str, types: &[T]| {
+        open(&source, name, None).unwrap();
+        let plan = plan(&source, spec(1)).unwrap();
+        assert_eq!(types_of(&plan), types, "{name}");
+        assert_eq!(read(&files, &source, &plan).unwrap().1, 0);
+    };
+    use T::{Binary, Float64, Int64, NumericText, Text};
+    expect("t", &[Int64, Float64, Float64, Text, Binary, Text, NumericText, Text]);
+    expect("s", &[Int64, Float64, Text, Binary, Int64]);
+    expect("v", &[Int64, Int64]);
+    let Response::Streams { streams } = source.call(Request::Discover).unwrap() else { panic!() };
+    assert_eq!(streams.iter().map(|s| &*s.id.name).collect::<Vec<_>>(), ["s", "t", "v"]);
+}
+
+#[test]
+fn a_value_that_is_not_of_its_columns_type_is_a_bad_row_never_a_changed_one() {
+    let files = Files::new();
+    let bad = [
+        ("INTEGER", "'abc'"),
+        ("INTEGER", "1.5"),
+        ("INTEGER", "x'31'"),
+        ("SMALLINT", "40000"),
+        ("BOOLEAN", "2"),
+        ("BOOLEAN", "'true'"),
+        ("TEXT", "x'41'"),
+        ("TEXT", "CAST(x'ff' AS TEXT)"),
+        ("BLOB", "'text'"),
+        ("REAL", "'n/a'"),
+        ("FLOAT4", "0.1"),
+        ("DECIMAL(10,2)", "1.005"),
+        ("DECIMAL(10,2)", "0.1 + 0.2"),
+        ("DECIMAL(4,2)", "100"),
+        ("NUMERIC", "'12abc'"),
+        ("DATE", "'2001-02-30'"),
+        ("DATE", "'2001-02-03 00:00:00'"),
+        ("DATE", "2451944"),
+        ("DATETIME", "981173106"),
+        ("DATETIME", "'2001-02-03 04:05:06+02:00'"),
+        ("TIMESTAMPTZ", "'2001-02-03 04:05:06.1234567'"),
+        ("TIME", "'25:00'"),
+        ("UUID", "'not-a-uuid'"),
+        ("JSON", "'{'"),
+    ];
+    for (i, (ty, value)) in bad.into_iter().enumerate() {
+        let sql = format!("CREATE TABLE t (v {ty}); INSERT INTO t VALUES ({value}), (NULL)");
+        let source = connector(Role::Source, &files.db(&format!("{i}.db"), &sql));
+        open(&source, "t", None).unwrap();
+        let failed = read(&files, &source, &plan(&source, spec(1)).unwrap()).unwrap_err();
+        assert_eq!(failed.class, ErrorClass::BadData, "{ty} {value}: {failed}");
+        open(&source, "t", None).unwrap();
+        let allowed = ReadSpec { max_rejected: 1, ..spec(1) };
+        let (rows, rejected) = read(&files, &source, &plan(&source, allowed).unwrap()).unwrap();
+        assert_eq!((rows, rejected), (vec![vec![Cell::Null]], 1), "{ty} {value}");
+    }
+}
+
+#[test]
+fn values_that_fit_are_read_exactly_in_every_form_sqlite_users_write_them() {
+    let files = Files::new();
+    let sql = "CREATE TABLE t (d DECIMAL(10,2), n NUMERIC, ts DATETIME, z TIMESTAMPTZ, t TIME,
+            r REAL, u UUID, j JSON);
+        INSERT INTO t VALUES (0.1, 12345678901234567890.5, '2001-02-03T04:05', 
+            '2001-02-03 04:05:06+02:00', '04:05', 5,
+            x'00112233445566778899aabbccddeeff', jsonb('{\"a\":1}'))";
+    let source = connector(Role::Source, &files.db("t.db", sql));
+    open(&source, "t", None).unwrap();
+    let (rows, _) = read(&files, &source, &plan(&source, spec(1)).unwrap()).unwrap();
+    let bytes = (0..16).map(|i| i * 0x11).collect();
+    let expected = vec![
+        Cell::decimal(10),
+        // SQLite itself kept only a floating point number.
+        Cell::text("12345678901234567000"),
+        Cell::Int(981_173_100_000_000),
+        Cell::Int(981_165_906_000_000),
+        Cell::Int(14_700_000_000),
+        Cell::float(5.0),
+        Cell::Bytes(bytes),
+        Cell::text(r#"{"a":1}"#),
+    ];
+    assert_eq!(rows, [expected]);
+}
+
+#[test]
+fn types_can_be_given_for_columns_that_store_something_else() {
+    let files = Files::new();
+    let sql = "CREATE TABLE t (s INTEGER, ms INTEGER, us INTEGER, j REAL, f INTEGER, x TEXT);
+        INSERT INTO t VALUES (981173106, 981173106789, 981173106789012, 2451944.5, 1, '1.50')";
+    let path = files.db("t.db", sql);
+    let types = json!({ "t.s": "unix_seconds", "t.ms": "unix_millis", "t.us": "unix_micros",
+        "T.J": "julian_day", "t.f": "bool", "t.x": "decimal(5,2)" });
+    let source = connector_with(Role::Source, json!({ "path": path, "types": types }));
+    open(&source, "t", None).unwrap();
+    let plan = plan(&source, spec(1)).unwrap();
+    let utc = T::Timestamp { utc: true };
+    let decimal = T::Decimal { precision: 5, scale: 2 };
+    assert_eq!(types_of(&plan), [utc.clone(), utc.clone(), utc.clone(), utc, T::Bool, decimal]);
+    let (rows, _) = read(&files, &source, &plan).unwrap();
+    let expected = vec![
+        Cell::Int(981_173_106_000_000),
+        Cell::Int(981_173_106_789_000),
+        Cell::Int(981_173_106_789_012),
+        Cell::Int(981_244_800_000_000),
+        Cell::Bool(true),
+        Cell::decimal(150),
+    ];
+    assert_eq!(rows, [expected]);
+    for wrong in [json!({ "t.nothing": "bool" }), json!({ "gone.s": "bool" })] {
+        let source = connector_with(Role::Source, json!({ "path": path, "types": wrong }));
+        let e = source.call(Request::Discover).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{e}");
+    }
+}
+
+fn window(cursor: &str, lower: CursorValue) -> ReadSpec {
+    let window = Window {
+        cursor: cursor.into(),
+        lower: Some(Bound { value: lower, inclusive: false }),
+        upper: None,
+        include_nulls: false,
+    };
+    ReadSpec { columns: Some(vec!["id".into()]), window: Some(window), ..spec(2) }
+}
+
+#[test]
+fn cursors_order_as_the_values_mean_and_claim_uniqueness_only_when_true() {
+    let files = Files::new();
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, dec DECIMAL_TEXT(10,2) UNIQUE,
+            num DECIMAL(10,2) UNIQUE, r REAL, at DATETIME UNIQUE, d DATE UNIQUE,
+            name TEXT COLLATE NOCASE UNIQUE, loose TEXT COLLATE NOCASE, mixed INTEGER,
+            part INTEGER);
+        CREATE UNIQUE INDEX by_loose ON t (loose COLLATE BINARY);
+        CREATE UNIQUE INDEX by_part ON t (part) WHERE part > 0;
+        INSERT INTO t VALUES
+          (1, '9.00', 9, 0.5, '2001-01-01T10:00', '2001-01-01', 'B', 'B', 1, 1),
+          (2, '10.00', 10, 1.5, '2001-01-01 09:00:00', '2002-01-01', 'a', 'a', 'x', 2)";
+    let path = files.db("c.db", sql);
+    let source = connector(Role::Source, &path);
+    let decimal = |v: &str| CursorValue::Decimal(v.into());
+    let time = CursorValue::TimestampMicros { micros: 978_343_200_000_000, utc: false };
+    // Name, newest value, unique, rows after `after`.
+    let cases = [
+        ("id", CursorValue::Int(2), true, CursorValue::Int(1), 1),
+        ("dec", decimal("10.00"), false, decimal("9.5"), 1),
+        ("num", decimal("10"), true, decimal("9.5"), 1),
+        ("r", decimal("1.5"), false, decimal("0.5"), 1),
+        (
+            "at",
+            time.clone(),
+            false,
+            CursorValue::TimestampMicros { micros: 978_339_600_000_000, utc: false },
+            1,
+        ),
+        ("d", CursorValue::Date(11_688), true, CursorValue::Date(11_323), 1),
+        ("name", CursorValue::Text("B".into()), true, CursorValue::Text("A".into()), 1),
+        ("loose", CursorValue::Text("B".into()), false, CursorValue::Text("A".into()), 1),
+        ("part", CursorValue::Int(2), false, CursorValue::Int(1), 1),
+    ];
+    for (cursor, max, unique, after, rows) in cases {
+        let bounds = open(&source, "t", Some(cursor)).unwrap().remove(0).unwrap();
+        assert_eq!(bounds.max, Some(max), "{cursor}");
+        assert_eq!(bounds.unique, unique, "{cursor}");
+        let plan = plan(&source, window(cursor, after)).unwrap();
+        assert_eq!(read(&files, &source, &plan).unwrap().0.len(), rows, "{cursor}");
+    }
+    assert_eq!(open(&source, "t", Some("mixed")).unwrap_err().class, ErrorClass::BadData);
+}
+
+/// Everything a user may have declared on a target, and a view of it.
+const KEPT: &str = "
+    CREATE TABLE t (id INTEGER, v TEXT, stamp TEXT DEFAULT 'mine', CHECK (id > 0));
+    CREATE INDEX by_v ON t (v);
+    CREATE TABLE log (what TEXT, id INTEGER);
+    CREATE TRIGGER added AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('added', new.id); END;
+    CREATE TRIGGER gone AFTER DELETE ON t BEGIN INSERT INTO log VALUES ('gone', old.id); END;
+    CREATE VIEW seen AS SELECT v FROM t;
+    INSERT INTO t VALUES (1, 'old', 'x');
+    DELETE FROM log";
+
+fn schema_of(path: &Path) -> Vec<String> {
+    query(
+        path,
+        "SELECT type, name, sql FROM sqlite_schema WHERE tbl_name NOT LIKE '\\_%' ESCAPE '\\'",
+    )
+}
+
+#[test]
+fn a_replace_keeps_indexes_triggers_defaults_checks_and_views() {
+    let files = Files::new();
+    let to = files.db("to.db", KEPT);
+    let before = schema_of(&to);
+    let pairs = table("t", &[("id", T::Int64), ("v", T::Text)], &[]);
+    let row = |id, v| vec![Cell::Int(id), Cell::text(v)];
+    put(&files, &to, &pairs, WriteMode::Replace, &[row(2, "new")]).unwrap();
+    assert_eq!(schema_of(&to), before);
+    assert_eq!(query(&to, "SELECT * FROM t"), ["2 | new | mine"]);
+    assert_eq!(query(&to, "SELECT * FROM seen"), ["new"]);
+    // Triggers fire as for any delete and insert.
+    assert_eq!(query(&to, "SELECT * FROM log"), ["added | 2", "gone | 1"]);
+    let refused = put(&files, &to, &pairs, WriteMode::Append, &[row(-1, "bad")]).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::BadData, "{refused}");
+    assert_eq!(query(&to, "SELECT * FROM t"), ["2 | new | mine"]);
+}
+
+#[test]
+fn a_replaced_plain_table_keeps_its_views_and_foreign_keys() {
+    let files = Files::new();
+    let to = files.dir.path().join("to.db");
+    let columns = [("id", T::Int64), ("v", T::Text)];
+    let parent = table("parent", &columns, &[]);
+    let row = |id, v| vec![Cell::Int(id), Cell::text(v)];
+    put(&files, &to, &parent, WriteMode::Replace, &[row(1, "old")]).unwrap();
+    run(
+        &to,
+        "CREATE VIEW seen AS SELECT v FROM parent;
+         CREATE TABLE child (p INTEGER REFERENCES parent (id) ON DELETE CASCADE);
+         CREATE UNIQUE INDEX parent_id ON parent (id);
+         INSERT INTO child VALUES (1)",
+    );
+    put(&files, &to, &parent, WriteMode::Replace, &[row(1, "new"), row(2, "more")]).unwrap();
+    assert_eq!(query(&to, "SELECT * FROM seen"), ["more", "new"]);
+    assert_eq!(query(&to, "SELECT * FROM child"), ["1"], "no row was cascaded away");
+
+    // A replace that leaves the child without its parent is refused, whatever the key says.
+    let refused = put(&files, &to, &parent, WriteMode::Replace, &[row(2, "only")]).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::BadData, "{refused}");
+    assert!(refused.message.contains("child"), "{refused}");
+    assert_eq!(query(&to, "SELECT * FROM seen"), ["more", "new"]);
+}
+
+#[test]
+fn a_database_that_already_has_broken_references_can_still_be_loaded() {
+    let files = Files::new();
+    let to = files.db(
+        "to.db",
+        "PRAGMA foreign_keys = OFF;
+         CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (p INTEGER REFERENCES p);
+         INSERT INTO c VALUES (7)",
+    );
+    let p = table("p", &[("id", T::Int64)], &["id"]);
+    put(&files, &to, &p, WriteMode::Append, &[vec![Cell::Int(1)]]).unwrap();
+}
+
+#[test]
+fn nothing_on_the_target_may_skip_or_replace_rows_unnoticed() {
+    let files = Files::new();
+    let to = files.db(
+        "to.db",
+        "CREATE TABLE ignored (id INTEGER UNIQUE ON CONFLICT IGNORE);
+         CREATE TABLE replaced (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, v TEXT);
+         INSERT INTO replaced VALUES (1, 'mine');
+         CREATE TABLE skipping (id INTEGER);
+         CREATE TRIGGER skip BEFORE INSERT ON skipping BEGIN SELECT RAISE(IGNORE); END",
+    );
+    let ids = |name| table(name, &[("id", T::Int64)], &[]);
+    let one = vec![Cell::Int(1)];
+    let cases = [
+        (ids("ignored"), vec![one.clone(), one.clone()]),
+        (
+            table("replaced", &[("id", T::Int64), ("v", T::Text)], &[]),
+            vec![vec![Cell::Int(1), Cell::text("theirs")]],
+        ),
+        (ids("skipping"), vec![one]),
+    ];
+    for (target, rows) in cases {
+        let refused = put(&files, &to, &target, WriteMode::Append, &rows);
+        assert!(refused.is_err(), "{}", target.name);
+    }
+    // A replace of such a table stages its rows first and moves them over at the commit.
+    for name in ["ignored", "skipping"] {
+        let rows = [vec![Cell::Int(1)], vec![Cell::Int(1)]];
+        let refused = put(&files, &to, &ids(name), WriteMode::Replace, &rows);
+        assert_eq!(refused.unwrap_err().class, ErrorClass::BadData, "{name}");
+    }
+    assert_eq!(query(&to, "SELECT * FROM replaced"), ["1 | mine"]);
+    assert_eq!(query(&to, "SELECT count(*) FROM ignored"), ["0"]);
+}
+
+#[test]
+fn a_column_that_would_change_values_refuses_them() {
+    let files = Files::new();
+    let to = files.db(
+        "to.db",
+        "CREATE TABLE d (v DECIMAL(30,10)); CREATE TABLE s (v STRING);
+         CREATE TABLE r (id INTEGER PRIMARY KEY, v TEXT)",
+    );
+    let decimal = |v: i128| vec![Cell::decimal(v)];
+    let d = table("d", &[("v", T::Decimal { precision: 30, scale: 10 })], &[]);
+    let s = table("s", &[("v", T::Text)], &[]);
+    let long = 12_345_678_901_234_567_890_123_456_789;
+    for mode in [WriteMode::Append, WriteMode::Replace] {
+        let refused = put(&files, &to, &d, mode, &[decimal(long)]).unwrap_err();
+        assert_eq!(refused.class, ErrorClass::BadData, "{refused}");
+        let refused = put(&files, &to, &s, mode, &[vec![Cell::text("0123")]]).unwrap_err();
+        assert_eq!(refused.class, ErrorClass::BadData, "{refused}");
+    }
+    let null_id = vec![Cell::Null, Cell::text("x")];
+    let mut r = table("r", &[("id", T::Int64), ("v", T::Text)], &[]);
+    r.schema.fields[0].nullable = true;
+    let refused = put(&files, &to, &r, WriteMode::Append, &[null_id]).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::BadData, "{refused}");
+    for name in ["d", "s", "r"] {
+        assert_eq!(query(&to, &format!("SELECT count(*) FROM {name}")), ["0"], "{name}");
+    }
+    // What the column keeps goes in.
+    put(&files, &to, &d, WriteMode::Append, &[decimal(15_000_000_000)]).unwrap();
+    put(&files, &to, &s, WriteMode::Append, &[vec![Cell::text("12a")]]).unwrap();
+    assert_eq!(query(&to, "SELECT v FROM d"), ["1.5"]);
+    assert_eq!(query(&to, "SELECT v FROM s"), ["12a"]);
+}
+
+#[test]
+fn a_merge_does_not_duplicate_keys_another_program_wrote_differently() {
+    let files = Files::new();
+    let to = files.db(
+        "to.db",
+        "CREATE TABLE t (at DATETIME, v TEXT); INSERT INTO t VALUES ('2001-01-01T00:00', 'mine');
+         CREATE TABLE n (k TEXT COLLATE NOCASE, v TEXT); INSERT INTO n VALUES ('A', 'mine')",
+    );
+    let at = table("t", &[("at", T::Timestamp { utc: false }), ("v", T::Text)], &["at"]);
+    let row = vec![Cell::Int(978_307_200_000_000), Cell::text("theirs")];
+    let refused = put(&files, &to, &at, WriteMode::Merge, &[row]).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::Schema, "{refused}");
+    assert_eq!(query(&to, "SELECT v FROM t"), ["mine"]);
+
+    let n = table("n", &[("k", T::Text), ("v", T::Text)], &["k"]);
+    let row = |k, v| vec![Cell::text(k), Cell::text(v)];
+    let refused = put(&files, &to, &n, WriteMode::Merge, &[row("b", "1"), row("B", "2")]);
+    assert_eq!(refused.unwrap_err().class, ErrorClass::BadData);
+    put(&files, &to, &n, WriteMode::Merge, &[row("a", "theirs")]).unwrap();
+    assert_eq!(query(&to, "SELECT * FROM n"), ["A | theirs"]);
+}
+
+#[test]
+fn widening_a_column_keeps_rows_ids_indexes_triggers_and_values() {
+    let files = Files::new();
+    let to = files.db(
+        "to.db",
+        "CREATE TABLE t (id INT4 NOT NULL, v DECIMAL_TEXT(6,2) DEFAULT '0.00');
+         CREATE INDEX by_v ON t (v);
+         CREATE TABLE log (id INTEGER);
+         CREATE TRIGGER added AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.id); END;
+         CREATE VIEW seen AS SELECT id FROM t;
+         INSERT INTO t (rowid, id, v) VALUES (41, 1, '-1.50'), (99, 2, NULL), (100, 3, '7.00');
+         DELETE FROM log",
+    );
+    let decimal = T::Decimal { precision: 20, scale: 4 };
+    let mut wide = table("t", &[("id", T::Int64), ("v", decimal)], &[]);
+    wide.schema.fields[0].nullable = false;
+    let row = vec![Cell::Int(i64::MAX), Cell::decimal(5)];
+    put(&files, &to, &wide, WriteMode::Append, &[row]).unwrap();
+    let all = query(&to, "SELECT rowid, id, v FROM t");
+    let big = format!("101 | {} | 0.0005", i64::MAX);
+    assert_eq!(all, ["100 | 3 | 7.0000", &big, "41 | 1 | -1.5000", "99 | 2 | -"]);
+    assert_eq!(query(&to, "SELECT count(*) FROM log"), ["1"]);
+    assert_eq!(query(&to, "SELECT count(*) FROM seen"), ["4"]);
+    let sql = query(&to, "SELECT sql FROM sqlite_schema WHERE name = 't'").remove(0);
+    assert!(
+        sql.contains("INTEGER NOT NULL") && sql.contains("DECIMAL_TEXT(20,4) DEFAULT"),
+        "{sql}"
+    );
+    assert_eq!(query(&to, "SELECT name FROM pragma_index_list('t')"), ["by_v"]);
+}
+
+#[test]
+fn a_database_held_by_another_program_is_worth_retrying() {
+    let files = Files::new();
+    for mode in ["DELETE", "WAL"] {
+        let path = files.db(
+            &format!("{mode}.db"),
+            &format!("PRAGMA journal_mode = {mode}; CREATE TABLE t (id INTEGER)"),
+        );
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE; INSERT INTO t VALUES (1)").unwrap();
+        let sink = connector_with(Role::Sink, json!({ "path": path, "busy_timeout": 0 }));
+        let mut errors = vec![
+            lock(&sink, &[stream("t")], "r").unwrap_err(),
+            sink.call(Request::Check).unwrap_err(),
+        ];
+        // A log lets readers carry on past a writer.
+        if mode == "DELETE" {
+            let source = connector_with(Role::Source, json!({ "path": path, "busy_timeout": 0 }));
+            errors.push(open(&source, "t", None).unwrap_err());
+        }
+        for e in errors {
+            assert_eq!(e.class, ErrorClass::Transient, "{e}");
+            assert!(e.message.contains("another program is using the database"), "{e}");
+        }
+        drop(holder);
+        lock(&sink, &[stream("t")], "r").unwrap();
+        assert_eq!(query(&path, "PRAGMA journal_mode"), [mode.to_lowercase()]);
+    }
+}
+
+#[test]
+fn a_file_can_be_both_source_and_destination() {
+    let files = Files::new();
+    for mode in ["DELETE", "WAL"] {
+        let sql = format!(
+            "PRAGMA journal_mode = {mode}; CREATE TABLE a (id INTEGER, v TEXT);
+             CREATE TABLE b (id INTEGER, v TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000)
+             INSERT INTO a SELECT i, printf('%.400c', 'x') FROM n"
+        );
+        let path = files.db(&format!("{mode}.db"), &sql);
+        // `a` is read while `b`, in the same file, is written: more than the writer keeps in
+        // memory, which without a log it cannot move to the file while `a` is being read.
+        let (source, sink) = (connector(Role::Source, &path), connector(Role::Sink, &path));
+        let target = [stream("b")];
+        lock(&sink, &target, "r").unwrap();
+        open(&source, "a", None).unwrap();
+        let plan = plan(&source, spec(1)).unwrap();
+        let load = StreamLoad {
+            schema: plan.schema.clone(),
+            mode: WriteMode::Append,
+            key: vec![],
+            changes: false,
+            alter: vec![],
+            dedup_cursor: None,
+        };
+        sink.call(Request::Prepare { streams: vec![load] }).unwrap();
+        let lane = files.lane();
+        sink.call(Request::BindLane { lane: lane.clone() }).unwrap();
+        let slot = Slot { stream: 0, partition: 0, chunk: 0 };
+        let write = sink.send(Request::WriteLane { lane: lane.clone(), slot }).unwrap();
+        let partition = plan.partitions[0].clone();
+        source.call(Request::ReadPartition { stream: 0, partition, lane }).unwrap();
+        write.wait().unwrap();
+        source.call(Request::FinishRead).unwrap();
+        let commit = StreamCommit { staged_rows: 300_000, state: json!({}) };
+        let spec = CommitSpec { chunk: 0, last: true, streams: vec![commit] };
+        sink.call(Request::Commit(spec)).unwrap();
+        assert_eq!(query(&path, "SELECT count(*) FROM b"), ["300000"], "{mode}");
+    }
+}
+
+#[test]
+fn a_copy_between_files_keeps_every_value_and_type() {
+    let files = Files::new();
+    let sql = "CREATE TABLE t (i INTEGER PRIMARY KEY, s SMALLINT, f FLOAT4, d DOUBLE,
+            dec DECIMAL(10,2), big DECIMAL_TEXT(38,10), n NUMERIC, b BLOB, day DATE, at DATETIME,
+            z TIMESTAMPTZ, u UUID, j JSON);
+        INSERT INTO t VALUES (1, -5, 1.5, -2.5, 12.5, '-1234567890123456789012345678.0123456789',
+            '1e3', x'00ff', '0001-01-01', '9999-12-31 23:59:59.999999',
+            '2001-02-03 04:05:06+02:00', 'AABBCCDD-EEFF-0011-2233-445566778899', '[1]');
+        INSERT INTO t (i) VALUES (2)";
+    let from = files.db("from.db", sql);
+    let to = files.dir.path().join("to.db");
+    copy(&from, &to, &["t"], WriteMode::Replace, "r").unwrap();
+    let rows = query(&to, "SELECT * FROM t");
+    assert_eq!(
+        rows[0],
+        "1 | -5 | 1.5 | -2.5 | 12.50 | -1234567890123456789012345678.0123456789 | 1000 | [0, 255] | \
+         0001-01-01 | 9999-12-31 23:59:59.999999 | 2001-02-03 02:05:06+00:00 | \
+         aabbccdd-eeff-0011-2233-445566778899 | [1]"
+    );
+    let onward = files.dir.path().join("onward.db");
+    copy(&to, &onward, &["t"], WriteMode::Append, "r").unwrap();
+    assert_eq!(query(&onward, "SELECT * FROM t"), rows);
+}
+
+#[test]
+fn settings_and_missing_files_are_named() {
+    let files = Files::new();
+    let new = files.dir.path().join("new.db");
+    connector(Role::Sink, &new).call(Request::Check).unwrap();
+    assert!(!new.exists(), "check creates nothing");
+    let missing = connector(Role::Source, &new).call(Request::Check).unwrap_err();
+    assert_eq!(missing.class, ErrorClass::Config);
+    let text = files.dir.path().join("text.db");
+    std::fs::write(&text, "not a database, just text that is long enough to be read").unwrap();
+    for role in [Role::Source, Role::Sink] {
+        let e = connector(role, &text).call(Request::Check).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{e}");
+    }
+}
