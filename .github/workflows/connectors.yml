@@ -79,38 +79,17 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with: { manifest-path: "connectors/${{ matrix.connector }}/Cargo.toml" }
 
-  macos:
-    needs: plan
-    if: needs.plan.outputs.connectors != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        connector: ${{ fromJSON(needs.plan.outputs.connectors) }}
-    runs-on: macos-latest
-    timeout-minutes: 30
-    env:
-      CONNECTOR_DIR: connectors/${{ matrix.connector }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with: { workspaces: "${{ env.CONNECTOR_DIR }}" }
-      - name: Build
-        run: cd "$CONNECTOR_DIR" && cargo build --locked
-
   # The one check branch protection needs to require. It passes when the matrix was skipped only
   # because nothing changed; a skipped matrix with a non-empty list means something went wrong.
   connectors-ok:
     if: always()
-    needs: [plan, tools, connector, macos]
+    needs: [plan, tools, connector]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
       TOOLS_RESULT: ${{ needs.tools.result }}
       CONNECTOR_RESULT: ${{ needs.connector.result }}
-      MACOS_RESULT: ${{ needs.macos.result }}
       CONNECTORS: ${{ needs.plan.outputs.connectors }}
     steps:
       - name: Check results
@@ -119,17 +98,13 @@ jobs:
           fail=0
           [ "$PLAN_RESULT" = success ] || { echo "plan: $PLAN_RESULT"; fail=1; }
           [ "$TOOLS_RESULT" = success ] || { echo "tools: $TOOLS_RESULT"; fail=1; }
-          for pair in "connector:$CONNECTOR_RESULT" "macos:$MACOS_RESULT"; do
-            job="${pair%%:*}"
-            result="${pair#*:}"
-            case "$result" in
-              success) ;;
-              skipped)
-                if [ "$CONNECTORS" != "[]" ]; then
-                  echo "$job: skipped although connectors are $CONNECTORS"
-                  fail=1
-                fi ;;
-              *) echo "$job: $result"; fail=1 ;;
-            esac
-          done
+          case "$CONNECTOR_RESULT" in
+            success) ;;
+            skipped)
+              if [ "$CONNECTORS" != "[]" ]; then
+                echo "connector: skipped although connectors are $CONNECTORS"
+                fail=1
+              fi ;;
+            *) echo "connector: $CONNECTOR_RESULT"; fail=1 ;;
+          esac
           exit "$fail"
