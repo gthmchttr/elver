@@ -14,3 +14,19 @@ workspace = true
 elver-config = { path = "../config", version = "0.0.1" }
 elver-protocol = { path = "../protocol", version = "0.0.1" }
 serde_json = "1"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+
+[dev-dependencies]
+elver-sdk = { path = "../sdk" }
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+# Programs for the tests. Examples, because only those may use dev-dependencies.
+[[example]]
+name = "elver-connector-table"
+path = "tests/programs/table.rs"
+
+[[example]]
+name = "run-pipeline"
+path = "tests/programs/run_pipeline.rs"

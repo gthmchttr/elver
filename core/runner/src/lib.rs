@@ -1,1 +1,383 @@
 //! Plans and runs pipelines, and keeps their state.
+//!
+//! [`Runner::plan`] decides how every stream is loaded and says why; [`Runner::run`] does it. The
+//! destination holds the truth about what was loaded, in the same commit as the data. The local
+//! database ([`Store`]) is a record of what happened.
+
+pub mod cursor;
+mod failure;
+mod load;
+mod memory;
+mod plan;
+mod process;
+mod store;
+
+pub use failure::{Changed, Failure};
+pub use plan::{Choice, Plan, StreamPlan, Unit, ALL};
+pub use process::Cancel;
+pub use store::{CommitRecord, RunRecord, Store, StreamRecord};
+
+use elver_config::Pipeline;
+use elver_protocol::*;
+use load::{Run, Tally};
+use plan::{choice, label};
+use process::{Connector, Pair, Patience};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Finds the program for a connector's short name.
+pub type Find = Box<dyn Fn(&str) -> Result<Command> + Send + Sync>;
+
+pub struct Runner {
+    pub find: Find,
+    /// Path of the local database. Created if missing.
+    pub state: PathBuf,
+    pub tuning: Tuning,
+}
+
+/// Not in the pipeline file, because the defaults should suit everyone.
+#[derive(Debug, Clone)]
+pub struct Tuning {
+    /// Failures in a row, without a commit in between, before a stream is given up.
+    pub retries: u32,
+    /// Before the first retry. Doubles each time.
+    pub backoff: Duration,
+    /// Rows to aim for in each commit of a large load.
+    pub chunk_rows: u64,
+    /// From which size `auto` uses several commits.
+    pub large_bytes: u64,
+    /// How far merges look back on a timestamp cursor, to catch rows committed late.
+    pub lookback: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            retries: 5,
+            backoff: Duration::from_secs(1),
+            chunk_rows: 5_000_000,
+            large_bytes: 10_000_000_000,
+            lookback: cursor::LOOKBACK,
+        }
+    }
+}
+
+/// What is happening, as it happens. `stream` names the target, or all targets of a group.
+#[derive(Debug, Clone)]
+pub enum Event {
+    Planned(Plan),
+    /// Sent again for every attempt.
+    Started {
+        stream: String,
+        from: String,
+    },
+    /// Rows moved since the last commit.
+    Progress {
+        stream: String,
+        rows: u64,
+    },
+    /// `chunk` counts from one.
+    Committed {
+        stream: String,
+        chunk: u32,
+        rows: u64,
+    },
+    Retrying {
+        stream: String,
+        error: String,
+        wait: Duration,
+    },
+    Warning {
+        stream: String,
+        message: String,
+    },
+    Finished(StreamReport),
+}
+
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub run_id: String,
+    pub streams: Vec<StreamReport>,
+}
+
+impl Report {
+    pub fn succeeded(&self) -> bool {
+        self.streams.iter().all(|s| s.failure.is_none())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamReport {
+    pub source: String,
+    pub target: String,
+    /// Committed by this run.
+    pub rows: u64,
+    pub rejected: Rejected,
+    /// Zero if there was nothing new.
+    pub commits: u32,
+    pub retries: u32,
+    pub failure: Option<Failure>,
+}
+
+impl Runner {
+    /// Looks for `elver-connector-<name>` in `PATH`.
+    pub fn new(state: impl Into<PathBuf>) -> Self {
+        let find = |name: &str| {
+            let safe = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            if name.is_empty() || !name.chars().all(safe) {
+                return Err(Error::config(format!("{name:?} is not a connector name")));
+            }
+            Ok(Command::new(format!("elver-connector-{name}")))
+        };
+        Self { find: Box::new(find), state: state.into(), tuning: Tuning::default() }
+    }
+
+    /// Decides everything a run would do, without moving data. Returns all problems at once.
+    pub fn plan(&self, pipeline: &Pipeline, cancel: &Cancel) -> Result<Plan, Vec<Failure>> {
+        let store = Store::open(&self.state).map_err(whole)?;
+        let (plan, pair) = self.prepare(pipeline, &store, cancel)?;
+        pair.close();
+        Ok(plan)
+    }
+
+    /// Loads every stream. A stream that fails does not keep the others from loading.
+    ///
+    /// `Err` means that nothing was even tried.
+    pub fn run(
+        &self,
+        pipeline: &Pipeline,
+        cancel: &Cancel,
+        events: &mut dyn FnMut(Event),
+    ) -> Result<Report, Vec<Failure>> {
+        let store = Store::open(&self.state).map_err(whole)?;
+        let _lock = store.lock(&pipeline.name).map_err(|e| {
+            let next = "wait for the other run to end, or stop it";
+            whole(e).into_iter().map(|f| f.next(next)).collect::<Vec<_>>()
+        })?;
+        let id = new_id().map_err(whole)?;
+        store.start_run(&id, &pipeline.name).map_err(whole)?;
+        let lanes = tempfile::Builder::new().prefix("elver-").tempdir();
+        let ready = lanes
+            .map_err(|e| whole(Error::from(e).context("creating a directory for lanes")))
+            .and_then(|lanes| Ok((lanes, self.prepare(pipeline, &store, cancel)?)));
+        let (lanes, (plan, pair)) = match ready {
+            Ok(ready) => ready,
+            Err(problems) => {
+                let status = if cancel.is_set() { "cancelled" } else { "failed" };
+                let text: Vec<_> = problems.iter().map(Failure::to_string).collect();
+                // The problems matter more than a failure to record them.
+                let _ = store.finish_run(&id, status, Some(&text.join("\n")));
+                return Err(problems);
+            }
+        };
+        events(Event::Planned(plan.clone()));
+
+        let mut run = Run {
+            runner: self,
+            pipeline,
+            plan: &plan,
+            id: &id,
+            store,
+            cancel,
+            events,
+            pair: Some(pair),
+            lanes: lanes.path(),
+            counter: 0,
+            moved: 0,
+        };
+        let mut streams = vec![];
+        for unit in &plan.units {
+            let (tally, result) = run.unit(unit);
+            for (i, s) in unit.streams.iter().enumerate() {
+                let report = report(s, &tally, i, result.as_ref().err());
+                run.finish(s, &report);
+                streams.push(report);
+            }
+        }
+        if let Some(pair) = run.pair.take() {
+            pair.close();
+        }
+        let report = Report { run_id: id.clone(), streams };
+        let status = match (report.succeeded(), cancel.is_set()) {
+            (true, _) => "succeeded",
+            (_, true) => "cancelled",
+            _ => "failed",
+        };
+        run.end(status);
+        Ok(report)
+    }
+
+    fn prepare(
+        &self,
+        pipeline: &Pipeline,
+        store: &Store,
+        cancel: &Cancel,
+    ) -> Result<(Plan, Pair), Vec<Failure>> {
+        let mut tries = 0;
+        loop {
+            let problems = match self.try_prepare(pipeline, store, cancel) {
+                Ok(ready) => return Ok(ready),
+                Err(problems) => problems,
+            };
+            let passing =
+                |f: &Failure| matches!(f.class, ErrorClass::Transient | ErrorClass::Disconnected);
+            let wait = self.tuning.backoff.saturating_mul(1 << tries.min(6));
+            tries += 1;
+            if !problems.iter().all(passing)
+                || tries > self.tuning.retries
+                || cancel.sleep(wait).is_err()
+            {
+                return Err(problems);
+            }
+        }
+    }
+
+    fn try_prepare(
+        &self,
+        pipeline: &Pipeline,
+        store: &Store,
+        cancel: &Cancel,
+    ) -> Result<(Plan, Pair), Vec<Failure>> {
+        let patience = Patience::UntilCancelled(cancel.clone());
+        let start = |role, endpoint| {
+            let connector = Connector::start(self, role, endpoint, &patience)?;
+            connector.call(Request::Check, &patience)?;
+            Ok(connector)
+        };
+        // Side by side, so problems of both are known at once and nobody waits twice.
+        let (source, sink) = std::thread::scope(|s| {
+            let source = s.spawn(|| start(Role::Source, &pipeline.source));
+            let sink = start(Role::Sink, &pipeline.sink);
+            (source.join().expect("does not panic"), sink)
+        });
+        let pair = match (source, sink) {
+            (Ok(source), Ok(sink)) => Pair { source, sink },
+            (a, b) => {
+                let problems = [a.err(), b.err()].into_iter().flatten();
+                return Err(problems.map(|e| Failure::early(None, e)).collect());
+            }
+        };
+        let found = match pair.source.call(Request::Discover, &patience).map_err(whole)? {
+            Response::Streams { streams } => streams,
+            other => return pair.source.unexpected(&other).map_err(whole),
+        };
+        let mut plan =
+            plan::plan(pipeline, pair.source.info(), pair.sink.info(), &found, &self.tuning)?;
+
+        let mut problems = vec![];
+        for unit in &mut plan.units {
+            if let Err(e) = look_at_targets(pipeline, store, &pair, unit, &patience) {
+                problems.push(Failure::early(Some(&unit.label()), e));
+            }
+        }
+        if problems.is_empty() {
+            Ok((plan, pair))
+        } else {
+            Err(problems)
+        }
+    }
+}
+
+/// Finds out where each stream continues and what its target needs. The protocol only shows a
+/// target to whoever holds its lock; that is let go when the next one is taken or the sink exits.
+fn look_at_targets(
+    pipeline: &Pipeline,
+    store: &Store,
+    pair: &Pair,
+    unit: &mut Unit,
+    patience: &Patience,
+) -> Result<()> {
+    // Any other name would clear away an unfinished replace.
+    let part = unit.divide_by.is_some();
+    let part = part.then(|| load::unfinished_session(store, &pipeline.name, unit)).flatten();
+    let session = part.map_or_else(|| Ok(format!("plan-{}", new_id()?)), Ok::<_, Error>)?;
+    let targets = match pair.sink.call(load::lock_request(&pipeline.name, unit, &session), patience)
+    {
+        Ok(Response::Locked { streams }) if streams.len() == unit.streams.len() => streams,
+        Ok(other) => return pair.sink.unexpected(&other),
+        Err(e) if e.class == ErrorClass::Transient => {
+            let why = format!("not known yet, because the target is busy: {}", e.message);
+            unit.streams.iter_mut().for_each(|s| s.choices.push(choice("start", "unknown", &why)));
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut starts = load::starts(store, pipeline, unit, &targets)?;
+    let part = load::unfinished(pipeline, unit, &session, &targets);
+    for ((s, start), target) in unit.streams.iter_mut().zip(&mut starts).zip(&targets) {
+        if part.is_some() {
+            start.why = load::CONTINUED.into();
+        }
+        let from = if part.is_some() || start.reached.is_some() {
+            "continue"
+        } else {
+            "from the beginning"
+        };
+        s.choices.push(choice("start", from, &start.why));
+        let alter = load::alter(&s.schema, target).map_err(|e| e.context(label(&s.target)))?;
+        if !alter.is_empty() {
+            pair.sink.capabilities().require(Feature::Alter).map_err(|e| pair.sink.blame(e))?;
+        }
+        s.alter = Some(alter);
+    }
+    Ok(())
+}
+
+impl Run<'_> {
+    fn finish(&mut self, s: &StreamPlan, report: &StreamReport) {
+        let word = |what| s.choices.iter().find(|c| c.what == what).map(|c| c.chosen.clone());
+        let record = StreamRecord {
+            target: report.target.clone(),
+            source: report.source.clone(),
+            read: word("read").unwrap_or_default(),
+            write: word("write").unwrap_or_default(),
+            status: if report.commits > 0 { "loaded" } else { "up_to_date" }.into(),
+            rows: report.rows,
+            rejected: report.rejected.count,
+            commits: report.commits.into(),
+            retries: report.retries.into(),
+            error: None,
+            changed: None,
+            next: None,
+        };
+        let record = match &report.failure {
+            Some(f) => record.failed(f),
+            None => record,
+        };
+        let done = self.store.finish_stream(self.id, &record);
+        self.record(done);
+        (self.events)(Event::Finished(report.clone()));
+    }
+
+    fn end(&mut self, status: &str) {
+        let done = self.store.finish_run(self.id, status, None);
+        self.record(done);
+    }
+}
+
+fn report(s: &StreamPlan, tally: &Tally, i: usize, failure: Option<&Failure>) -> StreamReport {
+    StreamReport {
+        source: label(&s.source),
+        target: label(&s.target),
+        rows: tally.rows[i],
+        rejected: tally.rejected[i].clone(),
+        commits: tally.commits,
+        retries: tally.retries,
+        failure: failure.cloned(),
+    }
+}
+
+fn whole(e: Error) -> Vec<Failure> {
+    vec![Failure::early(None, e)]
+}
+
+/// Unique even if the local database is lost, since the destination remembers these.
+fn new_id() -> Result<String> {
+    use std::io::Read;
+    let mut random = [0u8; 6];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    Ok(format!("{at:x}-{random}"))
+}
