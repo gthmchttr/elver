@@ -199,3 +199,10 @@ pub fn finish(source: &Client) -> Result<ReadEnd> {
         other => panic!("{other:?}"),
     }
 }
+
+/// Host and port of the test server.
+pub fn address() -> String {
+    let url = server();
+    let rest = url.rsplit('@').next().unwrap();
+    rest.split("//").last().unwrap().split(['/', '?']).next().unwrap().to_string()
+}

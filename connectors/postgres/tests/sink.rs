@@ -387,8 +387,7 @@ impl Proxy {
         let port = listener.local_addr().unwrap().port();
         let cut = Arc::new(AtomicBool::new(false));
         let armed = cut.clone();
-        let address =
-            server().rsplit('@').next().unwrap().split(['/', '?']).next().unwrap().to_string();
+        let address = address();
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let client = client.unwrap();
@@ -447,7 +446,7 @@ fn a_commit_that_gets_no_answer_can_be_looked_up() {
             );
         }
         let proxy = Proxy::start(kind);
-        let config = json!({ "url": db.url(), "host": "127.0.0.1", "port": proxy.port });
+        let config = json!({ "url": db.url(), "host": "127.0.0.1", "port": proxy.port, "sslmode": "disable" });
         let (table, rows) = numbers("t", 0..100);
         let streams = [stream("t")];
         let sink = connector(Role::Sink, &config);

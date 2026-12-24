@@ -30,6 +30,8 @@ tempfile = "3"
 [dev-dependencies]
 elver-testkit = { path = "../../core/testkit" }
 postgres = "0.19"
+# Certificates for a server that is trusted, and for some that are not.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [profile.release]
 # Panics are caught and reported as errors; never switch this to "abort".
