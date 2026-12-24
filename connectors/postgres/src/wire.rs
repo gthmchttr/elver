@@ -271,7 +271,7 @@ impl Connection {
         let mut problems: Vec<Error> = vec![];
         for host in &settings.hosts {
             cancel.check()?;
-            match Self::login(settings, host, replication).and_then(|mut c| {
+            match Self::login(settings, host, replication, cancel).and_then(|mut c| {
                 c.check_wanted()?;
                 Ok(c)
             }) {
@@ -289,7 +289,12 @@ impl Connection {
         Err(Error::new(class, all.join("; ")))
     }
 
-    fn login(settings: &Settings, host: &(String, u16), replication: bool) -> Result<Self> {
+    fn login(
+        settings: &Settings,
+        host: &(String, u16),
+        replication: bool,
+        cancel: &Cancel,
+    ) -> Result<Self> {
         let mut this = Self {
             stream: dial(settings, host)?,
             host: host.clone(),
@@ -317,6 +322,7 @@ impl Connection {
         }
         startup.push(0);
         let length = (startup.len() as u32 + 4).to_be_bytes();
+        let guard = this.cut_on(cancel)?;
         this.write(&[&length[..], &startup].concat())?;
         this.authenticate()?;
         if this.version < OLDEST {
@@ -328,6 +334,7 @@ impl Connection {
         let socket = this.stream.socket();
         socket.reference().set_read_timeout(None).map_err(lost)?;
         this.set_session()?;
+        drop(guard);
         Ok(this)
     }
 
@@ -538,8 +545,9 @@ impl Connection {
         Canceller { settings, host, pid: self.pid, key: self.key }
     }
 
-    pub fn pid(&self) -> u32 {
-        self.pid
+    /// The server cannot be asked any more, so what it did last may be unknown.
+    pub fn is_lost(&self) -> bool {
+        self.lost
     }
 
     /// Cuts the connection when cancelled, which ends whatever it is waiting for.

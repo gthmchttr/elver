@@ -33,6 +33,10 @@ pub struct Column {
     pub filled: bool,
     /// Existing rows may have got a value when the column was added.
     pub backfilled: bool,
+    /// `s` stored or `v` virtual, computed from other columns.
+    pub generated: Option<char>,
+    /// `GENERATED ALWAYS AS IDENTITY`: takes a value only when told to.
+    pub identity: bool,
 }
 
 impl Column {
@@ -67,7 +71,8 @@ SELECT a.attrelid::text, a.attnum::text, a.attname::text, t.oid::text,
     CASE WHEN t.typinput = 'pg_catalog.array_in'::regproc THEN 'a' ELSE t.typtype::text END,
     (a.attnotnull AND c.relkind IN ('r', 'p') {checked})::text,
     (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '')::text,
-    (a.atthasdef OR a.atthasmissing OR a.attidentity <> '' OR a.attgenerated <> '')::text
+    (a.atthasdef OR a.atthasmissing OR a.attidentity <> '' OR a.attgenerated <> '')::text,
+    nullif(a.attgenerated::text, ''), (a.attidentity = 'a')::text
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 LEFT JOIN domains d ON d.oid = a.atttypid
@@ -117,8 +122,17 @@ pub fn columns(db: &mut Connection, oids: &[u32]) -> Result<HashMap<u32, Vec<Col
         };
         let nullable = !is(next());
         let (filled, backfilled) = (is(next()), is(next()));
-        let column = Column { number: number_, name, ty, nullable, filled, backfilled };
-        found.entry(relation).or_default().push(column);
+        let (generated, identity) = (next().and_then(|g| g.chars().next()), is(next()));
+        found.entry(relation).or_default().push(Column {
+            number: number_,
+            name,
+            ty,
+            nullable,
+            filled,
+            backfilled,
+            generated,
+            identity,
+        });
     }
     Ok(found)
 }
@@ -186,10 +200,15 @@ pub fn list(db: &mut Connection) -> Result<Vec<Relation>> {
     relations(db, condition, &[])
 }
 
+pub fn look_for(db: &mut Connection, table: &Table) -> Result<Option<Relation>> {
+    let schema = table.namespace.as_deref().unwrap_or("public");
+    let found = relations(db, "n.nspname = $1 AND c.relname = $2", &[schema, &table.name]);
+    Ok(found?.pop())
+}
+
 pub fn find(db: &mut Connection, table: &Table) -> Result<Relation> {
     let schema = table.namespace.as_deref().unwrap_or("public");
-    let mut found = relations(db, "n.nspname = $1 AND c.relname = $2", &[schema, &table.name])?;
-    found.pop().ok_or_else(|| {
+    look_for(db, table)?.ok_or_else(|| {
         let name = Table { namespace: Some(schema.into()), name: table.name.clone() }.sql();
         Error::config(format!("there is no table or view {name}"))
     })

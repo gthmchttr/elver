@@ -107,26 +107,26 @@ pub fn to_text(value: &[u8], out: &mut String) -> Result<()> {
     Ok(())
 }
 
-fn put(out: &mut Vec<u8>, groups: &[u16], weight: i32, sign: u16, scale: u16) -> Result<()> {
+fn put(out: &mut Vec<u8>, groups: &[u16], weight: i32, sign: u16, scale: u16) -> Option<()> {
     // Neither side may start or end with a group of zeros.
     let first = groups.iter().position(|g| *g != 0).unwrap_or(groups.len());
     let last = groups.iter().rposition(|g| *g != 0).map_or(first, |i| i + 1);
     let kept = &groups[first..last];
-    let (weight, sign) =
-        if kept.is_empty() { (0, POSITIVE) } else { (weight - first as i32, sign) };
-    let too_long =
-        |_| Error::new(elver_sdk::ErrorClass::BadData, "a number is too long for Postgres");
-    out.extend((8 + kept.len() as i32 * 2).to_be_bytes());
-    out.extend(u16::try_from(kept.len()).map_err(|_| too_long(()))?.to_be_bytes());
-    out.extend(i16::try_from(weight).map_err(|_| too_long(()))?.to_be_bytes());
-    out.extend(sign.to_be_bytes());
-    out.extend(scale.to_be_bytes());
-    kept.iter().for_each(|g| out.extend(g.to_be_bytes()));
-    Ok(())
+    let (weight, sign) = if kept.is_empty() { (0, sign) } else { (weight - first as i32, sign) };
+    let head = [
+        u16::try_from(kept.len()).ok()?,
+        i16::try_from(weight).ok()? as u16,
+        // Zero has no sign.
+        if kept.is_empty() && sign == NEGATIVE { POSITIVE } else { sign },
+        scale,
+    ];
+    out.extend((8 + kept.len() as u32 * 2).to_be_bytes());
+    head.iter().chain(kept).for_each(|word| out.extend(word.to_be_bytes()));
+    Some(())
 }
 
 /// Appends a decimal with its length, as a field of a binary `COPY`.
-pub fn from_unscaled(value: i128, scale: i8, out: &mut Vec<u8>) -> Result<()> {
+pub fn from_unscaled(value: i128, scale: i8, out: &mut Vec<u8>) {
     let sign = if value < 0 { NEGATIVE } else { POSITIVE };
     let mut rest = value.unsigned_abs();
     // The number of digits below the point must be a multiple of four.
@@ -153,45 +153,49 @@ pub fn from_unscaled(value: i128, scale: i8, out: &mut Vec<u8>) -> Result<()> {
         }
     }
     let weight = (groups.len() - at) as i32 - below - 1;
-    put(out, &groups[at..], weight, sign, scale.max(0) as u16)
+    // Twelve groups are far from any limit.
+    let _ = put(out, &groups[at..], weight, sign, scale.max(0) as u16);
 }
 
-/// Appends exact decimal text with its length, as a field of a binary `COPY`. `None` if the text is
-/// not a number.
-pub fn from_text(text: &str, out: &mut Vec<u8>) -> Option<Result<()>> {
-    let lower = text.to_ascii_lowercase();
-    let sign = match lower.trim_start_matches(['+', '-']) {
-        "nan" => Some(NAN),
-        "infinity" | "inf" if text.starts_with('-') => Some(MINUS_INFINITY),
-        "infinity" | "inf" => Some(INFINITY),
-        _ => None,
-    };
-    if let Some(sign) = sign {
-        return Some(put(out, &[], 0, sign, 0).map(|()| {
-            // `put` takes a number without digits for zero, which has no sign.
-            let at = out.len() - 4;
-            out[at..at + 2].copy_from_slice(&sign.to_be_bytes());
-        }));
-    }
+/// Appends exact decimal text with its length, as a field of a binary `COPY`, or says why it cannot.
+pub fn from_text(text: &str, out: &mut Vec<u8>) -> Result<(), &'static str> {
+    const NOT_A_NUMBER: &str = "is not a number";
+    const TOO_LONG: &str = "is a number with more digits than Postgres can store";
     let (negative, digits) = match text.as_bytes() {
         [b'-', rest @ ..] => (true, rest),
         [b'+', rest @ ..] => (false, rest),
         all => (false, all),
     };
+    if digits.first().is_some_and(u8::is_ascii_alphabetic) {
+        let is = |names: &[&str]| names.iter().any(|n| n.as_bytes().eq_ignore_ascii_case(digits));
+        let sign = match negative {
+            _ if is(&["nan"]) => NAN,
+            true if is(&["infinity", "inf"]) => MINUS_INFINITY,
+            false if is(&["infinity", "inf"]) => INFINITY,
+            _ => return Err(NOT_A_NUMBER),
+        };
+        return put(out, &[], 0, sign, 0).ok_or(TOO_LONG);
+    }
     let (digits, exponent) = match digits.iter().position(|b| matches!(b, b'e' | b'E')) {
         Some(at) => {
-            let exponent = std::str::from_utf8(&digits[at + 1..]).ok()?.parse::<i32>().ok()?;
-            (&digits[..at], exponent.clamp(-100_000, 200_000))
+            let exponent = std::str::from_utf8(&digits[at + 1..]).ok().and_then(|e| e.parse().ok());
+            (&digits[..at], exponent.unwrap_or(i32::MAX))
         }
         None => (digits, 0),
     };
+    if exponent == i32::MAX {
+        return Err(NOT_A_NUMBER);
+    }
+    if exponent.unsigned_abs() > 200_000 || digits.len() > 200_000 {
+        return Err(TOO_LONG);
+    }
     let point = digits.iter().position(|b| *b == b'.').unwrap_or(digits.len());
     let whole = &digits[..point];
     let fraction = digits.get(point + 1..).unwrap_or_default();
     if whole.is_empty() && fraction.is_empty()
         || !whole.iter().chain(fraction).all(u8::is_ascii_digit)
     {
-        return None;
+        return Err(NOT_A_NUMBER);
     }
     // Digits before the decimal point, once the exponent is applied.
     let above = whole.len() as i32 + exponent;
@@ -214,11 +218,9 @@ pub fn from_text(text: &str, out: &mut Vec<u8>) -> Option<Result<()>> {
         groups.push(group * 10u16.pow(left as u32));
     }
     let sign = if negative { NEGATIVE } else { POSITIVE };
-    let Ok(scale) = u16::try_from(scale) else {
-        let why = "a number has more decimals than Postgres can store";
-        return Some(Err(Error::new(elver_sdk::ErrorClass::BadData, why)));
-    };
-    Some(put(out, &groups, weight, sign, scale))
+    // The format has 14 bits for it.
+    let scale = u16::try_from(scale).ok().filter(|s| *s < 1 << 14).ok_or(TOO_LONG)?;
+    put(out, &groups, weight, sign, scale).ok_or(TOO_LONG)
 }
 
 #[cfg(test)]
@@ -255,7 +257,7 @@ mod tests {
             "100.000",
         ] {
             let mut out = vec![];
-            from_text(s, &mut out).unwrap().unwrap();
+            from_text(s, &mut out).unwrap();
             assert_eq!(text(&out), s);
             assert_eq!(out.len() - 4, u32::from_be_bytes(out[..4].try_into().unwrap()) as usize);
         }
@@ -263,11 +265,11 @@ mod tests {
             [("1e3", "1000"), ("-1.5E-3", "-0.0015"), ("+7", "7"), (".5", "0.5"), ("-0", "0")]
         {
             let mut out = vec![];
-            from_text(s, &mut out).unwrap().unwrap();
+            from_text(s, &mut out).unwrap();
             assert_eq!(text(&out), shown);
         }
-        for s in ["", "-", ".", "1a", "0x10", "1 ", "1e"] {
-            assert!(from_text(s, &mut vec![]).is_none(), "{s:?}");
+        for s in ["", "-", ".", "1a", "0x10", "1 ", "1e", "1e999999999"] {
+            assert!(from_text(s, &mut vec![]).is_err(), "{s:?}");
         }
     }
 
@@ -279,7 +281,7 @@ mod tests {
                 [0, 1, -1, 9, 10_000, 99_999, 123_456_789, -largest, largest, 10i128.pow(37)]
             {
                 let mut out = vec![];
-                from_unscaled(value, scale, &mut out).unwrap();
+                from_unscaled(value, scale, &mut out);
                 assert_eq!(to_unscaled(&out[4..], scale).unwrap(), Some(value), "scale {scale}");
                 let digits = format!("{:0>1$}", value.unsigned_abs(), scale as usize + 1);
                 let (whole, fraction) = digits.split_at(digits.len() - scale as usize);
@@ -289,14 +291,14 @@ mod tests {
             }
         }
         let mut out = vec![];
-        from_unscaled(12, -3, &mut out).unwrap();
+        from_unscaled(12, -3, &mut out);
         assert_eq!(text(&out), "12000");
     }
 
     #[test]
     fn digits_are_never_dropped() {
         let mut out = vec![];
-        from_text("1.25", &mut out).unwrap().unwrap();
+        from_text("1.25", &mut out).unwrap();
         assert!(to_unscaled(&out[4..], 1).is_err());
         assert_eq!(to_unscaled(&out[4..], 3).unwrap(), Some(1250));
     }
