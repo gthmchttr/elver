@@ -1,0 +1,6 @@
+# Every connector in connectors/ has one entry here, and every entry points at one.
+# Add a block like this when you create a connector (tools/new-connector.sh does it for you):
+#
+# [[connector]]
+# name = "postgres"
+# path = "connectors/postgres"

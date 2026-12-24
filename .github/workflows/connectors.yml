@@ -1,0 +1,110 @@
+name: Connectors
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: connectors-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Decides which connectors changed. An empty list is normal: the matrix jobs are then skipped.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      connectors: ${{ steps.affected.outputs.connectors }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: List affected connectors
+        id: affected
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+        run: |
+          list="$(python3 tools/affected.py "$BASE" "$HEAD")"
+          echo "Testing: $list"
+          echo "connectors=$list" >> "$GITHUB_OUTPUT"
+
+  # The script's own tests, and the check that index.toml matches the connector directories.
+  tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Test affected.py and check_index.py
+        run: |
+          python3 -m unittest discover -s tools -p 'test_*.py' -v
+          python3 tools/check_index.py
+      # The template is not a connector, so nothing else would notice an SDK change breaking it.
+      - name: A new connector builds from the template
+        run: |
+          tools/new-connector.sh ci-smoke
+          cd connectors/ci-smoke && cargo test --locked
+
+  connector:
+    needs: plan
+    if: needs.plan.outputs.connectors != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        connector: ${{ fromJSON(needs.plan.outputs.connectors) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CONNECTOR_DIR: connectors/${{ matrix.connector }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: "${{ env.CONNECTOR_DIR }}" }
+      - name: Format
+        run: cd "$CONNECTOR_DIR" && cargo fmt --check
+      - name: Clippy
+        run: cd "$CONNECTOR_DIR" && cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cd "$CONNECTOR_DIR" && cargo test --locked
+      - name: Dependencies
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with: { manifest-path: "connectors/${{ matrix.connector }}/Cargo.toml" }
+
+  # The one check branch protection needs to require. It passes when the matrix was skipped only
+  # because nothing changed; a skipped matrix with a non-empty list means something went wrong.
+  connectors-ok:
+    if: always()
+    needs: [plan, tools, connector]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PLAN_RESULT: ${{ needs.plan.result }}
+      TOOLS_RESULT: ${{ needs.tools.result }}
+      CONNECTOR_RESULT: ${{ needs.connector.result }}
+      CONNECTORS: ${{ needs.plan.outputs.connectors }}
+    steps:
+      - name: Check results
+        run: |
+          set -u
+          fail=0
+          [ "$PLAN_RESULT" = success ] || { echo "plan: $PLAN_RESULT"; fail=1; }
+          [ "$TOOLS_RESULT" = success ] || { echo "tools: $TOOLS_RESULT"; fail=1; }
+          case "$CONNECTOR_RESULT" in
+            success) ;;
+            skipped)
+              if [ "$CONNECTORS" != "[]" ]; then
+                echo "connector: skipped although connectors are $CONNECTORS"
+                fail=1
+              fi ;;
+            *) echo "connector: $CONNECTOR_RESULT"; fail=1 ;;
+          esac
+          exit "$fail"
