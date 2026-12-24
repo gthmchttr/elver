@@ -554,7 +554,8 @@ impl Dialect for Sqlite {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         self.lock = Some(file);
-        self.targets = targets.iter().map(|t| t.name.to_lowercase()).collect();
+        // As SQLite's `lower` does it, which `broken_references` compares with.
+        self.targets = targets.iter().map(|t| t.name.to_ascii_lowercase()).collect();
         writable(&locked(&self.shared)?.connection)
     }
 
