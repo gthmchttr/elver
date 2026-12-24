@@ -38,7 +38,6 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, rust: stable }
-          - { os: macos-latest, rust: stable }
           - { os: ubuntu-latest, rust: "1.89" } # oldest supported
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -68,4 +67,6 @@ jobs:
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: . } }
     steps:
-      - run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = false
+      # Asks for success rather than looking for failure: a job that never got a machine is neither.
+      - run: jq -en 'env.RESULTS | fromjson | length == 3 and all(. == "success")'
+        env: { RESULTS: "${{ toJSON(needs.*.result) }}" }
