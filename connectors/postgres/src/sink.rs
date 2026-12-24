@@ -463,7 +463,8 @@ impl Dialect for Db {
     fn can_swap(&mut self, target: &Table) -> Result<bool> {
         let relation = self.find(target)?;
         let created = self.created.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-        // The staging table came from the same user and the same defaults, so it shows what a new
+        // Some builds of the server note a version of their own (`pg_attver`) in the options of every
+        // column. The staging table came from the same user and the same defaults, so it shows what a new
         // table is like here.
         let sql = "
             SELECT (c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relhasindex
@@ -485,7 +486,9 @@ impl Dialect for Db {
                         AND t.attnotnull AND NOT n.attnotnull))
                 AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0
                     AND NOT attisdropped AND (atthasdef OR attidentity <> '' OR attgenerated <> ''
-                        OR attacl IS NOT NULL OR attoptions IS NOT NULL
+                        OR attacl IS NOT NULL
+                        OR EXISTS (SELECT FROM unnest(attoptions) AS o
+                            WHERE NOT starts_with(o, 'pg_attver='))
                         OR attstattarget IS DISTINCT FROM (SELECT attstattarget FROM pg_attribute
                             WHERE attrelid = 'pg_class'::regclass AND attnum = 1)))
                 AND NOT EXISTS (SELECT FROM pg_class t
