@@ -33,7 +33,7 @@ The runner (`elver`) starts one source and one sink program. It controls both ov
 |---|---|---|
 | Connectors are separate programs | Independent builds, releases and dependency versions; a crash is contained | One binary (couples everything); shared libraries (unsafe ABI, a crash kills the runner) |
 | Arrow IPC over sockets | ~17M rows/s per lane on TPC-H rows, against ~2.7M for DuckDB writes on 4 lanes | JSON or row formats |
-| Sockets with a small memory-bounded queue (**not built yet**) | Without it, one lane was ~27% slower: source and sink took turns waiting | Shared memory: same load time, needs `unsafe` and crash cleanup |
+| Sockets with a small memory-bounded queue | Without it, one lane was ~27% slower: source and sink took turns waiting | Shared memory: same load time, needs `unsafe` and crash cleanup |
 | One full-control SDK | Covering every scenario at full speed matters more than an easy start | A second, simplified connector API |
 | Plain threads in the SDK | Most connector work blocks | Async traits |
 | One repository, no shared connector workspace | One place to change the protocol, no shared builds | A repository per connector, for now |
