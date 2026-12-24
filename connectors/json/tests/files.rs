@@ -167,7 +167,7 @@ fn a_value_that_breaks_the_inferred_type_is_a_bad_row() {
         ("\"a\"", "false"),
         ("\"a\"", "{\"b\": 1}"),
         ("\"a\"", "\"\\ud800\""),
-        ("true", "1"),
+        ("true", "5"),
         ("true", "\"true\""),
         ("\"2024-01-01\"", "\"2024-01-01 10:00:00\""),
         ("\"2024-01-01\"", "20240101"),
@@ -603,13 +603,13 @@ fn what_a_written_file_looks_like() {
 fn lists_from_many_lanes_and_chunks() {
     let table = pairs();
     let big = "x".repeat(300_000);
-    let rows = |ids: std::ops::Range<i64>| ids.map(|i| pair(i, &big)).collect::<Vec<_>>();
-    // The rows of each lane, for each chunk.
-    let loads: [&[&[std::ops::Range<i64>]]; 5] = [
-        &[&[0..0]],
-        &[&[0..0], &[0..1], &[1..1], &[1..9, 9..9, 9..20]],
-        &[&[0..3, 3..3], &[3..3]],
-        &[&[], &[0..12, 12..13]],
+    let rows = |(from, to): (i64, i64)| (from..to).map(|i| pair(i, &big)).collect::<Vec<_>>();
+    // The first row of each lane and the one after its last, for each chunk.
+    let loads: [&[&[(i64, i64)]]; 5] = [
+        &[&[(0, 0)]],
+        &[&[(0, 0)], &[(0, 1)], &[(1, 1)], &[(1, 9), (9, 9), (9, 20)]],
+        &[&[(0, 3), (3, 3)], &[(3, 3)]],
+        &[&[], &[(0, 12), (12, 13)]],
         &[&[], &[]],
     ];
     for path in ["{stream}.json", "{stream}.json.gz", "{stream}.json.zst", "out"] {
@@ -620,9 +620,9 @@ fn lists_from_many_lanes_and_chunks() {
             l.prepare(&table, WriteMode::Replace, &status).unwrap();
             for (n, lanes) in chunks.iter().enumerate() {
                 for lane in *lanes {
-                    l.write(&table, n as u32, &rows(lane.clone())).unwrap();
+                    l.write(&table, n as u32, &rows(*lane)).unwrap();
                 }
-                let count = lanes.iter().map(|r| r.clone().count()).sum();
+                let count = lanes.iter().map(|(a, b)| (b - a) as usize).sum();
                 l.commit(n as u32, n + 1 == chunks.len(), count).unwrap();
             }
             let files = if path == "out" {
@@ -632,8 +632,8 @@ fn lists_from_many_lanes_and_chunks() {
             };
             let mut got = read_files(&table, &files).unwrap();
             got.sort();
-            let total = chunks.iter().copied().flatten().map(|r| r.clone().count() as i64).sum();
-            assert_eq!(got, rows(0..total), "{path} {chunks:?}");
+            let total = chunks.iter().copied().flatten().map(|(a, b)| b - a).sum();
+            assert_eq!(got, rows((0, total)), "{path} {chunks:?}");
         }
     }
 }
