@@ -1,0 +1,38 @@
+# An independent project: it is not part of core/'s workspace, and has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "elver-connector-postgres"
+description = "Elver source and sink for PostgreSQL 15 to 19"
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+elver-sdk = { path = "../../core/sdk" }
+# Only for logging in: password hashing and SCRAM.
+postgres-protocol = "0.6"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+# The hash of a certificate, from what rustls uses anyway.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+# Changes wait on disk between the replication stream and the lanes.
+tempfile = "3"
+
+[dev-dependencies]
+elver-testkit = { path = "../../core/testkit" }
+postgres = "0.19"
+
+[profile.release]
+# Panics are caught and reported as errors; never switch this to "abort".
+panic = "unwind"
+lto = "thin"
+strip = true
