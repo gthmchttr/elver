@@ -413,7 +413,7 @@ impl StageWriter for Writer {
             std::process::abort();
         }
         if self.dir.fault("write_error") {
-            return Err(Error::fatal("injected write_error"));
+            return Err(Error::fatal("injected write_error, not a lane: Broken pipe"));
         }
         let column = |name| self.columns.iter().position(|c| c == name).map(|i| b.column(i));
         let (id, at, v) = (column("id").unwrap(), column("at"), column("v"));

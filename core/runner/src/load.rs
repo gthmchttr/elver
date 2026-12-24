@@ -907,13 +907,12 @@ fn same_load(a: &StreamLoad, b: &StreamLoad) -> bool {
 }
 
 /// How close an error is to the root cause; lower is closer. When a lane breaks, both sides
-/// complain, and the side that only noticed it says so in terms of the socket.
+/// complain, and one of them only noticed it.
 fn cause(e: &Error) -> u8 {
-    let socket = ["lane ", "Broken pipe", "failed to fill whole buffer", "Connection reset"];
     match e.class {
         ErrorClass::Disconnected => 1,
-        ErrorClass::Fatal if socket.iter().any(|s| e.message.contains(s)) => 3,
         ErrorClass::Fatal => 2,
+        ErrorClass::LaneBroken => 3,
         ErrorClass::Cancelled => 4,
         _ => 0,
     }

@@ -17,6 +17,9 @@ pub enum ErrorClass {
     Cancelled,
     /// A commit may or may not have been applied. Look the run up; never blindly retry.
     CommitUnknown,
+    /// The rows of a lane stopped coming or going. This is what the side notices that is *not* to
+    /// blame, so the runner looks for the other side's error first.
+    LaneBroken,
     /// The connector process went away. Raised by the client, never sent by a connector.
     Disconnected,
 }

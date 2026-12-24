@@ -35,8 +35,8 @@ pub struct LaneWriter<W: Write = UnixStream> {
 impl<W: Write> LaneWriter<W> {
     pub(crate) fn start(out: W, token: &str, schema: SchemaRef, max_rejected: u64) -> Result<Self> {
         let mut out = BufWriter::with_capacity(BUFFER, out);
-        frame::write_header(&mut out, token)?;
-        let out = StreamWriter::try_new(out, &schema).map_err(broken)?;
+        frame::write_header(&mut out, token).map_err(frame::broken)?;
+        let out = StreamWriter::try_new(out, &schema).map_err(unsent)?;
         let rejected = Rejected::default();
         Ok(Self { out, schema, rows: 0, rejected, max_rejected, lost_rows: false })
     }
@@ -49,7 +49,7 @@ impl<W: Write> LaneWriter<W> {
     /// The batch must match the planned schema exactly.
     pub fn send(&mut self, batch: &RecordBatch) -> Result<()> {
         same_schema(&self.schema, &batch.schema())?;
-        self.out.write(batch).map_err(broken)?;
+        self.out.write(batch).map_err(unsent)?;
         self.rows += batch.num_rows() as u64;
         MOVED.fetch_add(batch.num_rows() as u64, Relaxed);
         Ok(())
@@ -74,16 +74,15 @@ impl<W: Write> LaneWriter<W> {
         if self.lost_rows {
             return Err(Error::fatal("rows were built but never sent: call Rows::finish"));
         }
-        self.out.finish().map_err(broken)?;
+        self.out.finish().map_err(unsent)?;
         let out = self.out.get_mut();
-        frame::write_trailer(out, self.rows)?;
-        out.flush()?;
+        frame::write_trailer(out, self.rows).and_then(|()| out.flush()).map_err(frame::broken)?;
         Ok((self.rows, self.rejected))
     }
 }
 
 pub(crate) fn connect(lane: &LaneSpec) -> Result<UnixStream> {
-    UnixStream::connect(&lane.path).map_err(|e| Error::from(e).context("connecting to sink lane"))
+    UnixStream::connect(&lane.path).map_err(frame::broken)
 }
 
 pub(crate) fn bind(lane: &LaneSpec) -> Result<UnixListener> {
@@ -162,12 +161,12 @@ fn receive_from(
 fn read_all(stream: UnixStream, token: &str, schema: &SchemaRef, queue: &Queue) -> Result<u64> {
     let mut input = Counting { from: BufReader::with_capacity(BUFFER, stream), bytes: 0 };
     frame::read_header(&mut input, token)?;
-    let mut reader = StreamReader::try_new(input, None).map_err(broken)?;
+    let mut reader = StreamReader::try_new(input, None).map_err(frame::broken)?;
     same_schema(schema, &reader.schema())?;
     let (mut rows, mut before) = (0, reader.get_ref().bytes);
     // `?` stops at the first error: Arrow readers may repeat an error forever.
     while let Some(batch) = reader.next() {
-        let batch = batch.map_err(broken)?;
+        let batch = batch.map_err(frame::broken)?;
         rows += batch.num_rows() as u64;
         let read = reader.get_ref().bytes;
         queue.push(batch, read - before)?;
@@ -281,8 +280,12 @@ fn same_schema(expected: &SchemaRef, got: &SchemaRef) -> Result<()> {
     Err(Error::new(ErrorClass::Schema, why))
 }
 
-fn broken(e: ArrowError) -> Error {
-    Error::fatal(format!("lane broke: {e}"))
+fn unsent(e: ArrowError) -> Error {
+    match e {
+        ArrowError::IoError(..) => frame::broken(e),
+        // The socket is fine; these rows cannot be sent.
+        e => Error::fatal(format!("cannot send a batch: {e}")),
+    }
 }
 
 #[cfg(test)]
