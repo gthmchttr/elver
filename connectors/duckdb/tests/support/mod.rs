@@ -93,7 +93,3 @@ pub fn rows(connection: &Connection, sql: &str) -> Result<Vec<Vec<Value>>> {
     }
     Ok(all)
 }
-
-pub fn quote(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}

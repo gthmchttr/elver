@@ -10,7 +10,10 @@ use elver_testkit::data::{Cell, Row, TableDef};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use support::quote;
+
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
 
 struct DuckDb;
 
