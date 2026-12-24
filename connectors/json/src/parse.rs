@@ -55,6 +55,9 @@ pub enum Issue {
 #[derive(Debug, Clone, Default)]
 pub struct Keys {
     names: Vec<String>,
+    /// The same as nearly every program writes them, with quotes and a colon right after. Empty if
+    /// there is something to escape.
+    usual: Vec<Vec<u8>>,
     at: HashMap<Vec<u8>, usize>,
     /// The column of each key of the last object, as most are written in the same order.
     order: Vec<usize>,
@@ -68,6 +71,8 @@ impl Keys {
         let at = *self.at.entry(name.into()).or_insert(next);
         if at == next {
             self.names.push(name.into());
+            let plain = special(name.as_bytes(), 0).is_none();
+            self.usual.push(if plain { format!("\"{name}\":").into() } else { vec![] });
             self.order.push(at);
         }
         at
@@ -77,14 +82,17 @@ impl Keys {
         &self.names
     }
 
-    /// The column of the `n`th key of an object.
+    /// Is this the key that was the `n`th in the last object? Returns its column, and the length
+    /// up to and including the colon.
     #[inline]
+    fn expected(&self, n: usize, input: &[u8]) -> Option<(usize, usize)> {
+        let at = *self.order.get(n)?;
+        let usual = &self.usual[at];
+        (!usual.is_empty() && input.starts_with(usual)).then_some((at, usual.len()))
+    }
+
+    /// The column of the `n`th key of an object.
     fn find(&mut self, n: usize, key: &[u8]) -> Option<usize> {
-        if let Some(at) = self.order.get(n) {
-            if self.names[*at].as_bytes() == key {
-                return Some(*at);
-            }
-        }
         let at = match self.at.get(key) {
             Some(at) => *at,
             None if self.grow => self.add(std::str::from_utf8(key).ok()?),
@@ -332,32 +340,35 @@ impl<'a> Parser<'a> {
         let mut issue = None;
         let mut n = 0;
         loop {
-            let key = self.key()?;
-            let value = self.value()?;
-            let raw = &self.buf[key.start as usize..key.end as usize];
-            let plain;
-            let name = if key.kind == (Kind::Text { escaped: true }) {
-                let mut out = vec![];
-                unescape(raw, &mut out).map_err(Broken::Wrong)?;
-                plain = out;
-                &plain
-            } else {
-                raw
+            let at = match keys.expected(n, &self.buf[self.pos..]) {
+                Some((at, length)) => {
+                    self.pos += length;
+                    self.space();
+                    Ok(at)
+                }
+                None => {
+                    let key = self.key()?;
+                    let raw = &self.buf[key.start as usize..key.end as usize];
+                    let mut name = vec![];
+                    unescape(raw, &mut name).map_err(Broken::Wrong)?;
+                    keys.find(n, &name).ok_or(name)
+                }
             };
-            match keys.find(n, name) {
-                Some(at) => {
+            let value = self.value()?;
+            match at {
+                Ok(at) => {
                     if at == values.len() {
                         values.push(MISSING);
                     }
                     if values[at].kind != Kind::Missing {
-                        issue = Some(Issue::Twice(String::from_utf8_lossy(name).into()));
+                        issue = Some(Issue::Twice(keys.names[at].clone()));
                     }
                     values[at] = value;
                 }
-                None if issue.is_none() => {
-                    issue = Some(Issue::Unknown(String::from_utf8_lossy(name).into()));
+                Err(name) if issue.is_none() => {
+                    issue = Some(Issue::Unknown(String::from_utf8_lossy(&name).into()));
                 }
-                None => {}
+                Err(_) => {}
             }
             n += 1;
             self.space();
@@ -473,11 +484,12 @@ mod tests {
         serde_json::from_str::<Pairs>(text).ok().map(|p| p.0)
     }
 
-    fn found(text: &str) -> Option<Vec<(String, String)>> {
+    /// `keys` knows the records before this one, which must not matter.
+    fn found(text: &str, keys: &mut Keys) -> Option<Vec<(String, String)>> {
         let mut p = Parser { buf: text.as_bytes(), pos: 0 };
-        let (mut keys, mut values) = (Keys { grow: true, ..Keys::default() }, vec![]);
+        let mut values = vec![];
         p.space();
-        let issue = p.record(&mut keys, &mut values).ok()?;
+        let issue = p.record(keys, &mut values).ok()?;
         p.space();
         if p.pos < text.len() || issue == Some(Issue::NotAnObject) {
             return None;
@@ -490,14 +502,17 @@ mod tests {
             text[v.start as usize - quote..v.end as usize + quote].to_string()
         };
         let pairs = keys.names().iter().cloned().zip(&values);
-        Some(pairs.map(|(k, v)| (k, raw(v))).collect())
+        let mut pairs: Vec<_> =
+            pairs.filter(|(_, v)| v.kind != Kind::Missing).map(|(k, v)| (k, raw(v))).collect();
+        pairs.sort();
+        Some(pairs)
     }
 
-    fn compare(text: &str) -> bool {
-        let (mut theirs, ours) = (expected(text), found(text));
+    fn compare(text: &str, keys: &mut Keys) -> bool {
+        let (mut theirs, ours) = (expected(text), found(text, keys));
         if let Some(pairs) = &mut theirs {
+            pairs.sort();
             let mut names: Vec<_> = pairs.iter().map(|p| &p.0).collect();
-            names.sort();
             names.dedup();
             if names.len() < pairs.len() {
                 pairs.clear(); // the same key twice
@@ -554,10 +569,11 @@ mod tests {
     fn agrees_with_another_parser_on_valid_and_damaged_records() {
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
         let (mut good, mut bad) = (0, 0);
+        let mut keys = Keys { grow: true, ..Keys::default() };
         for _ in 0..60_000 {
             let mut text = String::new();
             object(&mut random, 0, &mut text);
-            assert!(compare(&text), "{text:?}");
+            assert!(compare(&text, &mut keys), "{text:?}");
             // Take something out, or put something in where it may not belong.
             let mut chars: Vec<char> = text.chars().collect();
             for _ in 0..1 + random.below(2) {
@@ -570,7 +586,7 @@ mod tests {
                 }
             }
             let damaged: String = chars.iter().collect();
-            if compare(&damaged) {
+            if compare(&damaged, &mut keys) {
                 good += 1;
             } else {
                 bad += 1;

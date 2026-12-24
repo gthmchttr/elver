@@ -559,7 +559,10 @@ impl<F: Format> View<F> {
         for (i, file) in files.iter().enumerate() {
             let entry = &file.entry;
             if file.whole {
-                pieces.push((entry.size, Piece(i, file.head.bytes, u64::MAX)));
+                // A compressed file has more in it than its size.
+                let plain = file.compression == Compression::None;
+                let end = if plain { entry.size } else { u64::MAX };
+                pieces.push((entry.size, Piece(i, file.head.bytes, end)));
                 continue;
             }
             let range = file.head.bytes.min(entry.size)..entry.size;

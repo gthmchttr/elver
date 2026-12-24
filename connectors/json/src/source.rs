@@ -136,6 +136,12 @@ impl source::Row for Record<'_> {
         // Inferred types take only the kind of value they were inferred from.
         let strict = reader.strict;
         match (&reader.ty, value.kind) {
+            // Where the user asks for json, null is the value null, as a missing key says enough. The
+            // sink writes it that way too.
+            (ColumnType::Json, Kind::Null) if !strict => {
+                let Column::Text(out) = out else { unreachable!("json is text") };
+                out.append_value("null");
+            }
             (_, Kind::Missing | Kind::Null) if !reader.nullable => {
                 return Err("null or missing, but it is part of the key");
             }

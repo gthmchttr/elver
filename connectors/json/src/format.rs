@@ -131,29 +131,36 @@ impl sink::Format for Format {
         out: &mut Vec<u8>,
         mut full: impl FnMut(&mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
-        // What comes before each value: a brace or comma, the key and a colon.
-        let mut before = vec![];
-        for (i, name) in names.iter().enumerate() {
-            let mut text = vec![if i == 0 { b'{' } else { b',' }];
-            quoted(name.as_bytes(), &mut text);
-            text.push(b':');
-            before.push(text);
+        let mut keys = vec![];
+        for name in names {
+            let mut key = vec![];
+            quoted(name.as_bytes(), &mut key);
+            key.push(b':');
+            keys.push(key);
         }
         let columns: Vec<_> =
-            targets.iter().map(|t| Cells::of(t, batch)).zip(targets).zip(&before).collect();
+            targets.iter().map(|t| Cells::of(t, batch)).zip(targets).zip(&keys).collect();
         for row in 0..batch.num_rows() {
             if !out.is_empty() {
                 out.extend(self.between());
             }
-            for ((cells, target), before) in &columns {
-                out.extend_from_slice(before);
-                if cells.is_null(row) {
+            let mut brace = b'{';
+            for ((cells, target), key) in &columns {
+                let null = cells.is_null(row);
+                // `"key": null` is the JSON value null, which is something else.
+                if null && target.ty == ColumnType::Json {
+                    continue;
+                }
+                out.push(brace);
+                brace = b',';
+                out.extend_from_slice(key);
+                if null {
                     out.extend(b"null");
                 } else {
                     value(cells, &target.ty, row, out)?;
                 }
             }
-            out.extend(if columns.is_empty() { &b"{}"[..] } else { b"}" });
+            out.extend(if brace == b'{' { &b"{}"[..] } else { b"}" });
             if self.shape == Shape::Lines {
                 out.push(b'\n');
             }
