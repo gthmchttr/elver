@@ -19,6 +19,8 @@ elver-sdk = { path = "../../core/sdk" }
 memchr = "2.8.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
+# 1.8 needs a newer Rust than this program promises.
+wide = { version = "~1.7", default-features = false }
 
 # The tests parse a lot, and these are slow at it without. The other dependencies stay quick to build.
 [profile.dev.package.elver-connector-csv]
