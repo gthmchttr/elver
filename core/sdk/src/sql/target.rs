@@ -455,14 +455,12 @@ impl<D: Dialect> Inner<D> {
             let value = if same { staged } else { self.db.cast(&staged, &f.ty, ty) };
             Assign { column: f.name.clone(), value }
         };
-        let absent = to.1.fields.iter().filter(|t| column(from.1, &t.name).is_none());
         let cursor = load.dedup_cursor.as_ref().and_then(|c| column(from.1, c));
         let cursor = cursor.map(|f| self.db.sort_key(&quote(&f.name), &f.ty));
         Apply {
             target: to.0.clone(),
             staged: from.0.clone(),
             columns: from.1.fields.iter().map(assign).collect(),
-            absent: absent.map(|t| t.name.clone()).collect(),
             key: load.key.clone(),
             changes: load.changes,
             newest_first: Apply::newest_first(load.changes, cursor),

@@ -15,7 +15,8 @@
 //! **Merge** removes duplicates itself, because DuckDB keeps the first one and Postgres fails. The
 //! highest sequence (changes) or `dedup_cursor` wins, nulls lose, then the latest position: the
 //! highest partition, then the last row in it. For that, staging tables for a merge get one extra
-//! column, which this module fills in. Columns of the target that the load lacks become null.
+//! column, which this module fills in. Columns of the target that the load lacks keep
+//! their values in rows that are updated, and are null in new ones.
 //!
 //! **Chunked replace** collects committed chunks in a hidden table, which survives a crash if the
 //! same run takes the lock again. The last chunk checks it against the receipts and publishes it.

@@ -12,8 +12,6 @@ pub struct Apply {
     pub staged: Table,
     /// Every column of the target that the load has.
     pub columns: Vec<Assign>,
-    /// Columns only the target has. Loaded rows get null there.
-    pub absent: Vec<String>,
     pub key: Vec<String>,
     /// Rows are upserts and deletes.
     pub changes: bool,
@@ -94,12 +92,12 @@ impl Apply {
         })
     }
 
-    /// Updating, rather than deleting and inserting again, leaves foreign keys to the row alone.
+    /// Updating, rather than deleting and inserting again, leaves foreign keys to the row alone, and
+    /// columns that only the target has: users add their own.
     pub fn update(&self) -> Option<String> {
         let loaded = self.columns.iter().filter(|c| !self.key.contains(&c.column));
         let loaded = loaded.map(|c| format!("{} = {}", quote(&c.column), c.value));
-        let absent = self.absent.iter().map(|c| format!("{} = NULL", quote(c)));
-        let set = loaded.chain(absent).collect::<Vec<_>>().join(", ");
+        let set = loaded.collect::<Vec<_>>().join(", ");
         (!set.is_empty()).then(|| {
             format!(
                 "UPDATE {} AS {T} SET {set} FROM {} AS {S} WHERE {}{}",

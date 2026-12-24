@@ -518,7 +518,8 @@ fn schema_changes_happen_with_the_data() {
     let rows = [json!([1, "12345678901234567890", "e"]), json!([1i64 << 40, "7", "e"])];
     let after = |mode| match mode {
         Append => vec!["1 - 12345678901234567890 e", "1 x 1 -", "1099511627776 - 7 e", "2 x 2 -"],
-        Merge => vec!["1 - 12345678901234567890 e", "1099511627776 - 7 e", "2 x 2 -"],
+        // An update leaves a column it does not have alone.
+        Merge => vec!["1 x 12345678901234567890 e", "1099511627776 - 7 e", "2 x 2 -"],
         Replace => vec!["1 - 12345678901234567890 e", "1099511627776 - 7 e"],
     };
     for (mode, swap) in [(Append, false), (Merge, false), (Replace, false), (Replace, true)] {
