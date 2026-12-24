@@ -10,6 +10,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-elver-protocol = { path = "../protocol", version = "0.2.0" }
+elver-protocol = { path = "../protocol", version = "0.0.1" }
 arrow = { version = "60.2.0", default-features = false, features = ["ipc"] }
 serde_json = "1"

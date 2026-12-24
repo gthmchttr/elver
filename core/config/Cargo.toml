@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-elver-protocol = { path = "../protocol", version = "0.2.0" }
+elver-protocol = { path = "../protocol", version = "0.0.1" }
 serde_json = "1"
 # Events with positions from a YAML 1.2 parser; the tree and its checks are ours.
 saphyr-parser = "0.4.1"

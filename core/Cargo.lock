@@ -326,7 +326,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "elver-config"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "elver-protocol",
  "saphyr-parser",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "elver-protocol"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "elver-runner"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "elver-config",
  "elver-protocol",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "elver-sdk"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "arrow",
  "elver-protocol",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "elver-testkit"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "elver-protocol",
  "elver-sdk",
