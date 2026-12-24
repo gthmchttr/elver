@@ -350,4 +350,18 @@ mod tests {
         }
         assert!(known > 4_000, "{known} known, {undecided} undecided");
     }
+
+    /// Read from the middle, these rows make sense both ways, for as long as anyone looks.
+    #[test]
+    fn what_cannot_be_known_is_not_guessed() {
+        for (first, start) in [("", 1602), ("\"\n", 1604)] {
+            let content = first.to_string() + &"\",\"\n".repeat(1000);
+            // In the second file every row begins one line break later than it seems to.
+            let content = if first.is_empty() { content } else { content + "\"" };
+            let (f, end) = (file(content.as_bytes()), content.len() as u64);
+            let cancel = Cancel::default();
+            let scan = Scan { file: &f, dialect: COMMA, cancel: &cancel, end, max_row: 400 };
+            assert!(matches!(scan.both(start).unwrap(), Found::Undecided), "{first:?}");
+        }
+    }
 }

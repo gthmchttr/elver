@@ -121,11 +121,13 @@ pub fn from_text(text: &str) -> Vec<Vec<Raw>> {
         loop {
             let mut field = String::new();
             let quoted = chars.next_if_eq(&'"').is_some();
-            while quoted {
-                match chars.next().expect("a quote is never closed") {
-                    '"' if chars.next_if_eq(&'"').is_some() => field.push('"'),
-                    '"' => break,
-                    c => field.push(c),
+            if quoted {
+                loop {
+                    match chars.next().expect("a quote is never closed") {
+                        '"' if chars.next_if_eq(&'"').is_some() => field.push('"'),
+                        '"' => break,
+                        c => field.push(c),
+                    }
                 }
             }
             while let Some(c) = chars.next_if(|c| !matches!(c, ',' | '\n')) {

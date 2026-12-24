@@ -10,6 +10,7 @@ use elver_testkit::{lock, lookup, Load};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -352,6 +353,7 @@ fn files_folders_and_patterns_become_streams() {
     write("orders/readme.md", "not data");
     write("notes.md", "not data");
     write("odd[1].csv", "id\n9\n");
+    write(".elver/orders/stage/staged.csv", "id\n0\n");
     let list = |config: Value| -> Vec<String> {
         discover(config).unwrap().into_iter().map(|s| s.id.name).collect()
     };
@@ -361,6 +363,7 @@ fn files_folders_and_patterns_become_streams() {
     assert_eq!(list(at("odd[1].csv")), ["odd[1]"]);
     assert_eq!(list(at("orders")), ["2024", "b"]);
     assert_eq!(list(at("orders/**/*.csv")), ["a", "b"]);
+    assert_eq!(list(at("**/*.csv")), ["a", "b", "customers", "odd[1]"]);
     assert_eq!(list(with(at("orders"), json!({"stream": "all"}))), ["all"]);
 
     // Columns go by name, and one that a file lacks is null.
@@ -550,6 +553,48 @@ fn files_read_back_to_the_same_values() {
             assert_eq!(a, b, "{path} {settings}");
         }
     }
+}
+
+/// At the start of a file a mark says how it is encoded, unless it is in quotes.
+#[test]
+fn text_that_looks_like_a_mark_survives_at_the_start() {
+    let dir = tempdir().unwrap();
+    let sink = json!({"path": dir.path().join("t.csv"), "header": false});
+    let rows = [vec![t("\u{feff}x"), t("y")]];
+    let table = table(&[("a", T::Text), ("b", T::Text)]);
+    load(&sink, "a", WriteMode::Replace, &table, &rows).unwrap();
+    assert_eq!(read_with(sink, "t", 1, 0).unwrap().rows, rows);
+}
+
+/// Whoever looks at any moment finds all rows of one load.
+#[test]
+fn a_replaced_folder_is_never_missing_or_mixed() {
+    let dir = tempdir().unwrap();
+    let (config, folder) = (json!({"path": dir.path()}), dir.path().join("t"));
+    let table = pairs();
+    let replace = |i: i64| {
+        load(&config, &format!("r{i}"), WriteMode::Replace, &table, &[pair(i, "")]).unwrap()
+    };
+    replace(0);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let looks = s.spawn(|| {
+            let mut looks = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let inode = || fs::metadata(&folder).expect("the folder is gone").ino();
+                let (before, files) = (inode(), visible(&folder).unwrap().len());
+                // Or this looked into the old folder while that was being deleted.
+                if inode() == before {
+                    assert_eq!(files, 1);
+                    looks += 1;
+                }
+            }
+            looks
+        });
+        (1..60).for_each(replace);
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(looks.join().unwrap() > 20);
+    });
 }
 
 #[test]

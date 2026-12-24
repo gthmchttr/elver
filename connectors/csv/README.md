@@ -1,11 +1,144 @@
 # elver-connector-csv
 
-TODO: what system this connector is for, and the settings it takes.
+Reads and writes CSV files: plain, gzip or zstd.
 
-Build and test from this directory:
+```yaml
+from: { csv: { path: orders.csv } }
+to:   { duckdb: { path: warehouse.db } }
+streams: [orders]
+```
+
+## Reading
+
+### Which files, which streams
+
+| `path` | Streams |
+| --- | --- |
+| `data/orders.csv` | `orders` |
+| `data` (a folder) | each file is a stream with its name; each subfolder is one stream of all files in it, at any depth |
+| `data/orders-*.csv`, `data/**/*.csv` | each match is a stream with its name; a matching folder is one stream |
+
+Set `stream: orders` to load everything `path` finds as one stream of that name.
+
+Folders are searched for `.csv`, `.tsv` and `.txt`, also followed by `.gz` or `.zst`. Names starting
+with a dot are ignored. Two files that would give the same stream name are an error. In the pipeline
+file, a stream name containing a dot needs double quotes: `'"report.2024"'`.
+
+Files of one stream may differ in their columns. Columns are matched by name, and one that a file
+lacks is null for its rows.
+
+### Settings
+
+| Setting | Default | |
+| --- | --- | --- |
+| `path` | required | a file, a folder or a pattern |
+| `stream` | | load everything as one stream with this name |
+| `delimiter` | `,` (tab for `.tsv`) | one character; `\t` is a tab |
+| `quote` | `"` | one character; empty if quotes have no meaning |
+| `header` | `true` | the first row holds the column names |
+| `columns` | `column1`, `column2`, ... | names for files without a header |
+| `skip_rows` | `0` | lines to leave out at the top of each file |
+| `null` | empty | what stands for null: a text or a list, like `["", "NULL"]` |
+| `quoted_null` | `false` | treat it as null inside quotes too |
+| `types` | | column types, see below |
+| `infer_types` | `true` | work out the types that are not set; if `false` they are text |
+| `sample_rows` | `10000` | rows of each stream looked at for that; `0` for all |
+| `key` | | the columns that identify a row, needed to merge into a destination |
+
+`types` and `key` apply to all streams, or are given for each:
+
+```yaml
+types: { price: "decimal(12,2)", code: text }
+types: { orders: { price: "decimal(12,2)" }, items: { code: text } }
+key: { orders: id, items: [order_id, line] }
+```
+
+Files must be UTF-8. A byte order mark is skipped. Lines end in LF or CRLF, and a quoted field may
+contain delimiters, line breaks and doubled quotes. An empty field is null; an empty field in quotes
+(`""`) is empty text.
+
+### Types
+
+`text`, `bool`, `smallint`, `int`, `bigint`, `real`, `double`, `decimal(12,2)`, `numeric` (any number
+of digits), `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `json`, `binary` (`\x00ff`).
+
+Without a type set, the first 10,000 rows of a stream decide, spread over its files with at least
+100 of each. Only `bool` (`true`, `false`), `bigint`, `double`, `date` (`2024-01-31`), `timestamp` and
+`timestamptz` are inferred, and only if a value of that type says exactly the same as the text. All
+else is text: leading zeros (`007`), numbers with more digits than fit, codes like `1E5`, versions
+like `1.10`, dates like `01/02/2024`, and columns that mix kinds. Set `decimal` for amounts of money.
+
+**A later value that does not fit is never rounded, cut or turned into null.** Its row is rejected,
+with file, line and column in the message, but not the value. The load fails when there are more
+than `max_rejected` such rows, 0 by default. Then set the type, or `sample_rows: 0`.
+
+A quote that is never closed always fails the load, as everything after it would be lost.
+
+### Speed
+
+A large plain file is read in several parts at a time, cut only where a row certainly begins. A
+compressed file is read from start to end, so several smaller ones are faster than a large one.
+
+### What changed since the last run
+
+`read: resume` loads files that were not loaded before. It remembers each file by name, size and
+time of change, and the column types. Files may be deleted after a load. A file that was loaded and
+then changed is an error, since its rows would be loaded twice: write new rows to new files.
+
+`read: { cursor: updated_at }` reads all files and keeps the rows after the last value.
+
+If a file changes while it is read, the load fails and nothing is committed. Programs that write
+files should write them under another name and rename them when they are complete.
+
+## Writing
+
+```yaml
+to: { csv: { path: out } }
+```
+
+| `path` | Result |
+| --- | --- |
+| `out` (a folder) | a folder for each stream: `out/orders/orders-000001.csv`, one more file for each load |
+| `out/{stream}.csv` | one file for each stream |
+| `out/orders.csv` | one file, for one stream |
+
+| Setting | Default | |
+| --- | --- | --- |
+| `path` | required | a folder or a file |
+| `delimiter` | `,` (tab for `.tsv`) | one character; `\t` is a tab |
+| `quote` | `"` | one character |
+| `header` | `true` | write the column names first |
+| `null` | empty | what to write for null |
+| `compression` | from the file name | `none`, `gzip` or `zstd` |
+
+The files can be read back to exactly the same values with the same `types` and settings.
+
+- `write: append` adds a file, and needs a folder.
+- `write: replace` replaces the file, or everything in the stream's folder. It refuses if someone
+  else's files are in there. A folder can only be replaced on a file system that can swap two
+  folders in one step (ext4, XFS, Btrfs and APFS can). On others, use `out/{stream}.csv`.
+
+A load becomes visible in one step, when it is complete. A program that is reading a folder at the
+moment it is replaced may find the old files gone, and should start again.
+
+What a load needs to know about the last one is in `.elver` beside the target, such as
+`out/.elver/orders`. Do not delete it while a load runs. To start over, delete both that and the
+data. If the target itself is deleted, the next load starts over on its own.
+
+### What files cannot do
+
+- **merge and deletes**: files have no keys, so a row cannot be found and changed.
+- **commit streams together**: every stream has its own files, and a file system changes one name at
+  a time.
+- **append to a single file**: rows would be visible before the load is complete.
+
+When a load adds a column, older files do not have it. Read by name, it is null for their rows. With
+`header: false` the new column comes last.
+
+## Development
 
 ```sh
 cargo test --locked
 ```
 
-Read `docs/connectors.md` before starting. Every feature must be supported, or declared as a limit with a reason.
+`tests/speed.rs` measures how long a large file takes to read.
