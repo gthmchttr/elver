@@ -322,6 +322,30 @@ fn large_tables_views_and_a_column_called_rowid_are_read_completely() {
 }
 
 #[test]
+fn a_window_in_a_small_part_of_a_table_is_shared_by_all_lanes() {
+    let files = Files::new();
+    let sql = "CREATE TABLE big AS SELECT range AS id FROM range(1000000)";
+    let source = connector(Role::Source, &files.db("big.db", sql));
+    open(&source, "big", Some("id")).unwrap();
+    let bound = |v, inclusive| Some(Bound { value: CursorValue::Int(v), inclusive });
+    let window = Window {
+        cursor: "id".into(),
+        lower: bound(500_000, true),
+        upper: bound(600_000, false),
+        include_nulls: false,
+    };
+    let plan = plan(&source, ReadSpec { window: Some(window), ..spec(4) }).unwrap();
+    assert_eq!(plan.partitions.len(), 4);
+    for partition in &plan.partitions {
+        let one = StreamPlan { partitions: vec![partition.clone()], ..plan.clone() };
+        assert!(read(&files, &source, &one).unwrap().0.len() > 20_000, "{partition:?}");
+    }
+    let (rows, _) = read(&files, &source, &plan).unwrap();
+    let expected: Vec<Row> = (500_000..600_000).map(|v| vec![Cell::Int(v)]).collect();
+    assert_eq!(rows, expected);
+}
+
+#[test]
 fn cursors_work_on_duckdbs_number_and_timestamp_types() {
     let files = Files::new();
     let sql = "CREATE TABLE t (u UBIGINT, h HUGEINT, s TIMESTAMP_S, f DOUBLE, d DATE);

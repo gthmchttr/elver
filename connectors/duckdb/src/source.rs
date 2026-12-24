@@ -349,15 +349,19 @@ impl View {
         self.relations.get(stream).ok_or_else(|| Error::fatal("no such stream"))
     }
 
-    /// Ranges of row ids that cover the table. Views and tables with a column of their own called
-    /// `rowid` have none to use, and are read whole.
-    fn ranges(&self, relation: &Relation, wanted: u32) -> Result<Vec<String>> {
+    /// Ranges of row ids that cover the rows `filter` selects. Views and tables with a column of
+    /// their own called `rowid` have none to use, and are read whole.
+    ///
+    /// The ranges span the selected rows only: a window of a cursor often lies in a small part of
+    /// the table, where ranges over the whole table would leave all but one lane without rows.
+    fn ranges(&self, relation: &Relation, filter: &str, wanted: u32) -> Result<Vec<String>> {
         let own = relation.columns.iter().any(|c| c.name.eq_ignore_ascii_case("rowid"));
         if relation.view || own || wanted <= 1 {
             return Ok(vec!["true".into()]);
         }
         let sql = format!(
-            "SELECT CAST(min(rowid) AS VARCHAR), CAST(max(rowid) AS VARCHAR) FROM {}",
+            "SELECT CAST(min(rowid) AS VARCHAR), CAST(max(rowid) AS VARCHAR) FROM {} \
+             WHERE {filter}",
             relation.table.sql()
         );
         let row = db::query(&self.connect()?, &sql, &[])?.into_iter().next().unwrap_or_default();
@@ -400,6 +404,7 @@ impl Snapshot for View {
         }
         let window = spec.window.as_ref().map(|w| condition(relation, w)).transpose()?;
         let select = format!("SELECT {} FROM {}", selected.join(", "), relation.table.sql());
+        let filter = window.as_deref().unwrap_or("true");
         let partition = |(index, range): (usize, String)| {
             let sql = match &window {
                 Some(window) => format!("{select} WHERE {range} AND {window}"),
@@ -407,7 +412,7 @@ impl Snapshot for View {
             };
             Partition { index: index as u32, descriptor: json!({ "sql": sql }) }
         };
-        let ranges = self.ranges(relation, spec.target_partitions)?;
+        let ranges = self.ranges(relation, filter, spec.target_partitions)?;
         let primary = {
             let db = self.db.lock().map_err(|_| Error::fatal("a read failed badly"))?;
             keys(&db, &db.connect()?, &relation.table, "= 'PRIMARY KEY'")?
