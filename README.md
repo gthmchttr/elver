@@ -16,3 +16,7 @@ A fast, reliable tool for loading data from A to B. No server, no scheduler, no 
 ```sh
 cd core && cargo test
 ```
+
+## Licence
+
+Either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you prefer. Contributions are accepted under the same terms.

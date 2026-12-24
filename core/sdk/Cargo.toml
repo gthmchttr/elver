@@ -4,6 +4,7 @@ description = "Everything an Elver connector needs except its own source and sin
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]
