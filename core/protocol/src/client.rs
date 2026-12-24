@@ -14,7 +14,7 @@ type Reply = Result<Response>;
 type Pending = Arc<Mutex<Result<HashMap<u64, Sender<Reply>>, Error>>>;
 
 pub struct Client {
-    child: Mutex<Child>,
+    child: Arc<Mutex<Child>>,
     stdin: Mutex<(u64, ChildStdin)>,
     pending: Pending,
     pub info: ConnectorInfo,
@@ -43,7 +43,14 @@ fn disconnected(message: impl Into<String>) -> Error {
 
 impl Client {
     /// Starts a connector and agrees on a protocol version.
-    pub fn spawn(mut command: Command, hello_timeout: Duration) -> Result<Self> {
+    pub fn spawn(command: Command, hello_timeout: Duration) -> Result<Self> {
+        let mut client = Self::start(command)?;
+        client.greet(|hello| hello.wait_timeout(hello_timeout))?;
+        Ok(client)
+    }
+
+    /// Only starts the program. Nothing but [`Client::greet`] makes sense next.
+    pub fn start(mut command: Command) -> Result<Self> {
         let program = command.get_program().to_string_lossy().into_owned();
         let mut child = command
             .stdin(Stdio::piped())
@@ -60,28 +67,33 @@ impl Client {
             *for_reader.lock().unwrap() = Err(why);
         });
 
-        let mut client = Self {
-            child: Mutex::new(child),
+        Ok(Self {
+            child: Arc::new(Mutex::new(child)),
             stdin: Mutex::new((0, stdin)),
             pending,
             info: ConnectorInfo {
-                name: program.clone(),
+                name: program,
                 version: String::new(),
                 protocol: PROTOCOL,
                 capabilities: Capabilities::default(),
             },
-        };
-        let hello = client.send(Request::Hello { protocol: PROTOCOL })?;
-        match hello.wait_timeout(hello_timeout) {
-            Some(Ok(Response::Hello(info))) => client.info = info,
+        })
+    }
+
+    /// Agrees on a protocol version. `wait` returns `None` if it takes too long.
+    pub fn greet(&mut self, wait: impl FnOnce(InFlight) -> Option<Result<Response>>) -> Result<()> {
+        let program = self.info.name.clone();
+        let hello = self.send(Request::Hello { protocol: PROTOCOL })?;
+        match wait(hello) {
+            Some(Ok(Response::Hello(info))) => self.info = info,
             Some(Ok(_)) => return Err(Error::fatal(format!("{program}: unexpected hello reply"))),
             Some(Err(e)) => return Err(e.context(&program)),
             None => return Err(Error::fatal(format!("{program} did not answer hello"))),
         }
-        if PROTOCOL.negotiate(client.info.protocol).is_none() {
+        if PROTOCOL.negotiate(self.info.protocol).is_none() {
             return Err(Error::config(format!("{program} speaks an incompatible protocol")));
         }
-        Ok(client)
+        Ok(())
     }
 
     pub fn send(&self, request: Request) -> Result<InFlight> {
@@ -108,6 +120,11 @@ impl Client {
         self.child.lock().unwrap().id()
     }
 
+    /// For whoever must be able to kill it while the client is in use elsewhere.
+    pub fn process(&self) -> Arc<Mutex<Child>> {
+        self.child.clone()
+    }
+
     pub fn kill(&self) {
         let _ = self.child.lock().unwrap().kill();
     }
@@ -127,7 +144,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let child = self.child.get_mut().unwrap();
+        let mut child = self.child.lock().unwrap();
         let _ = child.kill();
         let _ = child.wait();
     }

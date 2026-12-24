@@ -4,9 +4,11 @@ use crate::Runner;
 use elver_config::Endpoint;
 use elver_protocol::client::{Client, InFlight};
 use elver_protocol::*;
+use rustix::process::{kill_process_group, Pid, Signal};
 use std::os::unix::process::CommandExt;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 /// How often a wait looks whether it should stop.
@@ -17,15 +19,59 @@ const GRACE: Duration = Duration::from_millis(700);
 
 /// Stops a run from another thread. Clones share the same signal.
 #[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    cancelled: AtomicBool,
+    started: Mutex<Started>,
+}
+
+/// Every connector process that listens to this signal.
+#[derive(Debug, Default)]
+struct Started {
+    /// No others may start.
+    closed: bool,
+    processes: Vec<Weak<Mutex<Child>>>,
+}
 
 impl Cancel {
+    /// Asks to stop in good order.
     pub fn cancel(&self) {
-        self.0.store(true, SeqCst);
+        self.0.cancelled.store(true, SeqCst);
     }
     pub fn is_set(&self) -> bool {
-        self.0.load(SeqCst)
+        self.0.cancelled.load(SeqCst)
     }
+
+    /// Kills all connectors now and lets no others start. For a program that is about to exit
+    /// without waiting for the run to end, which would leave behind any that are stuck.
+    pub fn kill(&self) {
+        self.cancel();
+        let Some(mut started) = soon(&self.0.started) else { return };
+        started.closed = true;
+        for process in started.processes.drain(..).filter_map(|p| p.upgrade()) {
+            if let Some(mut child) = soon(&process) {
+                kill(&mut child);
+            }
+        }
+    }
+
+    fn start(&self, mut command: Command) -> Result<Client> {
+        // Ctrl-C in a terminal reaches a whole group. Connectors must not die of it, perhaps in the
+        // middle of a commit, before the runner has cancelled in good order.
+        command.process_group(0);
+        // Held while starting, so none can slip by `kill`.
+        let mut started = self.0.started.lock().unwrap_or_else(PoisonError::into_inner);
+        if started.closed {
+            return Err(Error::cancelled());
+        }
+        let client = Client::start(command)?;
+        started.processes.retain(|p| p.strong_count() > 0);
+        started.processes.push(Arc::downgrade(&client.process()));
+        Ok(client)
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         if self.is_set() {
             return Err(Error::cancelled());
@@ -43,15 +89,42 @@ impl Cancel {
     }
 }
 
+/// Whoever quits at once must not wait for a lock that another thread is stuck with.
+fn soon<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    let until = Instant::now() + Duration::from_millis(500);
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= until => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+/// With everything it started itself, as it leads a group of its own.
+fn kill(child: &mut Child) {
+    // The number of one that has ended may already belong to another program.
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
+}
+
 /// How long a wait may take.
 #[derive(Clone)]
-pub(crate) enum Patience {
+pub enum Patience {
     UntilCancelled(Cancel),
     /// For finding out how a commit ended, which matters even after a cancel.
     AfterCancel(Cancel, Duration),
 }
 
 impl Patience {
+    fn cancel(&self) -> &Cancel {
+        match self {
+            Self::UntilCancelled(cancel) | Self::AfterCancel(cancel, _) => cancel,
+        }
+    }
+
     /// Waits for `poll` to return something, giving up with `Cancelled`.
     pub fn wait<T>(&self, mut poll: impl FnMut(Duration) -> Option<T>) -> Result<T> {
         let mut give_up: Option<Instant> = None;
@@ -73,14 +146,38 @@ impl Patience {
     }
 }
 
-pub(crate) struct Connector {
+/// One running connector. Dropping it kills the process.
+pub struct Connector {
     /// As shown in messages: `source postgres`.
     pub name: String,
     client: Client,
 }
 
 impl Connector {
+    /// Starts a connector without telling it what to be. `cancel` is what can kill it.
     pub fn start(
+        name: String,
+        command: Command,
+        cancel: &Cancel,
+        patience: &Patience,
+    ) -> Result<Self> {
+        let client = cancel.start(command).map_err(|e| e.context(&name))?;
+        let mut connector = Self { name, client };
+        let (began, mut gave_up) = (Instant::now(), Ok(()));
+        let greeted = connector.client.greet(|hello| {
+            let late = || (began.elapsed() > HELLO).then_some(None);
+            let reply = patience.wait(|t| hello.wait_timeout(t).map(Some).or_else(late));
+            reply.unwrap_or_else(|e| {
+                gave_up = Err(e);
+                None
+            })
+        });
+        gave_up?;
+        greeted.map_err(|e| connector.blame(e))?;
+        Ok(connector)
+    }
+
+    pub(crate) fn configured(
         runner: &Runner,
         role: Role,
         endpoint: &Endpoint,
@@ -88,16 +185,8 @@ impl Connector {
     ) -> Result<Self> {
         let side = if role == Role::Source { "source" } else { "sink" };
         let name = format!("{side} {}", endpoint.connector);
-        let mut command = (runner.find)(&endpoint.connector).map_err(|e| e.context(&name))?;
-        // Ctrl-C in a terminal reaches a whole group. Connectors must not die of it, perhaps in the
-        // middle of a commit, before the runner has cancelled in good order.
-        command.process_group(0);
-        // Starting cannot be interrupted, so it happens on the side. Should it be abandoned, the
-        // thread still stops the process.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || drop(tx.send(Client::spawn(command, HELLO))));
-        let client = patience.wait(|t| rx.recv_timeout(t).ok())?.map_err(|e| e.context(&name))?;
-        let connector = Self { name, client };
+        let command = (runner.find)(&endpoint.connector).map_err(|e| e.context(&name))?;
+        let connector = Self::start(name, command, patience.cancel(), patience)?;
         let config = endpoint.settings.clone();
         connector.call(Request::Configure { role, config }, patience)?;
         Ok(connector)
@@ -125,6 +214,26 @@ impl Connector {
         let kind: String = kind.unwrap_or_default();
         Err(self.blame(Error::fatal(format!("answered with {kind:?}, which was not asked for"))))
     }
+
+    /// Lets it finish on its own, as nothing is going on.
+    pub fn close(self) {
+        let _ = self.client.send(Request::Shutdown);
+        let (process, until) = (self.client.process(), Instant::now() + GRACE);
+        let running = || {
+            let mut child = process.lock().unwrap_or_else(PoisonError::into_inner);
+            matches!(child.try_wait(), Ok(None))
+        };
+        while running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Connector {
+    fn drop(&mut self) {
+        // The client then takes the dead process away.
+        kill(&mut self.client.process().lock().unwrap_or_else(PoisonError::into_inner));
+    }
 }
 
 pub(crate) struct Pair {
@@ -135,9 +244,8 @@ pub(crate) struct Pair {
 impl Pair {
     /// Lets both finish on their own, as nothing is going on.
     pub fn close(self) {
-        for c in [self.source, self.sink] {
-            c.client.shutdown(GRACE);
-        }
+        self.source.close();
+        self.sink.close();
     }
 
     /// Stops everything they are doing. Whatever does not listen is killed.
@@ -150,6 +258,6 @@ impl Pair {
         for reply in waiting {
             reply.wait_timeout(until.saturating_duration_since(Instant::now()));
         }
-        // Dropping a client kills its process.
+        // Dropping a connector kills its process.
     }
 }

@@ -264,7 +264,7 @@ fn a_group_is_committed_together() {
     let report = good(d.path(), &p);
     assert_eq!(report.streams.iter().map(|s| s.rows).collect::<Vec<_>>(), [20, 30]);
     let all = read(d.path(), "target.json");
-    assert_eq!(all["a"]["receipts"][0]["run_id"], all["b"]["receipts"][0]["run_id"]);
+    assert_eq!(all["a"]["receipts"][0][1]["run_id"], all["b"]["receipts"][0][1]["run_id"]);
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn a_new_column_is_added_and_an_unsafe_change_refused() {
     good(d.path(), &p);
     let mut t = json!({"t": {"rows": rows(0..9), "unique": true, "extra": "note"}});
     write(d.path(), "source.json", &t);
-    let plan = runner(d.path()).plan(&p, &Cancel::default()).unwrap();
+    let plan = runner(d.path()).plan(&p, &Cancel::default(), &mut |_| {}).unwrap();
     let field = Field::new("note", ColumnType::Text, true);
     let s = &plan.units[0].streams[0];
     assert_eq!(s.alter, Some(vec![SchemaChange::AddColumn { field }]));
@@ -334,7 +334,7 @@ fn a_large_replace_continues_or_starts_again() {
         match lose {
             Some("database") => forget(d.path()),
             Some(_) => fault(d.path(), "lose_pending", 1),
-            None => drop(runner(d.path()).plan(&p, &Cancel::default()).unwrap()),
+            None => drop(runner(d.path()).plan(&p, &Cancel::default(), &mut |_| {}).unwrap()),
         }
         let report = good(d.path(), &p);
         assert_eq!(target(d.path()), rows(0..99), "{lose:?}");
@@ -453,6 +453,90 @@ fn a_changed_pipeline_never_appends_twice() {
 }
 
 #[test]
+fn a_renamed_pipeline_is_told_how_to_continue() {
+    let d = dir();
+    set_source(d.path(), &rows(0..9));
+    let mut p = table(d.path(), Some(cursor("at")), append());
+    good(d.path(), &p);
+    set_source(d.path(), &rows(0..12));
+    p.name = "new".into();
+    for f in [
+        run(d.path(), &p).unwrap_err().remove(0),
+        runner(d.path()).plan(&p, &Cancel::default(), &mut |_| {}).unwrap_err().remove(0),
+    ] {
+        assert!(f.what.contains("another pipeline, \"test\"") && f.what.contains("`name: test`"));
+    }
+    assert_eq!(target(d.path()), rows(0..9));
+
+    // A merge may go ahead, but the plan says what it costs.
+    let merge = Pipeline {
+        name: "merged".into(),
+        ..table(d.path(), Some(cursor("at")), Some(WriteMode::Merge))
+    };
+    let plan = runner(d.path()).plan(&merge, &Cancel::default(), &mut |_| {}).unwrap();
+    let start = plan.units[0].streams[0].choices.iter().find(|c| c.what == "start").unwrap();
+    assert!(start.why.contains("everything is read again") && start.why.contains("`name: test`"));
+
+    // The same name in another destination is no reason to refuse.
+    let other = dir();
+    set_source(other.path(), &rows(0..5));
+    let mut q = table(other.path(), Some(cursor("at")), append());
+    q.name = "third".into(); // Unknown to the first database.
+    good(other.path(), &q);
+    write(other.path(), "source.json", &json!({"t": {"rows": rows(5..9), "unique": true}}));
+    q.name = "elsewhere".into();
+    good(d.path(), &q);
+    assert_eq!(target(other.path()), rows(0..9));
+
+    p.name = "test".into();
+    good(d.path(), &p);
+    assert_eq!(target(d.path()), rows(0..12));
+}
+
+/// The plan could not look at a busy target, so the load itself has to.
+#[test]
+fn a_renamed_pipeline_is_refused_even_if_the_target_was_busy_while_planning() {
+    let d = dir();
+    set_source(d.path(), &rows(0..9));
+    let mut p = table(d.path(), Some(cursor("at")), append());
+    good(d.path(), &p);
+    p.name = "new".into();
+    let held = std::fs::File::create(d.path().join("target.lock")).unwrap();
+    held.lock().unwrap();
+    let mut held = Some(held);
+    let report = runner(d.path()).run(&p, &Cancel::default(), &mut |e| {
+        if matches!(e, Event::Planned(_)) {
+            held = None;
+        }
+    });
+    let f = report.unwrap().streams.remove(0).failure.unwrap();
+    assert!(f.what.contains("`name: test`"), "{f}");
+    assert_eq!(target(d.path()), rows(0..9));
+}
+
+#[test]
+fn trying_to_connect_again_is_said() {
+    let d = dir();
+    set_source(d.path(), &rows(0..5));
+    for run in [true, false] {
+        fault(d.path(), "check", 2);
+        let (mut said, p) = (vec![], table(d.path(), None, None));
+        let mut events = |e| {
+            if let Event::Reconnecting { error, wait } = e {
+                said.push((error, wait));
+            }
+        };
+        let (runner, cancel) = (runner(d.path()), Cancel::default());
+        match run {
+            true => assert!(runner.run(&p, &cancel, &mut events).unwrap().succeeded()),
+            false => drop(runner.plan(&p, &cancel, &mut events).unwrap()),
+        }
+        assert_eq!(said.len(), 2);
+        assert!(said[0].0.contains("source table: injected check") && said[1].1 == 2 * said[0].1);
+    }
+}
+
+#[test]
 fn the_same_pipeline_cannot_run_twice_but_others_can() {
     let d = dir();
     set_source(d.path(), &rows(0..200));
@@ -506,4 +590,27 @@ fn problems_of_both_sides_are_reported_at_once() {
     let f = run(d.path(), &p).unwrap_err();
     assert_eq!(f.len(), 2, "{f:?}");
     assert!(f[0].what.contains("source table") && f[1].what.contains("sink table"), "{f:?}");
+}
+
+/// For a program that does not wait for the run to end.
+#[test]
+fn kill_ends_stuck_connectors_at_once_and_lets_no_others_start() {
+    let d = dir();
+    set_source(d.path(), &rows(0..40));
+    fault(d.path(), "commit_hang_before", 1);
+    let (cancel, runner) = (Cancel::default(), runner(d.path()));
+    let p = table(d.path(), None, None);
+    std::thread::scope(|s| {
+        let running = s.spawn(|| runner.run(&p, &cancel, &mut |_| {}).unwrap());
+        let file = d.path().join("fault-commit_hang_before");
+        wait_for(|| std::fs::read(&file).unwrap() == b"0");
+        cancel.kill();
+        // Its lock is gone as soon as the process is.
+        let lock = std::fs::File::open(d.path().join("target.lock")).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(lock.try_lock().is_ok());
+        let f = running.join().unwrap().streams.remove(0).failure.unwrap();
+        assert_eq!(f.class, ErrorClass::Cancelled, "{f}");
+    });
+    assert!(target(d.path()).is_empty());
 }

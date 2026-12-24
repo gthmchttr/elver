@@ -261,7 +261,8 @@ impl Snapshot for View {
 struct TargetTable {
     schema: Option<protocol::Schema>,
     rows: Vec<Row>,
-    receipts: Vec<CommitReceipt>,
+    /// Each with its pipeline.
+    receipts: Vec<(String, CommitReceipt)>,
     /// The chunks of an unfinished replace, and its run.
     pending: Option<(String, Vec<Row>)>,
 }
@@ -270,6 +271,7 @@ type Staged = Arc<Mutex<HashMap<(u32, u32), Vec<Row>>>>; // by chunk and stream
 
 struct Locked {
     dir: Dir,
+    pipeline: String,
     names: Vec<String>,
     run_id: String,
     loads: Mutex<Vec<StreamLoad>>,
@@ -283,7 +285,7 @@ impl elver_sdk::Sink for Dir {
     }
     fn lock(
         &self,
-        _: &str,
+        pipeline: &str,
         streams: &[StreamId],
         run_id: &str,
         _: &Cancel,
@@ -301,6 +303,7 @@ impl elver_sdk::Sink for Dir {
         store(&path, &all)?;
         Ok(Box::new(Locked {
             dir: self.clone(),
+            pipeline: pipeline.into(),
             names: streams.iter().map(|s| s.name.clone()).collect(),
             run_id: run_id.into(),
             loads: Mutex::default(),
@@ -322,13 +325,19 @@ impl Locked {
 
 impl Target for Locked {
     fn status(&self) -> Result<Vec<TargetStatus>> {
-        self.each(|mut t| TargetStatus { schema: t.schema, last_commit: t.receipts.pop() })
+        self.each(|t| {
+            let mut ours = t.receipts.into_iter().filter(|r| r.0 == self.pipeline);
+            TargetStatus { schema: t.schema, last_commit: ours.next_back().map(|r| r.1) }
+        })
     }
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
         if self.dir.fault("lookup") {
             return Err(Error::fatal("injected lookup failure"));
         }
-        self.each(|t| t.receipts.into_iter().find(|r| r.run_id == run_id && r.chunk == chunk))
+        let wanted = |p: &str, r: &CommitReceipt| {
+            p == self.pipeline && r.run_id == run_id && r.chunk == chunk
+        };
+        self.each(|t| t.receipts.into_iter().find(|(p, r)| wanted(p, r)).map(|r| r.1))
     }
     fn prepare(&self, streams: &[StreamLoad], _: &[SchemaRef]) -> Result<()> {
         *self.loads.lock().unwrap() = streams.to_vec();
@@ -377,7 +386,7 @@ impl Target for Locked {
                     }
                 }
             }
-            table.receipts.push(receipts[i].clone());
+            table.receipts.push((self.pipeline.clone(), receipts[i].clone()));
         }
         if self.dir.fault("commit_exit_before") {
             std::process::abort();

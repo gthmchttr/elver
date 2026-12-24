@@ -57,7 +57,7 @@ pub fn status(
         let store = Store::open(state).map_err(fail)?;
         let names = match &pipeline {
             Some(known) => vec![known.name.clone()],
-            None => names(state).map_err(fail)?,
+            None => store.pipelines().map_err(fail)?,
         };
         for name in names {
             let mut runs = vec![];
@@ -84,22 +84,6 @@ pub fn status(
     Ok(Outcome::said(ui.print(&out)))
 }
 
-/// Every pipeline with a run. [`Store`] has no way to ask for them.
-fn names(state: &Path) -> Result<Vec<String>, Error> {
-    let run = || {
-        let db = rusqlite::Connection::open_with_flags(
-            state,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db.busy_timeout(Duration::from_secs(15))?;
-        let mut q = db
-            .prepare("SELECT pipeline FROM runs GROUP BY pipeline ORDER BY max(started_at) DESC")?;
-        let names = q.query_map([], |r| r.get(0))?;
-        names.collect::<rusqlite::Result<_>>()
-    };
-    run().map_err(|e: rusqlite::Error| Error::fatal(format!("reading {}: {e}", state.display())))
-}
-
 fn nothing(state: &Path, file: Option<&Path>) -> String {
     let what = file.map_or("pipeline.yaml".into(), shell_word);
     format!(
@@ -121,8 +105,6 @@ fn word(style: Style, status: &str) -> String {
     match status {
         "succeeded" => style.good(status),
         "failed" => style.bad(status),
-        // The history cannot tell a run that was killed from one that is still going.
-        "running" => style.warn("running, or was killed"),
         _ => style.warn(status),
     }
 }

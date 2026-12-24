@@ -201,10 +201,6 @@ fn main() -> ExitCode {
         Ok(Outcome(code)) => code,
         Err(refusal) => refuse(&ui, refusal, (json, loading), &connectors.scrub, &cancel),
     };
-    if cancel.is_set() {
-        // A connector that was still starting is not known to anyone else.
-        connectors::kill_all();
-    }
     code.into()
 }
 
@@ -215,7 +211,7 @@ fn listen(ui: &Arc<Ui>, cancel: &Cancel) -> std::io::Result<()> {
     std::thread::spawn(move || {
         for _ in signals.forever() {
             if cancel.is_set() {
-                connectors::kill_all();
+                cancel.kill();
                 std::process::exit(CANCELLED.into());
             }
             cancel.cancel();
@@ -248,7 +244,7 @@ fn execute(
         Command::Plan { file, state, json } => {
             let pipeline = load(&file)?;
             let runner = runner(connectors, &pipeline, state_path(state.state, Some(&file))?)?;
-            Ok(plan::plan(ui, &runner, &file, &pipeline, json.json, cancel)?)
+            Ok(plan::plan(ui, &connectors.scrub, &runner, &file, &pipeline, json.json, cancel)?)
         }
         Command::Preview { file, stream, rows } => {
             let pipeline = load(&file)?;

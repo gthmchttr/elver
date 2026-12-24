@@ -70,6 +70,33 @@ pub fn unfinished(
     (saved == ours && stream.key == [key]).then(|| (last.clone(), loaded, schema))
 }
 
+/// Did the pipeline `name` load this very stream into the target that `last` belongs to? Then it is
+/// most likely the same pipeline under a former name.
+pub fn same_stream(
+    name: &str,
+    connector: &str,
+    stream: &StreamPlan,
+    last: Option<&CommitReceipt>,
+) -> bool {
+    last.and_then(|c| serde_json::from_value::<Saved>(c.state.clone()).ok()).is_some_and(|s| {
+        s.pipeline == name && s.connector == connector && s.stream == stream.source
+    })
+}
+
+/// As it can be typed into the pipeline file.
+fn yaml(name: &str) -> String {
+    let word = name.starts_with(|c: char| c.is_ascii_alphabetic());
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    // Words such as `null` or `yes` mean something else.
+    let special = ["null", "true", "false", "yes", "no", "on", "off", "y", "n"];
+    if word && name.chars().all(plain) && !special.contains(&name.to_lowercase().as_str()) {
+        name.into()
+    } else {
+        format!("{name:?}")
+    }
+}
+
+/// `former` is a pipeline of another name that loaded this very stream into the target.
 /// `loaded_before` is the local database's memory of having loaded this target. It is only used to
 /// refuse, so losing it is harmless.
 pub fn start(
@@ -78,6 +105,7 @@ pub fn start(
     stream: &StreamPlan,
     target: &TargetStatus,
     loaded_before: bool,
+    former: Option<&str>,
 ) -> Result<Start> {
     let fresh = |why: &str| Ok(Start { reached: None, why: why.into() });
     if stream.read == Read::Full {
@@ -87,9 +115,13 @@ pub fn start(
         // Also if a receipt survived: whoever dropped the table wants the rows back.
         return fresh("the target does not exist yet");
     }
+    let mut renamed = former.map(String::from);
     let mismatch = match &target.last_commit {
         None if loaded_before => {
             "Elver loaded it before, but its record of that is gone from the destination".into()
+        }
+        None if former.is_some() => {
+            format!("it was last loaded by another pipeline, {:?}", former.unwrap_or_default())
         }
         None => {
             return fresh(
@@ -97,12 +129,15 @@ pub fn start(
                  loaded from here",
             )
         }
+        // What a sink says about this pipeline comes first.
         Some(commit) => match serde_json::from_value::<Saved>(commit.state.clone()) {
             Err(_) => "its last load left no record that this version understands".into(),
             Ok(s) if s.elver != FORMAT => {
                 "its last load was made by another version of Elver".into()
             }
             Ok(s) if s.pipeline != pipeline => {
+                let same = same_stream(&s.pipeline, connector, stream, Some(commit));
+                renamed = same.then(|| s.pipeline.clone());
                 format!("it was last loaded by another pipeline, {:?}", s.pipeline)
             }
             Ok(s) if s.connector != connector || s.stream != stream.source => {
@@ -125,14 +160,24 @@ pub fn start(
             },
         },
     };
-    if stream.write == WriteMode::Append {
+    let append = stream.write == WriteMode::Append;
+    let hint = renamed.map(|name| {
+        let hint =
+            format!(". If this is that pipeline, renamed, set `name: {}` to continue", yaml(&name));
+        // A merge is right either way.
+        let other =
+            ". If it reads other rows for the same target, give it a state database of its own";
+        hint + if append { other } else { "" }
+    });
+    let hint = hint.unwrap_or_default();
+    if append {
         return Err(Error::config(format!(
             "cannot tell which rows the target already holds: {mismatch}. Appending could \
-             duplicate them"
+             duplicate them{hint}"
         )));
     }
     // Merging everything again is slower, but never wrong.
-    fresh(&format!("everything is read again, because {mismatch}"))
+    fresh(&format!("everything is read again, because {mismatch}{hint}"))
 }
 
 #[cfg(test)]
@@ -173,7 +218,7 @@ mod tests {
         let good = Saved::new("p", "pg", &append, reached.clone());
         let json = |s: &Saved| Some(serde_json::to_value(s).unwrap());
         for s in [&append, &merge] {
-            let start = start("p", "pg", s, &target(json(&good)), true).unwrap();
+            let start = start("p", "pg", s, &target(json(&good)), true, None).unwrap();
             assert_eq!(start.reached.as_ref(), Some(&reached));
         }
 
@@ -188,15 +233,28 @@ mod tests {
             ("read", json(&Saved { reached: Reached::Full, ..good.clone() }), false),
         ] {
             let target = target(state);
-            assert!(start("p", "pg", &append, &target, before).is_err(), "{why}: append");
-            let again = start("p", "pg", &merge, &target, before).unwrap();
+            assert!(start("p", "pg", &append, &target, before, None).is_err(), "{why}: append");
+            let again = start("p", "pg", &merge, &target, before, None).unwrap();
             assert_eq!(again.reached, None, "{why}: merge");
         }
+        // Renamed, whether the sink says so or the local database knew the old name.
+        let foreign = target(json(&Saved { pipeline: "old one".into(), ..good.clone() }));
+        for (target, former) in [(foreign, None), (target(None), Some("old one"))] {
+            let e = start("p", "pg", &append, &target, false, former).unwrap_err();
+            assert!(e.message.contains(r#"set `name: "old one"`"#), "{e}");
+            let again = start("p", "pg", &merge, &target, false, former).unwrap();
+            assert!(again.reached.is_none() && again.why.contains("set `name: "), "{again:?}");
+        }
+        // Its own record counts for more than that of anyone else.
+        let own = start("p", "pg", &append, &target(json(&good)), true, Some("q")).unwrap();
+        assert_eq!(own.reached, Some(reached));
+        assert_eq!((yaml("orders-2"), yaml("no")), ("orders-2".into(), "\"no\"".into()));
+
         let changed = stream(cursor("at"), WriteMode::Append);
-        assert!(start("p", "pg", &changed, &target(json(&good)), false).is_err());
+        assert!(start("p", "pg", &changed, &target(json(&good)), false, None).is_err());
 
         let dropped = TargetStatus { schema: None, ..target(json(&good)) };
-        assert_eq!(start("p", "pg", &append, &dropped, true).unwrap().reached, None);
-        assert_eq!(start("p", "pg", &append, &target(None), false).unwrap().reached, None);
+        assert_eq!(start("p", "pg", &append, &dropped, true, None).unwrap().reached, None);
+        assert_eq!(start("p", "pg", &append, &target(None), false, None).unwrap().reached, None);
     }
 }

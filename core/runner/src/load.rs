@@ -62,6 +62,8 @@ pub(crate) struct Tally {
     begun: u32,
     /// The local database has been asked for one.
     asked: bool,
+    /// Under which other names the targets were loaded, once that was looked up.
+    former: Option<Vec<Option<String>>>,
     /// The sink would not continue a replace it said it had begun.
     refused: bool,
 }
@@ -103,7 +105,7 @@ impl Run<'_> {
     pub fn pair(&mut self) -> Result<&Pair> {
         if self.pair.is_none() {
             let patience = self.patience();
-            let start = |role, end| Connector::start(self.runner, role, end, &patience);
+            let start = |role, end| Connector::configured(self.runner, role, end, &patience);
             let source = start(Role::Source, &self.pipeline.source)?;
             let sink = start(Role::Sink, &self.pipeline.sink)?;
             self.moved = 0;
@@ -184,6 +186,9 @@ impl Run<'_> {
         if unit.divide_by.is_some() && !tally.asked {
             tally.part = unfinished_session(&self.store, &self.plan.pipeline, unit);
         }
+        if tally.former.is_none() {
+            tally.former = Some(former_names(&self.store, self.pipeline, unit, |r| self.sink(r))?);
+        }
         let (mut session, mut targets) = self.lock(unit, tally.part.clone())?;
         tally.asked = true;
         self.settle_old(unit, tally)?;
@@ -202,7 +207,13 @@ impl Run<'_> {
                 (session, targets) = self.lock(unit, None)?;
             }
         }
-        let starts = starts(&self.store, self.pipeline, unit, &targets)?;
+        let starts = starts(
+            &self.store,
+            self.pipeline,
+            unit,
+            &targets,
+            tally.former.as_deref().unwrap_or_default(),
+        )?;
         for (s, start) in unit.streams.iter().zip(&starts) {
             let from = if part.is_some() { CONTINUED.into() } else { start.why.clone() };
             let stream = label(&s.target);
@@ -736,7 +747,7 @@ impl Run<'_> {
             let session = load.session.clone();
             let ask = || {
                 let sink =
-                    Connector::start(self.runner, Role::Sink, &self.pipeline.sink, patience)?;
+                    Connector::configured(self.runner, Role::Sink, &self.pipeline.sink, patience)?;
                 sink.call(lock_request(&self.plan.pipeline, load.unit, &session), patience)?;
                 let (run_id, chunk) = (load.session.clone(), load.chunk);
                 match sink.call(Request::LookupCommit { run_id, chunk }, patience)? {
@@ -759,6 +770,8 @@ impl Run<'_> {
                     }
                     let wait =
                         self.runner.tuning.backoff.saturating_mul(1 << (failures - 1).min(6));
+                    let (stream, error) = (load.unit.label(), e.message);
+                    (self.events)(Event::Retrying { stream, error, wait });
                     let until = Instant::now() + wait;
                     patience.wait(|t| {
                         std::thread::sleep(t);
@@ -803,19 +816,57 @@ pub(crate) fn lock_request(pipeline: &str, unit: &Unit, session: &str) -> Reques
     Request::LockTarget { pipeline: pipeline.into(), streams, run_id: session.into() }
 }
 
+/// For each stream of a unit, another pipeline name under which the same stream was loaded into the
+/// same target. The local database only knows which names to ask for; the destination answers. Must
+/// come before the pipeline's own lock, which the last of these replaces.
+pub(crate) fn former_names(
+    store: &Store,
+    pipeline: &Pipeline,
+    unit: &Unit,
+    ask: impl Fn(Request) -> Result<Response>,
+) -> Result<Vec<Option<String>>> {
+    let mut former = vec![None; unit.streams.len()];
+    for (i, s) in unit.streams.iter().enumerate().filter(|(_, s)| s.read != Read::Full) {
+        let target = label(&s.target);
+        if store.loaded_before(&pipeline.name, &target).unwrap_or(false) {
+            continue;
+        }
+        for name in store.other_loaders(&pipeline.name, &target).unwrap_or_default() {
+            let session = format!("look-{}", crate::new_id()?);
+            let Response::Locked { streams } = ask(lock_request(&name, unit, &session))? else {
+                continue;
+            };
+            let last = streams.get(i).and_then(|t| t.last_commit.as_ref());
+            if memory::same_stream(&name, &pipeline.source.connector, s, last) {
+                former[i] = Some(name);
+                break;
+            }
+        }
+    }
+    Ok(former)
+}
+
 /// Where each stream continues, according to its target.
 pub(crate) fn starts(
     store: &Store,
     pipeline: &Pipeline,
     unit: &Unit,
     targets: &[TargetStatus],
+    former: &[Option<String>],
 ) -> Result<Vec<Start>> {
     let mut starts = vec![];
-    for (s, target) in unit.streams.iter().zip(targets) {
+    for (i, (s, target)) in unit.streams.iter().zip(targets).enumerate() {
         let name = label(&s.target);
         // An unreadable record is treated like a lost one.
         let before = store.loaded_before(&pipeline.name, &name).unwrap_or(false);
-        let start = start(&pipeline.name, &pipeline.source.connector, s, target, before);
+        let start = start(
+            &pipeline.name,
+            &pipeline.source.connector,
+            s,
+            target,
+            before,
+            former.get(i).and_then(Option::as_deref),
+        );
         starts.push(start.map_err(|e| e.context(&name))?);
     }
     let resumed = unit.streams[0].read == Read::Resume;

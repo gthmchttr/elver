@@ -10,7 +10,7 @@ use arrow::util::display::{ArrayFormatter, FormatOptions};
 use elver_config::Pipeline;
 use elver_protocol::client::InFlight;
 use elver_protocol::*;
-use elver_runner::{Cancel, Failure, ALL};
+use elver_runner::{Cancel, Failure, LaneDir, ALL};
 use std::fmt::Write;
 use std::io::{BufReader, ErrorKind};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -56,7 +56,7 @@ pub fn preview(
     let source = Connector::configured(connectors, Role::Source, end, cancel).map_err(fail)?;
     let found = match source.call(Request::Discover).map_err(fail)? {
         Response::Streams { streams } => streams,
-        _ => return source.unexpected().map_err(fail),
+        other => return source.unexpected(&other).map_err(fail),
     };
     let info = choose(pipeline, &found, wanted)?;
     let rows = read(&source, pipeline, info, limit, cancel).map_err(fail)?;
@@ -116,7 +116,7 @@ fn read(
 ) -> Result<Rows> {
     // Reading changes instead could make a source keep a log, which is no matter for a preview.
     source.info().capabilities.require(Feature::ReadTable).map_err(|e| source.blame(e))?;
-    let dir = tempfile::Builder::new().prefix("elver-").tempdir()?;
+    let dir = LaneDir::new()?;
     // The options the pipeline gives this stream, if it has any for it.
     let same = |s: &&elver_config::Stream| {
         let namespace = s.source.namespace.is_none() || s.source.namespace == info.id.namespace;
@@ -135,7 +135,7 @@ fn read(
     };
     let plan = match source.call(Request::PlanRead { stream: 0, spec })? {
         Response::ReadPlan(plan) => plan,
-        _ => return source.unexpected(),
+        other => return source.unexpected(&other),
     };
     let mut rows = Rows { schema: plan.schema, cells: vec![], all: true };
     for (i, partition) in plan.partitions.into_iter().enumerate() {
@@ -176,8 +176,8 @@ fn receive(
             Err(e) => return Err(e.into()),
         }
         // The source connected before it answered, so by now that would have been seen.
-        if answer.is_some() {
-            return source.unexpected();
+        if let Some(Ok(answer)) = &answer {
+            return source.unexpected(answer);
         }
         if cancel.is_set() {
             return Err(Error::cancelled());
@@ -221,16 +221,16 @@ fn lane_rows(
     limit: usize,
     schema: &Schema,
 ) -> Result<(Vec<Vec<Cell>>, bool)> {
-    let broken = |e: arrow::error::ArrowError| Error::fatal(format!("the lane broke: {e}"));
     let mut input = BufReader::new(stream);
     lane::read_header(&mut input, token)?;
-    let mut reader = StreamReader::try_new(input, None).map_err(broken)?;
+    let mut reader = StreamReader::try_new(input, None).map_err(lane::broken)?;
     let (mut cells, mut rows) = (vec![], 0);
+    let unshown = |e| Error::fatal(format!("the rows cannot be shown: {e}"));
     for batch in reader.by_ref() {
-        let batch = batch.map_err(broken)?;
+        let batch = batch.map_err(lane::broken)?;
         rows += batch.num_rows() as u64;
         let take = batch.num_rows().min(limit - cells.len());
-        cells.extend(format(&batch.slice(0, take), schema).map_err(broken)?);
+        cells.extend(format(&batch.slice(0, take), schema).map_err(unshown)?);
         if cells.len() == limit {
             return Ok((cells, false));
         }

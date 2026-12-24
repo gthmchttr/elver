@@ -1,17 +1,18 @@
 //! `elver check` and `elver plan`: everything there is to know before moving data.
 
-use crate::connectors::{failure, Connector, Connectors};
-use crate::ui::{clean, count, number, Style, Ui};
+use crate::connectors::{failure, Connector, Connectors, Scrub};
+use crate::ui::{clean, count, duration, number, warn, Style, Ui};
 use crate::{
     failure_json, label, print_json, shell_word, type_name, Outcome, CANCELLED, FAILED, REFUSED,
 };
 use elver_config::{Endpoint, Pipeline, Read};
 use elver_protocol::{ErrorClass, Request, Role, SchemaChange};
-use elver_runner::{Cancel, Choice, Failure, Plan, Runner, StreamPlan, ALL};
+use elver_runner::{Cancel, Choice, Event, Failure, Plan, Runner, StreamPlan, ALL};
 use serde_json::{json, Value};
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub fn check(
     ui: &Arc<Ui>,
@@ -113,8 +114,14 @@ pub fn connecting(pipeline: &Pipeline) -> String {
     }
 }
 
+/// What to say while waiting for the next try.
+pub fn retrying(error: &str, wait: Duration) -> String {
+    format!("{error}. Trying again in {}", duration(wait))
+}
+
 pub fn plan(
     ui: &Arc<Ui>,
+    scrub: &Scrub,
     runner: &Runner,
     file: &Path,
     pipeline: &Pipeline,
@@ -122,7 +129,11 @@ pub fn plan(
     cancel: &Cancel,
 ) -> Result<Outcome, Vec<Failure>> {
     let waiting = ui.waiting(connecting(pipeline));
-    let plan = runner.plan(pipeline, cancel);
+    let plan = runner.plan(pipeline, cancel, &mut |event| {
+        if let Event::Reconnecting { error, wait } = event {
+            warn(ui, &retrying(&scrub.apply(&error), wait));
+        }
+    });
     drop(waiting);
     let plan = plan?;
     let printed = if as_json {
