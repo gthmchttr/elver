@@ -1,0 +1,62 @@
+# The `elver` command
+
+From nothing to a load:
+
+```sh
+elver init orders.yaml --from postgres --to duckdb   # writes a commented file
+# fill in the settings
+elver check orders.yaml     # is the file valid, can both ends be reached?
+elver preview orders.yaml   # a few rows; touches no destination
+elver plan orders.yaml      # what a run would do, and why
+elver run orders.yaml       # load
+elver status orders.yaml    # past runs, and how far each stream is loaded
+```
+
+`elver <command> --help` has examples. The file itself is described in
+[pipeline-file.md](pipeline-file.md).
+
+## Commands
+| Command | Does | Options |
+|---|---|---|
+| `init [file]` | Writes `pipeline.yaml`, or the file you name. Never overwrites one | `--from`, `--to`: connectors; if left out, installed ones |
+| `check <file>` | Reads the file, finds the connectors, reaches both ends | `--json` |
+| `plan <file>` | Says how each stream would be loaded, and why | `--state`, `--json` |
+| `preview <file> [stream]` | Shows rows of any source stream; without a name, the file's first one | `-n`, `--rows` (10) |
+| `run <file>` | Loads. A stream that fails does not keep the others from loading | `--state`, `--json` |
+| `status [file]` | One pipeline in detail, or all that ran from this directory | `--state`, `--json` |
+
+## Stopping
+Ctrl-C and SIGTERM stop a run in good order, within about two seconds. A second one quits at once.
+No connector is left running, and the next run carries on correctly either way.
+
+## Exit codes
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Something failed: a load, or reaching a system |
+| 2 | Wrong command line, pipeline file or settings, or a missing connector. Nothing was loaded |
+| 130 | Cancelled |
+
+## Output
+Results go to stdout; progress, warnings, failures and what connectors log go to stderr. On a
+terminal, progress is one line that is redrawn. Elsewhere it is plain lines. `NO_COLOR` turns color
+off.
+
+`--json` writes one document to stdout and no progress. `check`, `plan` and `run` have a `status`
+(`succeeded`, `failed` or `cancelled`). A failure has `what`, `class`, `destination_changed` (`no`,
+`yes` or `unknown`), `destination` (how that is known) and `next`. If nothing could be started,
+failures are in `problems`; for a mistake in the file these have `file`, `line` and `column`
+instead. Failures of single streams are in `streams[].failure`.
+
+The value of a setting is never shown. Where a connector's message contains one, its name stands
+there instead, as in `cannot open <path>`.
+
+## Connectors
+A connector is a program named `elver-connector-<name>`. It is looked for next to `elver`, then in
+the directory `ELVER_CONNECTORS` names, then in `PATH`. The first one found is used.
+
+## Where things are
+Relative paths in a pipeline file start at the directory the file is in, wherever you run `elver`.
+The history is there too, in `.elver/state.db`; `--state` names another place. It is only a record:
+deleting it never makes a load wrong. While a pipeline runs, a second run of it is
+refused.

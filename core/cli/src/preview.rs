@@ -281,7 +281,8 @@ fn show(style: Style, info: &StreamInfo, rows: Rows, hint: bool, found: &[Stream
         );
         let key = if info.primary_key.contains(&f.name) { ", key" } else { "" };
         let note = Some(format!("{}{key}", type_name(&f.ty)));
-        Column { name: clean(&f.name), note, number }
+        let whole = !matches!(f.ty, Text | Json | Binary);
+        Column { name: clean(&f.name), note, number, whole }
     });
     let columns: Vec<_> = columns.collect();
     let shown = rows.cells.len() as u64;

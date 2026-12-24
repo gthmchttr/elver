@@ -220,15 +220,17 @@ pub struct Column {
     pub name: String,
     /// Shown below the name.
     pub note: Option<String>,
-    /// Numbers are aligned to the right and never cut, as a cut number looks like another one.
+    /// Aligned to the right.
     pub number: bool,
+    /// Never cut, as with numbers and dates: what is left would look like another one.
+    pub whole: bool,
 }
 
 pub fn text_column(name: &str) -> Column {
-    Column { name: name.into(), note: None, number: false }
+    Column { name: name.into(), note: None, number: false, whole: false }
 }
 pub fn number_column(name: &str) -> Column {
-    Column { number: true, ..text_column(name) }
+    Column { number: true, whole: true, ..text_column(name) }
 }
 
 /// `None` is a value that is missing.
@@ -250,7 +252,7 @@ pub fn table(style: Style, columns: &[Column], rows: &[Vec<Cell>]) -> (String, V
     let total = |widths: &[usize]| widths.iter().map(|w| w + 2).sum::<usize>();
     let limit = style.width.unwrap_or(usize::MAX);
     while total(&widths) > limit {
-        let widest = widths.iter().enumerate().filter(|(i, _)| !columns[*i].number);
+        let widest = widths.iter().enumerate().filter(|(i, _)| !columns[*i].whole);
         match widest.max_by_key(|(_, w)| **w) {
             Some((i, w)) if *w > NARROW => widths[i] -= 1,
             _ if widths.len() > 1 => drop(widths.pop()),
