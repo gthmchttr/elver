@@ -482,6 +482,96 @@ fn an_append_to_an_empty_table_keeps_what_the_user_made() {
     assert_eq!(refused.unwrap_err().class, ErrorClass::BadData);
 }
 
+/// Two new tables, loaded together in two commits. The sink is killed at any moment of a commit;
+/// then the receipts must tell the truth about both tables, and the same run can go on.
+#[test]
+fn a_first_append_survives_a_kill_in_any_commit() {
+    let names = ["a", "b"];
+    let table = |name| TableDef::new(name, &[("id", T::Int64), ("v", T::Text)], &[]);
+    let rows = |chunk: u32| -> Vec<Row> {
+        let ids = i64::from(chunk) * 3000..(i64::from(chunk) + 1) * 3000;
+        ids.map(|id| vec![Cell::Int(id), Cell::text(format!("value {id}"))]).collect()
+    };
+    let ids = |path: &Path, name: &str| {
+        let exists = format!(
+            "SELECT CAST(count(*) AS VARCHAR) FROM duckdb_tables() WHERE table_name = '{name}'"
+        );
+        match query(path, &exists)[0].as_str() {
+            "0" => "nothing".into(),
+            _ => query(
+                path,
+                &format!(
+                    "SELECT concat_ws(' ', count(*), count(DISTINCT id), max(id)) FROM {name}"
+                ),
+            )
+            .remove(0),
+        }
+    };
+    let expected = ["nothing", "3000 3000 2999", "6000 6000 5999"];
+    let (mut before, mut after) = (0, 0);
+    for round in 0..30u32 {
+        let files = Files::new();
+        let path = files.dir.path().join("to.db");
+        let killed_in = round % 2;
+        let mut kill = Some(Duration::from_micros(u64::from(round / 2) * 2500));
+        let mut chunk = 0;
+        while chunk < 2 {
+            let sink = connector(Role::Sink, &path);
+            lock(&sink, &names.map(stream), "run").unwrap();
+            let load = |name| StreamLoad {
+                schema: table(name).schema,
+                mode: WriteMode::Append,
+                key: vec![],
+                changes: false,
+                alter: vec![],
+                dedup_cursor: None,
+            };
+            sink.call(Request::Prepare { streams: names.map(load).to_vec() }).unwrap();
+            let mut died = false;
+            while chunk < 2 && !died {
+                for (i, name) in (0..).zip(names) {
+                    let lane = lane(&files).unwrap();
+                    sink.call(Request::BindLane { lane: lane.clone() }).unwrap();
+                    let slot = Slot { stream: i, partition: 0, chunk };
+                    let write = Request::WriteLane { lane: lane.clone(), slot };
+                    let waiting = sink.send(write).unwrap();
+                    let mut feed = Feed::connect(&lane, &table(name).schema).unwrap();
+                    feed.send(&rows(chunk)).unwrap();
+                    feed.finish().unwrap();
+                    waiting.wait().unwrap();
+                }
+                let one = StreamCommit { staged_rows: 3000, state: json!({ "chunk": chunk }) };
+                let spec = CommitSpec { chunk, last: chunk == 1, streams: vec![one.clone(), one] };
+                let commit = sink.send(Request::Commit(spec)).unwrap();
+                if let Some(wait) = kill.filter(|_| chunk == killed_in) {
+                    kill = None;
+                    std::thread::sleep(wait);
+                    sink.kill();
+                    died = true;
+                } else {
+                    commit.wait().unwrap();
+                    chunk += 1;
+                }
+            }
+            drop(sink);
+            if died {
+                let sink = connector(Role::Sink, &path);
+                lock(&sink, &names.map(stream), "run").unwrap();
+                let find = Request::LookupCommit { run_id: "run".into(), chunk };
+                // An error here would mean that only one of the tables has a receipt.
+                let Response::Lookup { receipts } = sink.call(find).unwrap() else { panic!() };
+                *(if receipts.is_none() { &mut before } else { &mut after }) += 1;
+                chunk += u32::from(receipts.is_some());
+            }
+            for name in names {
+                assert_eq!(ids(&path, name), expected[chunk as usize], "round {round}, {name}");
+            }
+        }
+    }
+    println!("killed {before} times before the commit took effect, {after} times after");
+    assert!(before > 0, "no kill came in time");
+}
+
 #[test]
 fn a_users_own_column_and_types_survive() {
     let files = Files::new();
