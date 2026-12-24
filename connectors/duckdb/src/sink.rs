@@ -89,6 +89,16 @@ impl DuckDb {
         Ok(rows.into_iter().map(column).collect())
     }
 
+    fn in_primary_key(&mut self, table: &Table, column: &str) -> Result<bool> {
+        let sql = "SELECT CAST(count(*) AS VARCHAR) FROM duckdb_constraints() \
+                   WHERE database_name = $1 AND lower(schema_name) = lower($2) \
+                   AND lower(table_name) = lower($3) AND constraint_type = 'PRIMARY KEY' \
+                   AND list_contains(constraint_column_names, $4)";
+        let schema = table.namespace.as_deref().unwrap_or("main");
+        let catalog = self.db.catalog.clone();
+        Ok(self.count(sql, &[&catalog, schema, &table.name, column])? > 0)
+    }
+
     /// Columns whose type would silently lose part of a value must not be written.
     fn refuse_lossy(&mut self, load: &Apply) -> Result<()> {
         let columns = self.columns(&load.target)?;
@@ -236,6 +246,12 @@ impl Dialect for DuckDb {
         changes: &[SchemaChange],
     ) -> Result<()> {
         for change in changes {
+            // A key column cannot allow null, and the key still refuses one that turns up.
+            if let SchemaChange::AllowNull { column } = change {
+                if self.in_primary_key(table, column)? {
+                    continue;
+                }
+            }
             let (what, numeric) = match change {
                 SchemaChange::AddColumn { field } => {
                     let what =
@@ -425,4 +441,29 @@ fn fit_decimals(batch: RecordBatch) -> Result<RecordBatch> {
     }
     let schema = Arc::new(elver_sdk::arrow::datatypes::Schema::new(fields));
     RecordBatch::try_new(schema, columns).map_err(bad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transaction_that_failed_is_never_reported_as_committed() {
+        let path = std::env::temp_dir().join(format!("elver-commit-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let settings = Settings::new(&serde_json::json!({ "path": path })).unwrap();
+        let mut db = DuckDbSink(settings).dialect(&[]).unwrap();
+        db.rollback().unwrap();
+        db.execute("CREATE TABLE t (id INTEGER NOT NULL)", &[]).unwrap();
+        db.begin().unwrap();
+        db.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (NULL)", &[]).is_err());
+        // DuckDB itself answers COMMIT here without an error, having rolled back.
+        let refused = db.commit().unwrap_err();
+        assert_ne!(refused.class, ErrorClass::CommitUnknown);
+        db.rollback().unwrap();
+        assert_eq!(db.count("SELECT CAST(count(*) AS VARCHAR) FROM t", &[]).unwrap(), 0);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
 }

@@ -26,6 +26,7 @@ sha2 = "0.10"
 
 [dev-dependencies]
 elver-testkit = { path = "../../core/testkit" }
+tempfile = "3"
 
 [profile.release]
 # Panics are caught and reported as errors; never switch this to "abort".
