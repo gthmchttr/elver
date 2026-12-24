@@ -20,6 +20,7 @@ use rusqlite::{Connection, Statement};
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// Parameters one statement may have, and rows it is worth giving it.
 const MAX_PARAMETERS: usize = 32_766;
@@ -74,7 +75,13 @@ impl SqliteSink {
                  PRAGMA legacy_alter_table = ON; PRAGMA cache_size = -65536",
             )
             .map_err(|e| self.0.context(db::failed(e)))?;
-        let shared = Shared { connection, open: false, direct_rows: 0, references: None };
+        let shared = Shared {
+            connection,
+            busy_timeout: self.0.busy_timeout,
+            open: false,
+            direct_rows: 0,
+            references: None,
+        };
         Ok(Sqlite {
             shared: Arc::new(Mutex::new(shared)),
             settings: self.0.clone(),
@@ -87,6 +94,7 @@ impl SqliteSink {
 /// The one connection that writes.
 struct Shared {
     connection: Connection,
+    busy_timeout: Duration,
     /// A write transaction was started and neither committed nor rolled back by us.
     open: bool,
     direct_rows: u64,
@@ -104,12 +112,19 @@ impl Shared {
         Ok(())
     }
 
+    fn wait(&self, timeout: Duration) -> Result<()> {
+        self.connection.busy_timeout(timeout).map_err(db::failed)
+    }
+
     fn start(&mut self) -> Result<()> {
         self.intact()?;
         if !self.open {
             // The write lock at once, so that a busy database fails before any rows are staged.
             self.connection.execute_batch("BEGIN IMMEDIATE").map_err(db::failed)?;
             self.open = true;
+            // Only moving pages from memory to the file needs a further lock now. If a reader is in
+            // the way SQLite keeps them in memory, but would first wait, and again for every page.
+            self.wait(Duration::ZERO)?;
         }
         Ok(())
     }
@@ -647,6 +662,7 @@ impl Dialect for Sqlite {
         }
         let mut shared = locked(&self.shared)?;
         shared.intact()?;
+        shared.wait(shared.busy_timeout)?;
         if let Err(e) = shared.connection.execute_batch("COMMIT") {
             let e = db::failed(e);
             // Still in the transaction means it certainly did not commit.
@@ -665,6 +681,7 @@ impl Dialect for Sqlite {
             shared.connection.execute_batch("ROLLBACK").map_err(db::failed)?;
         }
         (shared.open, shared.references, shared.direct_rows) = (false, None, 0);
+        shared.wait(shared.busy_timeout)?;
         Ok(())
     }
 

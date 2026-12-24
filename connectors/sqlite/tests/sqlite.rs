@@ -758,10 +758,11 @@ fn a_file_can_be_both_source_and_destination() {
             "PRAGMA journal_mode = {mode}; CREATE TABLE a (id INTEGER, v TEXT);
              CREATE TABLE b (id INTEGER, v TEXT);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000)
-             INSERT INTO a SELECT i, printf('%.100c', 'x') FROM n"
+             INSERT INTO a SELECT i, printf('%.400c', 'x') FROM n"
         );
         let path = files.db(&format!("{mode}.db"), &sql);
-        // `a` is read while `b`, in the same file, is written.
+        // `a` is read while `b`, in the same file, is written: more than the writer keeps in
+        // memory, which without a log it cannot move to the file while `a` is being read.
         let (source, sink) = (connector(Role::Source, &path), connector(Role::Sink, &path));
         let target = [stream("b")];
         lock(&sink, &target, "r").unwrap();
