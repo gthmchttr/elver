@@ -1,5 +1,8 @@
 //! CSV as the tests read and write it, without any code of the connector.
 
+// Each test program uses its own part of this.
+#![allow(dead_code)]
+
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use elver_sdk::protocol::{ColumnType as T, Error, Result};
 use elver_testkit::data::{Cell, Row, TableDef};

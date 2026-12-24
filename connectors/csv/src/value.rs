@@ -76,7 +76,9 @@ pub struct Nulls {
 impl Nulls {
     #[inline]
     pub fn matches(&self, bytes: &[u8], quoted: bool) -> bool {
-        (!quoted || self.quoted) && self.texts.iter().any(|t| t == bytes)
+        // Lengths first: this runs for every field, and comparing content is a function call.
+        (!quoted || self.quoted)
+            && self.texts.iter().any(|t| t.len() == bytes.len() && (bytes.is_empty() || t == bytes))
     }
 }
 
@@ -116,6 +118,12 @@ impl Reader {
             return Ok(());
         }
         if let Column::Binary(out) = out {
+            // Only a file with a hexadecimal digit or `x` as its quote needs this.
+            let mut plain = vec![];
+            if field.doubled {
+                unescape(row, field, &mut plain);
+                bytes = &plain;
+            }
             unhex(bytes, scratch)?;
             out.append_value(scratch);
             return Ok(());
@@ -385,7 +393,9 @@ pub fn float(b: &[u8], strict: bool) -> Result<f64, Bad> {
         if !ordinary {
             return Err("a number written in an unusual way");
         }
-        if !exact(&number, value) {
+        // An identifier may happen to be a power of two, which a double holds exactly.
+        let too_long = !point && number.exponent == 0 && integer(b, true).is_err();
+        if too_long || !exact(&number, value) {
             return Err("more digits than double can hold");
         }
     }
