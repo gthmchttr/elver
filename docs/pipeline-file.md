@@ -1,7 +1,6 @@
 # The pipeline file
 
-> The `elver` command is still being built. The file is read and checked by the code in
-> `core/config`, but nothing runs it yet.
+`elver init` writes one to start from, and `elver run` loads it. See [cli.md](cli.md).
 
 A pipeline is one YAML file. This is enough:
 
