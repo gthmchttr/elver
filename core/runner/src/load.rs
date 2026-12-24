@@ -466,7 +466,7 @@ impl Run<'_> {
                 other => return pair_source(self.pair.as_ref()).unexpected(&other),
             };
             let next = stream_load(s, &plan, &load.targets[stream as usize])
-                .map_err(|e| e.context(label(&s.target)))?;
+                .map_err(|e| of_target(load.unit, s, e))?;
             let sink = pair_sink(self.pair.as_ref());
             next.check(sink.capabilities()).map_err(|e| sink.blame(e))?;
             loads.push(next);
@@ -486,12 +486,11 @@ impl Run<'_> {
         for ((s, r), allowed) in load.unit.streams.iter().zip(&moved.rejected).zip(allowed) {
             if r.count > allowed {
                 let why = format!(
-                    "{}: more than the {} bad rows allowed, such as: {}",
-                    label(&s.target),
+                    "more than the {} bad rows allowed, such as: {}",
                     s.max_rejected,
                     r.samples.join("; ")
                 );
-                return Err(Error::new(ErrorClass::BadData, why));
+                return Err(of_target(load.unit, s, Error::new(ErrorClass::BadData, why)));
             }
         }
         Ok(Some(moved))
@@ -851,6 +850,15 @@ pub(crate) fn former_names(
     Ok(former)
 }
 
+/// Says which target of a group an error is about. Alone, it is what the failure names anyway.
+pub(crate) fn of_target(unit: &Unit, s: &StreamPlan, e: Error) -> Error {
+    if unit.streams.len() > 1 {
+        e.context(label(&s.target))
+    } else {
+        e
+    }
+}
+
 /// Where each stream continues, according to its target.
 pub(crate) fn starts(
     store: &Store,
@@ -872,7 +880,7 @@ pub(crate) fn starts(
             before,
             former.get(i).and_then(Option::as_deref),
         );
-        starts.push(start.map_err(|e| e.context(&name))?);
+        starts.push(start.map_err(|e| of_target(unit, s, e))?);
     }
     let resumed = unit.streams[0].read == Read::Resume;
     if resumed && starts.iter().any(|s| s.reached != starts[0].reached) {

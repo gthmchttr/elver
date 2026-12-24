@@ -327,7 +327,12 @@ fn look_at_targets(
     };
     let mut starts = load::starts(store, pipeline, unit, &targets, &former)?;
     let part = load::unfinished(pipeline, unit, &session, &targets);
-    for ((s, start), target) in unit.streams.iter_mut().zip(&mut starts).zip(&targets) {
+    let alters =
+        unit.streams.iter().zip(&targets).map(|(s, target)| {
+            load::alter(&s.schema, target).map_err(|e| load::of_target(unit, s, e))
+        });
+    let alters = alters.collect::<Result<Vec<_>>>()?;
+    for ((s, start), alter) in unit.streams.iter_mut().zip(&mut starts).zip(alters) {
         if part.is_some() {
             start.why = load::CONTINUED.into();
         }
@@ -337,7 +342,6 @@ fn look_at_targets(
             "from the beginning"
         };
         s.choices.push(choice("start", from, &start.why));
-        let alter = load::alter(&s.schema, target).map_err(|e| e.context(label(&s.target)))?;
         if !alter.is_empty() {
             pair.sink.capabilities().require(Feature::Alter).map_err(|e| pair.sink.blame(e))?;
         }
