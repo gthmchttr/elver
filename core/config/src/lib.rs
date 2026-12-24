@@ -2,8 +2,15 @@
 //!
 //! `None` always means "Elver decides, and `plan` says what it chose and why".
 
+mod env;
+mod error;
+mod parse;
+mod yaml;
+
 use elver_protocol::{StreamId, WriteMode};
 use serde_json::Value;
+
+pub use error::{Error, Problem};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pipeline {
