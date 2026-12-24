@@ -1,0 +1,540 @@
+//! The source. The file is opened for reading only, so no process can change it while this one has
+//! it open: every partition of every stream sees the same rows, whichever connection reads them.
+
+use crate::db::{self, Db, Settings};
+use crate::types::{self, Read, Shape};
+use duckdb::Connection;
+use elver_sdk::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
+use elver_sdk::arrow::compute::{
+    cast_with_options, concat_batches, filter_record_batch, CastOptions,
+};
+use elver_sdk::arrow::datatypes::{
+    DataType, Date32Type, SchemaRef, TimeUnit, TimestampMicrosecondType,
+};
+use elver_sdk::arrow::record_batch::RecordBatch;
+use elver_sdk::protocol::{
+    Bound, ColumnType as T, CursorBounds, CursorValue, Field, OpenSpec, Partition, ReadMode,
+    ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
+};
+use elver_sdk::sql::{quote, Table};
+use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Result, Snapshot, Source};
+use serde_json::{json, Value};
+
+/// A batch is sent once it has this many rows or bytes.
+const BATCH_ROWS: usize = 32_768;
+const BATCH_BYTES: usize = 16 << 20;
+/// DuckDB works in vectors of this many rows; partitions are not cut finer.
+const VECTOR: u64 = 2048;
+
+pub struct DuckDbSource(pub Settings);
+
+/// A table or view as it is in the file.
+struct Relation {
+    table: Table,
+    columns: Vec<Column>,
+    view: bool,
+}
+
+struct Column {
+    name: String,
+    duck: String,
+    nullable: bool,
+    /// `None` if Elver cannot carry the type.
+    read: Option<Read>,
+}
+
+impl Column {
+    fn refusal(&self, table: &Table) -> Error {
+        let why = format!(
+            "column {:?} of {} is {}, which Elver cannot carry exactly; leave it out of the \
+             selected columns, or read it through a view that converts it",
+            self.name,
+            table.sql(),
+            self.duck
+        );
+        Error::new(ErrorClass::Schema, why)
+    }
+}
+
+impl Source for DuckDbSource {
+    fn check(&self, _cancel: &Cancel) -> Result<()> {
+        Db::open(&self.0, false, &[]).map(drop)
+    }
+
+    fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
+        let db = Db::open(&self.0, false, &[])?;
+        let connection = db.connect()?;
+        let interrupt = connection.interrupt_handle();
+        let _guard = cancel.on_cancel(move || interrupt.interrupt());
+        let mut found = vec![];
+        for (table, rows) in relations(&db, &connection)? {
+            cancel.check()?;
+            let relation = match describe(&db, &connection, &table) {
+                Ok(relation) => relation,
+                // A view over a file or table that has gone must not hide all the others.
+                Err(e) => {
+                    eprintln!("{} is not listed: {}", table.sql(), e.message);
+                    continue;
+                }
+            };
+            let field = |c: &Column| {
+                // Listed all the same, so that selecting it fails instead of silently lacking it.
+                let ty = c.read.as_ref().map_or(T::Text, |r| r.ty.clone());
+                Field::new(&c.name, ty, c.nullable)
+            };
+            let schema = Schema { fields: relation.columns.iter().map(field).collect() };
+            let primary_key = keys(&db, &connection, &table, "= 'PRIMARY KEY'")?;
+            found.push(StreamInfo {
+                id: StreamId { namespace: table.namespace, name: table.name },
+                schema,
+                primary_key: primary_key.into_iter().next().unwrap_or_default(),
+                est_rows: rows,
+                est_bytes: None,
+            });
+        }
+        Ok(found)
+    }
+
+    fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
+        if spec.mode != ReadMode::Table {
+            return Err(Error::config("DuckDB keeps no change log to continue from"));
+        }
+        let schemas: Vec<_> =
+            spec.streams.iter().filter_map(|s| s.stream.namespace.as_deref()).collect();
+        let db = Db::open(&self.0, false, &schemas)?;
+        let connection = db.connect()?;
+        let interrupt = connection.interrupt_handle();
+        let _guard = cancel.on_cancel(move || interrupt.interrupt());
+        let mut relations = vec![];
+        let mut bounds = vec![];
+        for stream in &spec.streams {
+            let relation = describe(&db, &connection, &(&stream.stream).into())?;
+            bounds.push(match &stream.cursor {
+                Some(cursor) => Some(cursor_bounds(&db, &connection, &relation, cursor)?),
+                None => None,
+            });
+            relations.push(relation);
+        }
+        Ok(Box::new(View { db: std::sync::Mutex::new(db), relations, bounds }))
+    }
+}
+
+/// Every table and view, with DuckDB's estimate of its rows.
+fn relations(db: &Db, connection: &Connection) -> Result<Vec<(Table, Option<u64>)>> {
+    let sql = "SELECT schema_name, table_name, CAST(estimated_size AS VARCHAR) \
+               FROM duckdb_tables() WHERE database_name = $1 AND NOT internal \
+               UNION ALL SELECT schema_name, view_name, NULL FROM duckdb_views() \
+               WHERE database_name = $1 AND NOT internal ORDER BY 1, 2";
+    let relation = |row: Vec<Option<String>>| {
+        let mut row = row.into_iter();
+        let namespace = row.next().flatten();
+        let name = row.next().flatten().unwrap_or_default();
+        (Table { namespace, name }, row.next().flatten().and_then(|n| n.parse().ok()))
+    };
+    let mut all: Vec<_> =
+        db::query(connection, sql, &[&db.catalog])?.into_iter().map(relation).collect();
+    // What Elver itself keeps is not data.
+    all.retain(|(t, _)| !t.name.starts_with("_etl_") && !t.name.starts_with("_elver_"));
+    Ok(all)
+}
+
+fn describe(db: &Db, connection: &Connection, table: &Table) -> Result<Relation> {
+    let namespace = table.namespace.as_deref().unwrap_or("main");
+    let params = [db.catalog.as_str(), namespace, &table.name];
+    let found = "SELECT schema_name, table_name, 'false' FROM duckdb_tables() \
+                 WHERE database_name = $1 AND lower(schema_name) = lower($2) \
+                 AND lower(table_name) = lower($3) \
+                 UNION ALL SELECT schema_name, view_name, 'true' FROM duckdb_views() \
+                 WHERE database_name = $1 AND lower(schema_name) = lower($2) \
+                 AND lower(view_name) = lower($3)";
+    let Some(row) = db::query(connection, found, &params)?.into_iter().next() else {
+        let why = format!("there is no table or view {}", table.sql());
+        return Err(Error::config(why));
+    };
+    let view = row[2].as_deref() == Some("true");
+    if view {
+        // Binds it, so that a broken view fails here and its columns are current.
+        let sql = format!("DESCRIBE {}", table.sql());
+        db::query(connection, &sql, &[])?;
+    }
+    let columns = "SELECT column_name, data_type, CAST(is_nullable AS VARCHAR), comment \
+                   FROM duckdb_columns() WHERE database_name = $1 \
+                   AND lower(schema_name) = lower($2) AND lower(table_name) = lower($3) \
+                   ORDER BY column_index";
+    let column = |row: Vec<Option<String>>| {
+        let mut row = row.into_iter();
+        let mut next = || row.next().flatten();
+        let name = next().unwrap_or_default();
+        let duck = next().unwrap_or_default();
+        // A view cannot promise it.
+        let nullable = next().as_deref() == Some("true") || view;
+        let read = types::of(&duck, next().as_deref());
+        Column { name, duck, nullable, read }
+    };
+    let columns = db::query(connection, columns, &params)?.into_iter().map(column).collect();
+    Ok(Relation { table: table.clone(), columns, view })
+}
+
+/// The columns of each constraint of a kind.
+fn keys(db: &Db, connection: &Connection, table: &Table, kind: &str) -> Result<Vec<Vec<String>>> {
+    let sql = format!(
+        "SELECT CAST(constraint_index AS VARCHAR), unnest(constraint_column_names) \
+         FROM duckdb_constraints() WHERE database_name = $1 AND lower(schema_name) = lower($2) \
+         AND lower(table_name) = lower($3) AND constraint_type {kind}"
+    );
+    let namespace = table.namespace.as_deref().unwrap_or("main");
+    let mut keys: Vec<(Option<String>, Vec<String>)> = vec![];
+    for row in db::query(connection, &sql, &[&db.catalog, namespace, &table.name])? {
+        let mut row = row.into_iter();
+        let (index, column) = (row.next().flatten(), row.next().flatten().unwrap_or_default());
+        match keys.iter_mut().find(|k| k.0 == index) {
+            Some((_, columns)) => columns.push(column),
+            None => keys.push((index, vec![column])),
+        }
+    }
+    Ok(keys.into_iter().map(|k| k.1).collect())
+}
+
+impl Relation {
+    fn column(&self, name: &str) -> Result<&Column> {
+        let found = self.columns.iter().find(|c| c.name == name);
+        found.ok_or_else(|| {
+            let why = format!("{} has no column {name:?}", self.table.sql());
+            Error::new(ErrorClass::Schema, why)
+        })
+    }
+}
+
+/// What a column can be compared as, if it can be a cursor.
+enum Cursor {
+    Int,
+    Decimal,
+    Date,
+    Timestamp { utc: bool },
+    Text,
+}
+
+fn cursor_kind(column: &Column) -> Result<Cursor> {
+    let kind = match (column.duck.as_str(), column.read.as_ref().map(|r| &r.ty)) {
+        (_, Some(T::Int16 | T::Int32 | T::Int64)) => Cursor::Int,
+        ("UBIGINT" | "HUGEINT" | "UHUGEINT" | "BIGNUM", _) | (_, Some(T::Decimal { .. })) => {
+            Cursor::Decimal
+        }
+        (_, Some(T::Date)) => Cursor::Date,
+        (_, Some(T::Timestamp { utc })) => Cursor::Timestamp { utc: *utc },
+        ("VARCHAR", Some(T::Text)) => Cursor::Text,
+        _ => {
+            let why = format!(
+                "column {:?} of type {} cannot be a cursor; use a number, date, timestamp or \
+                 text column",
+                column.name, column.duck
+            );
+            return Err(Error::config(why));
+        }
+    };
+    Ok(kind)
+}
+
+fn cursor_bounds(
+    db: &Db,
+    connection: &Connection,
+    relation: &Relation,
+    cursor: &str,
+) -> Result<CursorBounds> {
+    let column = relation.column(cursor)?;
+    let kind = cursor_kind(column)?;
+    let c = quote(&column.name);
+    let infinite = match kind {
+        Cursor::Date | Cursor::Timestamp { .. } => format!("count(*) FILTER (NOT isfinite({c}))"),
+        _ => "0".into(),
+    };
+    let max = match kind {
+        Cursor::Date => {
+            format!("date_diff('day', DATE '1970-01-01', max({c}) FILTER (isfinite({c})))")
+        }
+        Cursor::Timestamp { .. } => format!("epoch_us(max({c}) FILTER (isfinite({c})))"),
+        _ => format!("max({c})"),
+    };
+    let sql = format!(
+        "SELECT CAST({max} AS VARCHAR), CAST(count(*) - count({c}) AS VARCHAR), \
+         CAST({infinite} AS VARCHAR) FROM {}",
+        relation.table.sql()
+    );
+    let row = db::query(connection, &sql, &[])?.into_iter().next().unwrap_or_default();
+    let [max, nulls, infinite] =
+        <[Option<String>; 3]>::try_from(row).map_err(|_| Error::fatal("no cursor bounds"))?;
+    if infinite.as_deref() != Some("0") {
+        let why = format!("cursor column {cursor:?} holds infinity, which no window can end at");
+        return Err(Error::new(ErrorClass::BadData, why));
+    }
+    let number = |v: &str| v.parse().map_err(|_| Error::fatal(format!("unreadable cursor {v}")));
+    let max = max.map(|v| -> Result<CursorValue> {
+        Ok(match kind {
+            Cursor::Int => CursorValue::Int(number(&v)?),
+            Cursor::Decimal => CursorValue::Decimal(v),
+            Cursor::Date => CursorValue::Date(number(&v)? as i32),
+            Cursor::Timestamp { utc } => CursorValue::TimestampMicros { micros: number(&v)?, utc },
+            Cursor::Text => CursorValue::Text(v),
+        })
+    });
+    let unique = keys(db, connection, &relation.table, "IN ('PRIMARY KEY', 'UNIQUE')")?;
+    Ok(CursorBounds {
+        max: max.transpose()?,
+        unique: unique.iter().any(|k| k.len() == 1 && k[0] == column.name),
+        has_nulls: nulls.as_deref() != Some("0"),
+    })
+}
+
+/// The rows a window selects, as a condition.
+fn condition(relation: &Relation, window: &Window) -> Result<String> {
+    let column = relation.column(&window.cursor)?;
+    let kind = cursor_kind(column)?;
+    let c = quote(&column.name);
+    // Coarser timestamps are compared as microseconds, which bounds are given in.
+    let compared = match column.duck.as_str() {
+        "TIMESTAMP_S" | "TIMESTAMP_MS" => format!("CAST({c} AS TIMESTAMP)"),
+        _ => c.clone(),
+    };
+    let value = |bound: &Bound| -> Result<String> {
+        let duck = &column.duck;
+        Ok(match (&kind, &bound.value) {
+            (Cursor::Int, CursorValue::Int(v)) => format!("CAST('{v}' AS BIGINT)"),
+            (Cursor::Decimal, CursorValue::Decimal(v)) => {
+                format!("CAST({} AS {duck})", db::literal(v))
+            }
+            (Cursor::Date, CursorValue::Date(v)) => format!("(DATE '1970-01-01' + ({v}))"),
+            (Cursor::Timestamp { utc: false }, CursorValue::TimestampMicros { micros, .. }) => {
+                format!("make_timestamp(CAST('{micros}' AS BIGINT))")
+            }
+            (Cursor::Timestamp { utc: true }, CursorValue::TimestampMicros { micros, .. }) => {
+                format!("make_timestamptz(CAST('{micros}' AS BIGINT))")
+            }
+            (Cursor::Text, CursorValue::Text(v)) => db::literal(v),
+            (_, other) => {
+                let why = format!("cursor {:?} cannot be compared with {other:?}", window.cursor);
+                return Err(Error::config(why));
+            }
+        })
+    };
+    let mut range = vec![];
+    if let Some(bound) = &window.lower {
+        let op = if bound.inclusive { ">=" } else { ">" };
+        range.push(format!("{compared} {op} {}", value(bound)?));
+    }
+    if let Some(bound) = &window.upper {
+        let op = if bound.inclusive { "<=" } else { "<" };
+        range.push(format!("{compared} {op} {}", value(bound)?));
+    }
+    Ok(match (range.is_empty(), window.include_nulls) {
+        (true, true) => "true".into(),
+        (true, false) => format!("{c} IS NOT NULL"),
+        (false, false) => format!("({})", range.join(" AND ")),
+        (false, true) => format!("(({}) OR {c} IS NULL)", range.join(" AND ")),
+    })
+}
+
+/// One open read of one or more streams.
+struct View {
+    db: std::sync::Mutex<Db>,
+    relations: Vec<Relation>,
+    bounds: Vec<Option<CursorBounds>>,
+}
+
+impl View {
+    fn connect(&self) -> Result<Connection> {
+        self.db.lock().map_err(|_| Error::fatal("a read failed badly"))?.connect()
+    }
+
+    fn relation(&self, stream: usize) -> Result<&Relation> {
+        self.relations.get(stream).ok_or_else(|| Error::fatal("no such stream"))
+    }
+
+    /// Ranges of row ids that cover the table. Views and tables with a column of their own called
+    /// `rowid` have none to use, and are read whole.
+    fn ranges(&self, relation: &Relation, wanted: u32) -> Result<Vec<String>> {
+        let own = relation.columns.iter().any(|c| c.name.eq_ignore_ascii_case("rowid"));
+        if relation.view || own || wanted <= 1 {
+            return Ok(vec!["true".into()]);
+        }
+        let sql = format!(
+            "SELECT CAST(min(rowid) AS VARCHAR), CAST(max(rowid) AS VARCHAR) FROM {}",
+            relation.table.sql()
+        );
+        let row = db::query(&self.connect()?, &sql, &[])?.into_iter().next().unwrap_or_default();
+        let ids: Vec<u64> = row.iter().filter_map(|v| v.as_deref()?.parse().ok()).collect();
+        let [first, last] = ids[..] else { return Ok(vec!["true".into()]) };
+        let step = (last - first + 1).div_ceil(u64::from(wanted)).next_multiple_of(VECTOR);
+        let starts = (first..=last).step_by(step as usize);
+        let range = |from: u64| match from + step {
+            to if to > last => format!("rowid >= {from}"),
+            to => format!("rowid >= {from} AND rowid < {to}"),
+        };
+        Ok(starts.map(range).collect())
+    }
+}
+
+impl Snapshot for View {
+    fn bounds(&self, stream: usize) -> Option<CursorBounds> {
+        self.bounds.get(stream).cloned().flatten()
+    }
+
+    fn plan(&self, stream: usize, spec: &ReadSpec) -> Result<StreamPlan> {
+        let relation = self.relation(stream)?;
+        let columns: Vec<&Column> = match &spec.columns {
+            Some(names) => names.iter().map(|n| relation.column(n)).collect::<Result<_>>()?,
+            None => relation.columns.iter().collect(),
+        };
+        let mut fields = vec![];
+        let mut selected = vec![];
+        for column in columns {
+            let Some(read) = &column.read else { return Err(column.refusal(&relation.table)) };
+            fields.push(Field::new(&column.name, read.ty.clone(), column.nullable));
+            let name = quote(&column.name);
+            selected.push(match (read.shape, read.cast) {
+                (Shape::Nested, _) => format!("CAST(to_json({name}) AS VARCHAR)"),
+                (Shape::Json, _) => format!("CAST({name} AS VARCHAR)"),
+                (_, Some("BLOB")) => format!("unhex(replace(CAST({name} AS VARCHAR), '-', ''))"),
+                (_, Some(to)) => format!("CAST({name} AS {to})"),
+                (_, None) => name,
+            });
+        }
+        let window = spec.window.as_ref().map(|w| condition(relation, w)).transpose()?;
+        let select = format!("SELECT {} FROM {}", selected.join(", "), relation.table.sql());
+        let partition = |(index, range): (usize, String)| {
+            let sql = match &window {
+                Some(window) => format!("{select} WHERE {range} AND {window}"),
+                None => format!("{select} WHERE {range}"),
+            };
+            Partition { index: index as u32, descriptor: json!({ "sql": sql }) }
+        };
+        let ranges = self.ranges(relation, spec.target_partitions)?;
+        let primary = {
+            let db = self.db.lock().map_err(|_| Error::fatal("a read failed badly"))?;
+            keys(&db, &db.connect()?, &relation.table, "= 'PRIMARY KEY'")?
+        };
+        Ok(StreamPlan {
+            schema: Schema { fields },
+            changes: false,
+            key: primary.into_iter().next().unwrap_or_default(),
+            partitions: ranges.into_iter().enumerate().map(partition).collect(),
+        })
+    }
+
+    fn read(
+        &self,
+        stream: usize,
+        partition: &Partition,
+        schema: SchemaRef,
+        out: &mut LaneWriter,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let relation = self.relation(stream)?;
+        let sql = partition.descriptor.get("sql").and_then(Value::as_str);
+        let sql = sql.ok_or_else(|| Error::fatal("unreadable partition"))?;
+        let nested: Vec<bool> = schema
+            .fields()
+            .iter()
+            .map(|f| {
+                let read = relation.column(f.name())?.read.as_ref();
+                Ok(read.is_some_and(|r| r.shape != Shape::Plain))
+            })
+            .collect::<Result<_>>()?;
+
+        let connection = self.connect()?;
+        let interrupt = connection.interrupt_handle();
+        let _guard = cancel.on_cancel(move || interrupt.interrupt());
+        let mut statement = connection.prepare(sql).map_err(db::failed)?;
+        let mut pending: Vec<RecordBatch> = vec![];
+        let (mut rows, mut bytes) = (0, 0);
+        for batch in statement.stream_arrow([]).map_err(db::failed)? {
+            cancel.check()?;
+            let batch = convert(batch.map_err(db::failed)?, &schema)?;
+            let batch = drop_unrepresentable(batch, &nested, relation, out)?;
+            rows += batch.num_rows();
+            bytes += batch.get_array_memory_size();
+            pending.push(batch);
+            if rows >= BATCH_ROWS || bytes >= BATCH_BYTES {
+                send(&schema, &mut pending, out)?;
+                (rows, bytes) = (0, 0);
+            }
+        }
+        cancel.check()?;
+        send(&schema, &mut pending, out)
+    }
+}
+
+fn arrow_failed(e: elver_sdk::arrow::error::ArrowError) -> Error {
+    Error::fatal(format!("could not convert what DuckDB returned: {e}"))
+}
+
+fn send(schema: &SchemaRef, pending: &mut Vec<RecordBatch>, out: &mut LaneWriter) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = concat_batches(schema, pending.iter()).map_err(arrow_failed)?;
+    pending.clear();
+    out.send(&batch)
+}
+
+/// Gives DuckDB's columns the exact types the plan announced, failing rather than altering.
+fn convert(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let options = CastOptions { safe: false, ..CastOptions::default() };
+    let columns = batch.columns().iter().zip(schema.fields()).map(|(column, field)| {
+        cast_with_options(column, field.data_type(), &options).map_err(arrow_failed)
+    });
+    let columns = columns.collect::<Result<Vec<ArrayRef>>>()?;
+    RecordBatch::try_new(schema.clone(), columns).map_err(arrow_failed)
+}
+
+/// Rejects rows with values that only DuckDB has: infinite dates and timestamps, and JSON made of
+/// numbers JSON does not have.
+fn drop_unrepresentable(
+    batch: RecordBatch,
+    nested: &[bool],
+    relation: &Relation,
+    out: &mut LaneWriter,
+) -> Result<RecordBatch> {
+    let mut bad: Vec<(usize, &str, &str)> = vec![];
+    let schema = batch.schema();
+    for ((column, field), &nested) in batch.columns().iter().zip(schema.fields()).zip(nested) {
+        let name = field.name().as_str();
+        match column.data_type() {
+            DataType::Date32 => {
+                let values = column.as_primitive::<Date32Type>();
+                let infinite = |v: i32| v == i32::MAX || v == -i32::MAX;
+                let rows = values.iter().enumerate().filter(|(_, v)| v.is_some_and(infinite));
+                bad.extend(rows.map(|(i, _)| (i, name, "is an infinite date")));
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                let values = column.as_primitive::<TimestampMicrosecondType>();
+                let infinite = |v: i64| v == i64::MAX || v == -i64::MAX;
+                let rows = values.iter().enumerate().filter(|(_, v)| v.is_some_and(infinite));
+                bad.extend(rows.map(|(i, _)| (i, name, "is an infinite timestamp")));
+            }
+            DataType::Utf8 if nested => {
+                let values = column.as_string::<i32>().iter().enumerate();
+                let rows = values.filter(|(_, v)| v.is_some_and(|v| !is_json(v)));
+                bad.extend(rows.map(|(i, _)| (i, name, "holds NaN or infinity, which JSON lacks")));
+            }
+            _ => {}
+        }
+    }
+    if bad.is_empty() {
+        return Ok(batch);
+    }
+    bad.sort();
+    bad.dedup_by_key(|b| b.0);
+    let mut keep = vec![true; batch.num_rows()];
+    for (row, column, why) in bad {
+        keep[row] = false;
+        out.reject(format!("{}: a value in column {column:?} {why}", relation.table.sql()))?;
+    }
+    filter_record_batch(&batch, &BooleanArray::from(keep)).map_err(arrow_failed)
+}
+
+fn is_json(text: &str) -> bool {
+    // Only these two can come from DuckDB and are not JSON, so most values need no parsing.
+    let suspicious = |w: &[u8]| w.eq_ignore_ascii_case(b"nan") || w.eq_ignore_ascii_case(b"inf");
+    !text.as_bytes().windows(3).any(suspicious)
+        || serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
