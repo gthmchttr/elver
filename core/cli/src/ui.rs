@@ -15,11 +15,13 @@ const REDRAW: Duration = Duration::from_millis(150);
 #[derive(Clone, Copy)]
 pub struct Style {
     color: bool,
+    /// Can it show the lines around a table?
+    boxes: bool,
     /// `None` if it is not a terminal, so nothing needs to fit.
     pub width: Option<usize>,
 }
 
-pub const PLAIN: Style = Style { color: false, width: None };
+pub const PLAIN: Style = Style { color: false, boxes: false, width: None };
 
 impl Style {
     fn of(output: &(impl IsTerminal + AsFd)) -> Self {
@@ -27,10 +29,11 @@ impl Style {
             return PLAIN;
         }
         let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-        let color = !set("NO_COLOR") && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+        let boxes = std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+        let color = !set("NO_COLOR") && boxes;
         let width = rustix::termios::tcgetwinsize(output).map_or(0, |s| s.ws_col);
         // Some terminals do not know their size and say zero.
-        Self { color, width: Some(if width == 0 { 80 } else { width.max(20).into() }) }
+        Self { color, boxes, width: Some(if width == 0 { 80 } else { width.max(20).into() }) }
     }
     fn paint(self, code: &str, text: &str) -> String {
         if self.color && !text.is_empty() {
@@ -53,6 +56,26 @@ impl Style {
     }
     pub fn warn(self, text: &str) -> String {
         self.paint("33", text)
+    }
+    pub fn name(self, text: &str) -> String {
+        self.paint("36", text)
+    }
+    /// The word that says how something ended.
+    pub fn outcome(self, text: &str) -> String {
+        match text {
+            "ok" | "succeeded" | "loaded" => self.good(text),
+            "failed" => self.bad(text),
+            "up to date" => self.dim(text),
+            _ => self.warn(text),
+        }
+    }
+    /// A number that is only worth a look if there is one.
+    pub fn trouble(self, text: &str) -> String {
+        if ["0", "-"].contains(&text) {
+            self.dim(text)
+        } else {
+            self.warn(text)
+        }
     }
 
     /// Breaks lines between words. Every line after the first starts with `indent` spaces.
@@ -223,67 +246,145 @@ pub struct Column {
     pub note: Option<String>,
     /// Aligned to the right.
     pub number: bool,
+    pub room: Room,
+    pub paint: fn(Style, &str) -> String,
+}
+
+/// What to do with a value that needs more room than there is.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Room {
+    Cut,
+    /// Go on in the next line, so that nothing is lost.
+    Wrap,
     /// Never cut, as with numbers and dates: what is left would look like another one.
-    pub whole: bool,
+    Whole,
 }
 
 pub fn text_column(name: &str) -> Column {
-    Column { name: name.into(), note: None, number: false, whole: false }
+    let paint = |_: Style, text: &str| text.to_owned();
+    Column { name: name.into(), note: None, number: false, room: Room::Cut, paint }
+}
+pub fn wrapped_column(name: &str) -> Column {
+    Column { room: Room::Wrap, ..text_column(name) }
 }
 pub fn number_column(name: &str) -> Column {
-    Column { number: true, whole: true, ..text_column(name) }
+    Column { number: true, room: Room::Whole, ..text_column(name) }
+}
+
+impl Column {
+    pub fn paint(self, paint: fn(Style, &str) -> String) -> Self {
+        Self { paint, ..self }
+    }
 }
 
 /// `None` is a value that is missing.
 pub type Cell = Option<String>;
 
 const NULL: &str = "null";
-/// Columns are not cut below this. If that is still too wide, the last ones are left out.
+/// Columns are not made smaller than this. If that is still too wide, the last ones are left out,
+/// except where a column wraps, because then every word counts.
 const NARROW: usize = 12;
 
-/// A table that fits the terminal, and the names of the columns that did not.
-pub fn table(style: Style, columns: &[Column], rows: &[Vec<Cell>]) -> (String, Vec<String>) {
+/// A table that fits the terminal, and the names of the columns that did not. Lines are drawn
+/// around it on a terminal only, so that other programs get nothing but the values.
+pub fn table(mut style: Style, columns: &[Column], rows: &[Vec<Cell>]) -> (String, Vec<String>) {
     let head = columns.iter().map(|c| c.name.width().max(c.note.as_ref().map_or(0, |n| n.width())));
     let mut widths: Vec<usize> = head.collect();
     for row in rows {
         for (w, cell) in widths.iter_mut().zip(row) {
-            *w = (*w).max(cell.as_deref().unwrap_or(NULL).width());
+            let lines = cell.as_deref().unwrap_or(NULL).lines();
+            *w = lines.map(UnicodeWidthStr::width).fold(*w, usize::max);
         }
     }
-    let total = |widths: &[usize]| widths.iter().map(|w| w + 2).sum::<usize>();
+    let total = |widths: &[usize], boxes: bool| {
+        let (each, once) = if boxes { (3, 1) } else { (2, 0) };
+        widths.iter().map(|w| w + each).sum::<usize>() + once
+    };
     let limit = style.width.unwrap_or(usize::MAX);
-    while total(&widths) > limit {
-        let widest = widths.iter().enumerate().filter(|(i, _)| !columns[*i].whole);
+    // Values matter more than lines.
+    style.boxes &= total(&widths, true) <= limit || total(&widths, false) > limit;
+    let wraps = columns.iter().any(|c| c.room == Room::Wrap);
+    while total(&widths, style.boxes) > limit {
+        let widest = widths.iter().enumerate().filter(|(i, _)| columns[*i].room != Room::Whole);
         match widest.max_by_key(|(_, w)| **w) {
             Some((i, w)) if *w > NARROW => widths[i] -= 1,
-            _ if widths.len() > 1 => drop(widths.pop()),
+            _ if widths.len() > 1 && !wraps => drop(widths.pop()),
             _ => break,
         }
     }
-    let line = |cells: &mut dyn Iterator<Item = String>, paint: &dyn Fn(usize, &str) -> String| {
-        let mut out = String::new();
-        for (i, (cell, width)) in cells.zip(&widths).enumerate() {
-            let cell = fit(&cell, *width);
-            let pad = " ".repeat(width.saturating_sub(cell.width()));
-            let cell = paint(i, &cell);
-            out += &if columns[i].number {
-                format!("  {pad}{cell}")
-            } else {
-                format!("  {cell}{pad}")
-            };
+
+    let edge = if style.boxes { style.dim("│") } else { String::new() };
+    let rule = |left: char, middle: char, right: char| {
+        if !style.boxes {
+            return String::new();
         }
-        out.trim_end().to_owned() + "\n"
+        let bars: Vec<_> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+        style.dim(&format!("{left}{}{right}", bars.join(&middle.to_string()))) + "\n"
     };
-    let mut out = line(&mut columns.iter().map(|c| c.name.clone()), &|_, s| style.bold(s));
+    // A row takes as many lines as its longest cell.
+    let line = |cells: &mut dyn Iterator<Item = String>, paint: &dyn Fn(usize, &str) -> String| {
+        let cells = cells.zip(&widths).enumerate();
+        let cells: Vec<_> = cells
+            .map(|(i, (cell, width))| match columns[i].room {
+                Room::Wrap => fold(&cell, *width),
+                _ => vec![fit(&cell, *width)],
+            })
+            .collect();
+        let mut out = String::new();
+        for n in 0..cells.iter().map(Vec::len).max().unwrap_or(0) {
+            let mut text = String::new();
+            for (i, (cell, width)) in cells.iter().zip(&widths).enumerate() {
+                let cell = cell.get(n).map_or("", String::as_str);
+                let pad = " ".repeat(width.saturating_sub(cell.width()));
+                let cell = if cell.is_empty() { String::new() } else { paint(i, cell) };
+                text += &match (columns[i].number, style.boxes) {
+                    (true, true) => format!("{edge} {pad}{cell} "),
+                    (false, true) => format!("{edge} {cell}{pad} "),
+                    (true, false) => format!("  {pad}{cell}"),
+                    (false, false) => format!("  {cell}{pad}"),
+                };
+            }
+            out += &(if style.boxes { text + &edge } else { text.trim_end().into() });
+            out.push('\n');
+        }
+        out
+    };
+    let mut out = rule('╭', '┬', '╮');
+    out += &line(&mut columns.iter().map(|c| c.name.clone()), &|_, s| style.bold(s));
     if columns.iter().any(|c| c.note.is_some()) {
         let notes = &mut columns.iter().map(|c| c.note.clone().unwrap_or_default());
         out += &line(notes, &|_, s| style.dim(s));
     }
+    out += &rule('├', '┼', '┤');
     for row in rows {
         let cells = &mut row.iter().map(|c| c.clone().unwrap_or_else(|| NULL.into()));
-        out += &line(cells, &|i, s| if row[i].is_none() { style.dim(s) } else { s.into() });
+        let paint = |i: usize, s: &str| match row[i] {
+            None => style.dim(s),
+            Some(_) => (columns[i].paint)(style, s),
+        };
+        out += &line(cells, &paint);
     }
+    out += &rule('╰', '┴', '╯');
     (out, columns[widths.len()..].iter().map(|c| c.name.clone()).collect())
+}
+
+/// Breaks text into lines of `width`, between words if they fit.
+fn fold(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![];
+    for line in (Style { width: Some(width), ..PLAIN }).wrap(text, 0).lines() {
+        let (mut part, mut used) = (String::new(), 0);
+        for c in line.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > width && used > 0 {
+                lines.push(std::mem::take(&mut part));
+                used = 0;
+            }
+            part.push(c);
+            used += w;
+        }
+        lines.push(part);
+    }
+    lines
 }
 
 pub fn number(n: u64) -> String {
@@ -390,7 +491,7 @@ mod tests {
     use super::*;
 
     fn wide(width: usize) -> Style {
-        Style { color: false, width: Some(width) }
+        Style { width: Some(width), ..PLAIN }
     }
 
     #[test]
@@ -417,7 +518,7 @@ mod tests {
         assert_eq!(fit("日本語", 6), "日本語");
         assert_eq!(fit("日本語", 5), "日本…");
         assert_eq!(wide(12).wrap("one two three\n  four", 2), "one two\n  three\n    four");
-        let color = Style { color: true, width: Some(7) };
+        let color = Style { color: true, width: Some(7), ..PLAIN };
         assert_eq!(color.wrap(&format!("{} two", color.bold("one")), 0), "\x1b[1mone\x1b[0m two");
     }
 
@@ -434,5 +535,33 @@ mod tests {
             assert!(text.contains("1234567890") || hidden.contains(&"rows".into()), "{text}");
             assert!(width == 12 || text.lines().all(|l| l.width() <= width), "{width}: {text}");
         }
+    }
+
+    #[test]
+    fn a_terminal_gets_boxes_and_wrapped_text_keeps_every_word() {
+        let columns = [text_column("a").paint(Style::name), wrapped_column("why")];
+        let cell = |s: &str| Some(s.to_string());
+        let rows =
+            [vec![cell("x"), cell("one two three four")], vec![cell("y"), cell("/a/long/path/x")]];
+        let boxes = Style { boxes: true, ..wide(20) };
+        let (text, _) = table(boxes, &columns, &rows);
+        let expect = "\
+╭───┬──────────────╮
+│ a │ why          │
+├───┼──────────────┤
+│ x │ one two      │
+│   │ three four   │
+│ y │ /a/long/path │
+│   │ /x           │
+╰───┴──────────────╯
+";
+        assert_eq!(text, expect);
+        let (text, _) = table(Style { color: true, ..boxes }, &columns, &rows);
+        assert!(text.contains(" \x1b[36mx\x1b[0m "), "{text}");
+        let short = [vec![cell("x"), cell("a dozen char")]];
+        let (text, _) = table(Style { width: Some(17), ..boxes }, &columns, &short);
+        assert_eq!(text, "  a  why\n  x  a dozen char\n", "all fits without the lines");
+        let (text, _) = table(PLAIN, &columns, &rows);
+        assert_eq!(text, "  a  why\n  x  one two three four\n  y  /a/long/path/x\n");
     }
 }

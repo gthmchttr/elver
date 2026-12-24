@@ -40,8 +40,8 @@ killed, its connectors stop by themselves within five seconds.
 
 ## Output
 Results go to stdout; progress, warnings, failures and what connectors log go to stderr. On a
-terminal, progress is one line that is redrawn. Elsewhere it is plain lines. `NO_COLOR` turns color
-off.
+terminal, progress is one line that is redrawn, and results are tables with lines and color.
+Elsewhere everything is plain text. `NO_COLOR` turns color off, and `TERM=dumb` the lines as well.
 
 If a system cannot be reached, a warning says why and when Elver tries again.
 

@@ -1,7 +1,10 @@
 //! `elver check` and `elver plan`: everything there is to know before moving data.
 
 use crate::connectors::{failure, Connector, Connectors, Scrub};
-use crate::ui::{clean, count, duration, number, warn, Style, Ui};
+use crate::ui::{
+    clean, clean_lines, count, duration, number, number_column, table, text_column, warn,
+    wrapped_column, Style, Ui,
+};
 use crate::{
     failure_json, label, print_json, shell_word, type_name, Outcome, CANCELLED, FAILED, REFUSED,
 };
@@ -89,7 +92,6 @@ pub fn check(
                             "destination": side(1), "problems": problems});
         print_json(ui, &result)
     } else {
-        let style = ui.out();
         let named = pipeline.streams.iter().filter(|s| s.source.name != ALL).count() as u64;
         let streams = match pipeline.streams.len() as u64 - named {
             0 => count(named, "stream"),
@@ -98,21 +100,29 @@ pub fn check(
         };
         let file_name = clean(&file.display().to_string());
         let (from, to) = (&pipeline.source.connector, &pipeline.sink.connector);
-        let ok = |text: &str| format!("{}      {}\n", style.good("ok"), style.wrap(text, 8));
-        let mut out = ok(&format!("{file_name} is valid: {from} to {to}, {streams}"));
+        let line = |part: &str, result: &str, details: String| {
+            vec![Some(part.into()), Some(result.into()), Some(details)]
+        };
+        let mut rows =
+            vec![line("file", "ok", format!("{file_name} is valid: {from} to {to}, {streams}"))];
         for ((role, end), reached) in ends.iter().zip(&reached) {
             let side = if *role == Role::Source { "source" } else { "destination" };
-            match reached {
+            rows.push(match reached {
                 Ok(version) => {
                     let (name, version) = (&end.connector, clean(version));
-                    out += &ok(&format!("{side} {name} can be reached (connector {version})"));
+                    line(side, "ok", format!("{name} can be reached (connector {version})"))
                 }
                 Err(f) => {
-                    let text = crate::ui::clean_lines(&f.what) + "\nnext: " + &f.next;
-                    out += &format!("{}  {}\n", style.bad("failed"), style.wrap(&text, 8));
+                    line(side, "failed", format!("{}\nnext: {}", clean_lines(&f.what), f.next))
                 }
-            }
+            });
         }
+        let columns = [
+            text_column("part").paint(Style::name),
+            text_column("result").paint(Style::outcome),
+            wrapped_column("details"),
+        ];
+        let mut out = table(ui.out(), &columns, &rows).0;
         if code == 0 {
             writeln!(out, "\nNext: elver plan {}", shell_word(file)).unwrap();
         }
@@ -190,16 +200,21 @@ fn plan_text(style: Style, pipeline: &Pipeline, plan: &Plan) -> String {
     }
     for (group, together) in alike {
         out.push('\n');
-        for s in &group {
-            let (from, to) = (clean(&label(&s.source)), clean(&label(&s.target)));
-            let name = if from == to { from } else { format!("{from} -> {to}") };
-            let columns = count(s.schema.fields.len() as u64, "column");
-            let size = match s.est_rows {
-                Some(n) => format!("about {}, {columns}", count(n, "row")),
-                None => columns,
-            };
-            writeln!(out, "{}  {}", style.bold(&name), style.dim(&size)).unwrap();
-        }
+        let line = |s: &&StreamPlan| {
+            vec![
+                Some(clean(&label(&s.source))),
+                Some(clean(&label(&s.target))),
+                Some(s.est_rows.map_or("unknown".into(), |n| format!("about {}", number(n)))),
+                Some(number(s.schema.fields.len() as u64)),
+            ]
+        };
+        let columns = [
+            wrapped_column("from").paint(Style::name),
+            wrapped_column("to").paint(Style::name),
+            number_column("rows"),
+            number_column("columns"),
+        ];
+        out += &table(style, &columns, &group.iter().map(line).collect::<Vec<_>>()).0;
         let mut choices = group[0].choices.clone();
         if together {
             let why = "you asked for it: read from one moment and committed at once".into();
@@ -219,23 +234,14 @@ fn plan_text(style: Style, pipeline: &Pipeline, plan: &Plan) -> String {
             let chosen = format!("up to {}", number(group[0].max_rejected));
             choices.push(Choice { what: "bad rows", chosen, why: "you allowed that many".into() });
         }
-        let wide = choices.iter().map(|c| c.chosen.chars().count()).filter(|n| *n <= 24).max();
-        let wide = wide.unwrap_or(0);
-        for c in choices {
-            let chosen = clean(&c.chosen);
-            let pad = wide.saturating_sub(chosen.chars().count());
-            let line = format!("{:<8}  {chosen}{:pad$}", c.what, "");
-            // Beside the choice if that leaves room for it, or else below.
-            let room = style.width.is_none_or(|w| w >= 14 + wide + 30);
-            if chosen.chars().count() <= wide && room {
-                let why = style.wrap(&clean(&c.why), 14 + wide);
-                writeln!(out, "  {line}  {}", style.dim(&why)).unwrap();
-            } else {
-                let line = format!("{:<8}  {}", c.what, style.wrap(&chosen, 12));
-                let why = style.wrap(&clean(&c.why), 12);
-                writeln!(out, "  {line}\n            {}", style.dim(&why)).unwrap();
-            }
-        }
+        let line =
+            |c: Choice| vec![Some(c.what.into()), Some(clean(&c.chosen)), Some(clean(&c.why))];
+        let columns = [
+            text_column("setting"),
+            wrapped_column("choice").paint(Style::bold),
+            wrapped_column("why").paint(Style::dim),
+        ];
+        out += &table(style, &columns, &choices.into_iter().map(line).collect::<Vec<_>>()).0;
     }
     out
 }

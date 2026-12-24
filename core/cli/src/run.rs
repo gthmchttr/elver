@@ -241,12 +241,12 @@ fn summary(
     let head = format!("{what}. {} in {}{speed}", count(rows, "row"), duration(time));
     let mut out = style.wrap(&head, 0) + "\n\n";
     let columns = [
-        text_column("stream"),
-        text_column("result"),
+        text_column("stream").paint(Style::name),
+        text_column("result").paint(Style::outcome),
         number_column("rows"),
         number_column("time"),
         number_column("rows/s"),
-        number_column("rejected"),
+        number_column("rejected").paint(Style::trouble),
     ];
     let line = |(s, time): (&StreamReport, &Duration)| {
         let result = match &s.failure {

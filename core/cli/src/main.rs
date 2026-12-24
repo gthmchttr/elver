@@ -8,6 +8,7 @@ mod run;
 mod status;
 mod ui;
 
+use clap::builder::styling::{AnsiColor, Styles};
 use clap::{Args, Parser, Subcommand};
 use connectors::{failure, Connectors, Scrub};
 use elver_config::Pipeline;
@@ -26,20 +27,28 @@ const REFUSED: u8 = 2;
 /// What a shell reports for a program that Ctrl-C ended.
 const CANCELLED: u8 = 130;
 
+const HELP: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().bold())
+    .usage(AnsiColor::Green.on_default().bold())
+    .literal(AnsiColor::Cyan.on_default())
+    .placeholder(AnsiColor::Yellow.on_default())
+    .error(AnsiColor::Red.on_default().bold());
+
 /// Load tables from one system into another, fast, without ever leaving a half-finished load.
 #[derive(Parser)]
 #[command(
     name = "elver",
     version,
     arg_required_else_help = true,
+    styles = HELP,
     after_help = "\
-Start here:
+\x1b[1;32mStart here:\x1b[0m
   elver init orders.yaml --from postgres --to duckdb
   elver check orders.yaml
   elver plan orders.yaml
   elver run orders.yaml
 
-Exit codes:
+\x1b[1;32mExit codes:\x1b[0m
   0    success
   1    something failed: a load, or reaching a system
   2    wrong command line, pipeline file or settings; nothing was loaded
@@ -57,7 +66,7 @@ struct Cli {
 enum Command {
     /// Write a pipeline file to start from
     #[command(after_help = "\
-Examples:
+\x1b[1;32mExamples:\x1b[0m
   elver init
   elver init orders.yaml --from postgres --to duckdb
 
@@ -75,7 +84,7 @@ An existing file is never overwritten.")]
     },
     /// Is the file valid, are the connectors installed, can both ends be reached?
     #[command(after_help = "\
-Example:
+\x1b[1;32mExample:\x1b[0m
   elver check orders.yaml")]
     Check {
         /// The pipeline file
@@ -85,7 +94,7 @@ Example:
     },
     /// Show what a run would do and why, without moving data
     #[command(after_help = "\
-Examples:
+\x1b[1;32mExamples:\x1b[0m
   elver plan orders.yaml
   elver plan orders.yaml --json | jq '.units[].streams[].write'")]
     Plan {
@@ -98,7 +107,7 @@ Examples:
     },
     /// Show a few rows of a source stream, without touching the destination
     #[command(after_help = "\
-Examples:
+\x1b[1;32mExamples:\x1b[0m
   elver preview orders.yaml
   elver preview orders.yaml public.customers --rows 50 | less -S
 
@@ -112,9 +121,9 @@ The stream need not be in the file. If none is named, it is the file's first one
         #[arg(short = 'n', long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=10_000))]
         rows: u32,
     },
-    /// Load
+    /// Load the streams of a pipeline
     #[command(after_help = "\
-Examples:
+\x1b[1;32mExamples:\x1b[0m
   elver run orders.yaml
   elver run orders.yaml --json > result.json
 
@@ -130,7 +139,7 @@ run carries on correctly. Progress goes to stderr, the result to stdout.")]
     },
     /// Show past runs and how far each stream is loaded
     #[command(after_help = "\
-Examples:
+\x1b[1;32mExamples:\x1b[0m
   elver status                 all pipelines run from this directory
   elver status orders.yaml     one pipeline, in detail")]
     Status {

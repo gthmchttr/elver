@@ -186,7 +186,7 @@ fn from_nothing_to_a_load() {
     let text = std::fs::read_to_string(p.path("my.yaml")).unwrap();
     p.write("my.yaml", &text.replacen("    dir:\n", "    dir: b\n", 1));
     let said = p.elver(&["check", "my.yaml"]).code(0);
-    has(&said.out, &["source table can be reached", "destination table can be reached"]);
+    has(&said.out, &["source       ok      table can be", "destination  ok      table can be"]);
 
     let said = p.elver(&["preview", "my.yaml", "-n", "2"]).code(0);
     has(&said.out, &["int64, key", "v0", "v1", "2 rows of about 25 in t. Nothing was written."]);
@@ -194,7 +194,7 @@ fn from_nothing_to_a_load() {
     assert_eq!(p.path("b").read_dir().unwrap().count(), 0, "preview touched the destination");
 
     let said = p.elver(&["plan", "my.yaml"]).code(0);
-    has(&said.out, &["about 25 rows, 3 columns", "replace", "the whole table is read"]);
+    has(&said.out, &["about 25", "replace", "the whole table is read"]);
     assert_eq!(p.loaded(), 0);
 
     let said = p.elver(&["run", "my.yaml"]).code(0);
@@ -620,17 +620,29 @@ fn a_terminal_gets_color_a_live_line_and_nothing_too_wide() {
     p.pipeline(20, "streams: [t]");
     let text = terminal(&p, &["run", "p.yaml"], 100, &[]);
     has(&text, &["\x1b[2K", "\x1b[32mLoaded\x1b[0m", "\x1b[2Kt  0%  0 rows"]);
+    has(&text, &["╭──", "\x1b[36mt\x1b[0m", "\x1b[32mloaded\x1b[0m"]);
     let text = terminal(&p, &["run", "p.yaml"], 100, &[("NO_COLOR", "1")]);
+    assert!(text.contains("╭──"));
     assert!(text.contains("\x1b[2K") && !text.contains("\x1b[3") && !text.contains("\x1b[1"));
     let text = terminal(&p, &["run", "p.yaml"], 100, &[("TERM", "dumb")]);
-    assert!(!text.contains('\x1b'), "{text:?}");
+    assert!(!text.contains('\x1b') && !text.contains('╭'), "{text:?}");
+    has(&terminal(&p, &["run", "--help"], 100, &[]), &["\x1b[36m--json\x1b[0m", "mExamples:\x1b"]);
+    for args in [&["run", "--help"][..], &["plan", "p.yaml"], &["check", "p.yaml"]] {
+        let said = p.elver(args).code(0).out;
+        assert!(!said.contains('\x1b') && !said.contains('│'), "not a terminal: {said}");
+    }
 
     p.pipeline(0, "streams: [t]");
     p.source(9, |i| format!("a long value that needs more room than there is {i}"));
     let env = [("NO_COLOR", "1")];
-    for args in
-        [&["run", "p.yaml"][..], &["plan", "p.yaml"], &["preview", "p.yaml"], &["status", "p.yaml"]]
-    {
+    for args in [
+        &["check", "p.yaml"][..],
+        &["run", "p.yaml"],
+        &["plan", "p.yaml"],
+        &["preview", "p.yaml"],
+        &["status"],
+        &["status", "p.yaml"],
+    ] {
         let text = terminal(&p, args, 44, &env);
         for line in text.split(['\n', '\r']) {
             let line = line.trim_start_matches("\x1b[2K");

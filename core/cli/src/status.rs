@@ -101,19 +101,11 @@ fn took(run: &RunRecord) -> Option<Duration> {
     Some(Duration::from_millis(millis.max(0) as u64))
 }
 
-fn word(style: Style, status: &str) -> String {
-    match status {
-        "succeeded" => style.good(status),
-        "failed" => style.bad(status),
-        _ => style.warn(status),
-    }
-}
-
 fn overview(style: Style, all: &[History]) -> String {
     let columns = [
-        text_column("pipeline"),
+        text_column("pipeline").paint(Style::name),
         text_column("last run"),
-        text_column("result"),
+        text_column("result").paint(Style::outcome),
         number_column("rows"),
         number_column("time"),
     ];
@@ -124,7 +116,7 @@ fn overview(style: Style, all: &[History]) -> String {
             Some(vec![
                 Some(clean(&h.name)),
                 Some(ago((now() - run.started_at) / 1000)),
-                Some(word(PLAIN, &run.status)),
+                Some(run.status.clone()),
                 Some(number(streams.iter().map(|s| s.rows).sum())),
                 Some(took(run).map_or("-".into(), duration)),
             ])
@@ -139,7 +131,7 @@ fn detail(style: Style, h: &History, scrub: &Scrub) -> String {
     let mut out = format!(
         "{}: {}, {}\n",
         style.bold(&clean(&h.name)),
-        word(style, &last.status),
+        style.outcome(&last.status),
         ago((now() - last.started_at) / 1000)
     );
     if let Some(error) = &last.error {
@@ -166,7 +158,11 @@ fn detail(style: Style, h: &History, scrub: &Scrub) -> String {
     if h.commits.is_empty() {
         out += "\nNothing has been loaded yet.\n";
     } else {
-        let columns = [text_column("stream"), text_column("last loaded"), text_column("holds")];
+        let columns = [
+            text_column("stream").paint(Style::name),
+            text_column("last loaded"),
+            wrapped_column("holds"),
+        ];
         let line = |c: &CommitRecord| {
             let at = ago((now() - c.at) / 1000);
             vec![Some(clean(&c.target)), Some(at), Some(clean(&reached(&c.state)))]
@@ -176,16 +172,16 @@ fn detail(style: Style, h: &History, scrub: &Scrub) -> String {
     }
 
     let columns = [
-        text_column("run (UTC)"),
-        text_column("result"),
+        Column { room: Room::Whole, ..text_column("run (UTC)") },
+        text_column("result").paint(Style::outcome),
         number_column("rows"),
         number_column("time"),
-        number_column("rejected"),
+        number_column("rejected").paint(Style::trouble),
     ];
     let line = |(run, streams): &(RunRecord, Vec<StreamRecord>)| {
         vec![
             Some(moment(run.started_at / 1000)),
-            Some(word(PLAIN, &run.status)),
+            Some(run.status.clone()),
             Some(number(streams.iter().map(|s| s.rows).sum())),
             Some(took(run).map_or("-".into(), duration)),
             Some(number(streams.iter().map(|s| s.rejected).sum())),

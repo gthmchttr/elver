@@ -2,7 +2,7 @@
 //! this takes the sink's place in one lane, and stops the source once it has seen enough.
 
 use crate::connectors::{failure, Connector, Connectors};
-use crate::ui::{clean, count, table, Cell, Column, Style, Ui};
+use crate::ui::{clean, count, table, text_column, Cell, Column, Room, Style, Ui};
 use crate::{label, type_name, Outcome};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::TimestampMicrosecondType;
@@ -286,8 +286,8 @@ fn show(style: Style, info: &StreamInfo, rows: Rows, hint: bool, found: &[Stream
         );
         let key = if info.primary_key.contains(&f.name) { ", key" } else { "" };
         let note = Some(format!("{}{key}", type_name(&f.ty)));
-        let whole = !matches!(f.ty, Text | Json | Binary);
-        Column { name: clean(&f.name), note, number, whole }
+        let room = if matches!(f.ty, Text | Json | Binary) { Room::Cut } else { Room::Whole };
+        Column { note, number, room, ..text_column(&clean(&f.name)) }
     });
     let columns: Vec<_> = columns.collect();
     let shown = rows.cells.len() as u64;
