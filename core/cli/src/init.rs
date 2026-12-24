@@ -133,11 +133,19 @@ fn starter(from: &Side, to: &Side) -> String {
             out += "    # its settings, as in\n    # name: value\n\n";
             continue;
         };
-        // What must be filled in comes first.
-        for required in [true, false] {
-            for s in settings.iter().filter(|s| s.required == required) {
-                setting(&mut out, s, prefix);
-            }
+        let (required, optional): (Vec<_>, Vec<_>) = settings.iter().partition(|s| s.required);
+        for s in required {
+            let (name, help) = setting(s, prefix);
+            writeln!(out, "    # {help} (required)\n    {name}").unwrap();
+        }
+        // One line each, as there can be many.
+        let optional: Vec<_> = optional.into_iter().map(|s| setting(s, prefix)).collect();
+        let wide = optional.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0);
+        if wide > 0 {
+            out += "    # Optional:\n";
+        }
+        for (name, help) in optional {
+            writeln!(out, "    # {name:<wide$}  # {help}").unwrap();
         }
         out.push('\n');
     }
@@ -149,7 +157,8 @@ fn starter(from: &Side, to: &Side) -> String {
     out
 }
 
-fn setting(out: &mut String, s: &Setting, prefix: &str) {
+/// `name:`, with a value if it should come from the environment, and what it means.
+fn setting(s: &Setting, prefix: &str) -> (String, String) {
     let mut help = clean(&s.help);
     if let SettingKind::Choice { options } = &s.kind {
         write!(help, "; one of {}", options.join(", ")).unwrap();
@@ -157,7 +166,6 @@ fn setting(out: &mut String, s: &Setting, prefix: &str) {
     if let Some(default) = s.default.as_ref().filter(|_| !s.secret) {
         write!(help, "; {default} if left out").unwrap();
     }
-    writeln!(out, "    # {help} ({})", if s.required { "required" } else { "optional" }).unwrap();
     let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let name = if s.name.chars().all(plain) {
         s.name.clone()
@@ -170,7 +178,7 @@ fn setting(out: &mut String, s: &Setting, prefix: &str) {
     } else {
         String::new()
     };
-    writeln!(out, "    {}{name}:{value}", if s.required { "" } else { "# " }).unwrap();
+    (format!("{name}:{value}"), help)
 }
 
 #[cfg(test)]

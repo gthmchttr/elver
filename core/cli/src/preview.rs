@@ -321,7 +321,9 @@ mod tests {
 
     /// What a source sends that stops without saying that it is done, or does.
     fn sent(limit: usize, trailer: Option<u64>) -> Result<(Vec<Vec<Cell>>, bool)> {
-        let id: ArrayRef = Arc::new(FixedSizeBinaryArray::from(vec![&[7u8; 16], &[8; 16]]));
+        let id: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_iter([[7u8; 16], [8; 16]].into_iter()).unwrap(),
+        );
         let n: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None]));
         let batch = RecordBatch::try_from_iter_with_nullable([("id", id, false), ("n", n, true)]);
         let batch = batch.unwrap();
