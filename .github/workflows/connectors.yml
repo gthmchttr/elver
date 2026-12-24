@@ -42,11 +42,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
-      - name: Test affected.py, check_index.py and new-connector.sh
+      - name: Test affected.py and check_index.py
         run: |
           python3 -m unittest discover -s tools -p 'test_*.py' -v
           python3 tools/check_index.py
-          bash -n tools/new-connector.sh
+      # The template is not a connector, so nothing else would notice an SDK change breaking it.
+      - name: A new connector builds from the template
+        run: |
+          tools/new-connector.sh ci-smoke
+          cd connectors/ci-smoke && cargo test --locked
 
   connector:
     needs: plan
