@@ -11,7 +11,9 @@ The runner (`elver`) starts one source and one sink program. It controls both ov
 | Decision | Why | Rejected |
 |---|---|---|
 | Connectors are separate programs | Independent builds, releases and dependency versions; a crash is contained | One binary (couples everything); shared libraries (unsafe ABI, a crash kills the runner) |
-| Arrow IPC over sockets | ~44M rows/s per lane in a best-case test, against 2–6M for database writes | JSON or row formats |
+| Arrow IPC over sockets | ~17M rows/s per lane on TPC-H rows, against ~2.7M for DuckDB writes on 4 lanes | JSON or row formats |
+| Sockets with a small memory-bounded queue (**not built yet**) | Without it, one lane was ~27% slower: source and sink took turns waiting | Shared memory: same load time, needs `unsafe` and crash cleanup |
+| One full-control SDK | Covering every scenario at full speed matters more than an easy start | A second, simplified connector API |
 | Plain threads in the SDK | Most connector work blocks | Async traits |
 | One repository, no shared connector workspace | One place to change the protocol, no shared builds | A repository per connector, for now |
 
@@ -64,6 +66,15 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **SQLite:** one writer, one transaction.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run.
 
+## Scenarios the interface cannot express yet
+To settle before protocol 1.0, because each one changes the contract:
+
+1. **Change data capture:** rows carry no insert/update/delete marker, and merge cannot delete.
+2. **Opaque positions:** a cursor must be a typed value with a known maximum. Log positions and API page tokens are neither.
+3. **Commit acknowledgement:** a source is never told that its data was committed, so it cannot safely release a replication slot or queue message.
+4. **Several tables in one snapshot:** each stream opens its own, so related tables can be from different moments.
+5. **Settings description:** a connector cannot tell the runner which settings it accepts.
+
 ## Plan
 | Phase | Work |
 |---|---|
@@ -73,4 +84,4 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 | 3 | Postgres · SQLite · JSON |
 | 4 | Large profile everywhere · benchmarks · crash soak · docs |
 
-**Release gate:** 1,000 random crashes per sink with no mismatch; at least 3M rows/s CSV → DuckDB, 1.5M CSV → Postgres append and 1.2M CSV → SQLite on a 4-core machine; process overhead under 5%.
+**Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.2M CSV → SQLite on a 4-core machine; process overhead under 5%.
