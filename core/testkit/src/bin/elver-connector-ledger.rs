@@ -1,13 +1,16 @@
-//! A miniature database in one directory, for testing everything the simple fake cannot do.
+//! A miniature database in one directory, supporting every feature. The reference connector, and,
+//! with its `fault` setting, the broken ones the conformance suite must catch.
 //!
-//! Source: `log.json`, a change log over several tables, trimmed once changes are acknowledged,
-//! like a replication slot. Sink: `db.json`, many tables and their receipts, replaced atomically.
+//! Source: `log.json`, tables as of some offset plus a change log, trimmed once changes are
+//! acknowledged, like a replication slot. Sink: `db.json`, tables and their receipts, replaced
+//! atomically.
 
-use elver_sdk::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, StringArray};
-use elver_sdk::arrow::datatypes::{Int64Type, SchemaRef};
+use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{self, *};
-use elver_sdk::{serve, Cancel, Connector, LaneWriter, Snapshot, Source, StageWriter, Target};
+use elver_sdk::Target;
+use elver_sdk::{convert, serve, Cancel, Connector, LaneWriter, Snapshot, Source, StageWriter};
+use elver_testkit::data::{from_batch, to_batch, Cell, Row};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -15,6 +18,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn parse<T: DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|e| Error::config(e.to_string()))
@@ -46,15 +50,13 @@ impl Connector for Ledger {
         let common = vec![
             Setting::required("dir", SettingKind::Text, "Directory of the database"),
             Setting::optional("password", SettingKind::Text, "Only checked, never used").secret(),
-            Setting::optional("fault", SettingKind::Text, "Where to fail"),
+            Setting::optional("fault", SettingKind::Text, "How to misbehave"),
         ];
         Capabilities {
             source_settings: common.clone(),
             sink_settings: common,
             ..Capabilities::default()
         }
-        .limit(Feature::ReadTable, "it only keeps a log of changes")
-        .limit(Feature::Cursor, "the log has no column that only grows")
     }
     fn source(&self, config: Value) -> Result<Box<dyn Source>> {
         Ok(Box::new(parse::<Config>(config)?))
@@ -75,94 +77,255 @@ impl Config {
     fn faulty(&self, name: &str) -> bool {
         self.fault.as_deref() == Some(name)
     }
+    fn login(&self) -> Result<()> {
+        if self.faulty("chatty") {
+            println!("connecting");
+        }
+        if self.faulty("orphan") {
+            std::process::Command::new("sleep").arg("5").spawn()?;
+        }
+        match &self.password {
+            Some(p) => {
+                if self.faulty("leak_secret") {
+                    eprintln!("logging in with {p}");
+                }
+                match p.as_str() {
+                    "right" => Ok(()),
+                    _ => Err(Error::config(format!("login failed with {p}"))),
+                }
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Def {
+    schema: protocol::Schema,
+    key: Vec<String>,
+}
+
+impl Def {
+    fn at(&self, name: &str) -> Result<usize> {
+        let at = self.schema.fields.iter().position(|f| f.name == name);
+        at.ok_or_else(|| Error::new(ErrorClass::Schema, format!("no column {name:?}")))
+    }
+    fn key_of(&self, row: &Row) -> Row {
+        self.key.iter().filter_map(|k| self.at(k).ok()).map(|i| row[i].clone()).collect()
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Log {
-    /// Offset of the first event still kept.
+    /// Offset of the first event still kept; everything before it is folded into `base`.
     first: u64,
+    tables: HashMap<String, Def>,
+    base: HashMap<String, Vec<Stored>>,
     events: Vec<Event>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Stored {
+    row: Row,
+    #[serde(default)]
+    corrupt: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Event {
     stream: String,
-    id: i64,
-    /// `None` deletes the row.
-    value: Option<String>,
+    /// Complete, except that a delete only needs its key.
+    row: Row,
+    #[serde(default)]
+    deleted: bool,
     #[serde(default)]
     corrupt: bool,
 }
 
+/// What a table holds after `events`.
+fn replay<'a>(def: &Def, base: &[Stored], events: impl Iterator<Item = &'a Event>) -> Vec<Stored> {
+    let mut rows = base.to_vec();
+    for event in events {
+        if !def.key.is_empty() {
+            let key = def.key_of(&event.row);
+            rows.retain(|s| def.key_of(&s.row) != key);
+        }
+        if !event.deleted {
+            rows.push(Stored { row: event.row.clone(), corrupt: event.corrupt });
+        }
+    }
+    rows
+}
+
 struct View {
-    streams: Vec<StreamId>,
-    /// (offset, event)
-    events: Vec<(u64, Event)>,
+    config: Config,
+    streams: Vec<(String, Def)>,
+    /// Table reads: the current rows of each stream.
+    tables: Vec<Vec<Stored>>,
+    /// Resumed reads: (sequence, event), per stream.
+    changes: Option<Vec<Vec<(i64, Event)>>>,
+    bounds: Vec<Option<CursorBounds>>,
     end: ReadEnd,
 }
 
-fn schema() -> protocol::Schema {
-    let id = Field::new("id", ColumnType::Int64, false);
-    protocol::Schema { fields: vec![id, Field::new("value", ColumnType::Text, true)] }
+#[derive(Serialize, Deserialize)]
+struct Part {
+    of: u32,
+    columns: Vec<usize>,
+    window: Option<Window>,
+}
+
+/// The cell a cursor bound stands for, in a column of this type.
+fn bound_cell(value: &CursorValue, ty: &ColumnType) -> Result<Cell> {
+    Ok(match (value, ty) {
+        (CursorValue::Int(v), _) => Cell::Int(*v),
+        (CursorValue::Date(v), _) => Cell::Int((*v).into()),
+        (CursorValue::TimestampMicros { micros, .. }, _) => Cell::Int(*micros),
+        (CursorValue::Text(v), _) => Cell::text(v.clone()),
+        (CursorValue::Decimal(v), ColumnType::Decimal { scale, .. }) => {
+            let (whole, part) = v.split_once('.').unwrap_or((v, ""));
+            let digits = format!("{whole}{part:0<width$}", width = *scale as usize);
+            Cell::decimal(digits.parse().map_err(|_| Error::config("bad decimal bound"))?)
+        }
+        (CursorValue::Decimal(v), _) => Cell::text(v.clone()),
+    })
+}
+
+fn cursor_value(cell: &Cell, ty: &ColumnType) -> Option<CursorValue> {
+    Some(match (cell, ty) {
+        (Cell::Int(v), ColumnType::Date) => CursorValue::Date(*v as i32),
+        (Cell::Int(v), ColumnType::Timestamp { utc }) => {
+            CursorValue::TimestampMicros { micros: *v, utc: *utc }
+        }
+        (Cell::Int(v), _) => CursorValue::Int(*v),
+        (Cell::Decimal(v), ColumnType::Decimal { scale, .. }) => {
+            let (sign, digits) = v.strip_prefix('-').map_or(("", v.as_str()), |d| ("-", d));
+            let digits = format!("{digits:0>width$}", width = *scale as usize + 1);
+            let (whole, part) = digits.split_at(digits.len() - *scale as usize);
+            let dot = if part.is_empty() { "" } else { "." };
+            CursorValue::Decimal(format!("{sign}{whole}{dot}{part}"))
+        }
+        (Cell::Text(v), _) => CursorValue::Text(v.clone()),
+        _ => return None,
+    })
 }
 
 impl Source for Config {
     fn check(&self, _: &Cancel) -> Result<()> {
-        match &self.password {
-            Some(p) if p != "right" => Err(Error::config(format!("login failed with {p}"))),
-            _ => Ok(()),
-        }
+        self.login()
     }
     fn discover(&self, _: &Cancel) -> Result<Vec<StreamInfo>> {
+        self.login()?;
         let log: Log = load(&self.dir.join("log.json"))?;
-        let mut names: Vec<_> = log.events.into_iter().map(|e| e.stream).collect();
-        names.sort();
-        names.dedup();
-        let info = |name| StreamInfo {
+        let info = |(name, def): (String, Def)| StreamInfo {
             id: StreamId { namespace: None, name },
-            schema: schema(),
-            primary_key: vec!["id".into()],
+            schema: def.schema,
+            primary_key: def.key,
             est_rows: None,
             est_bytes: None,
         };
-        Ok(names.into_iter().map(info).collect())
+        Ok(log.tables.into_iter().map(info).collect())
     }
     fn open(&self, spec: &OpenSpec, _: &Cancel) -> Result<Box<dyn Snapshot>> {
         let log: Log = load(&self.dir.join("log.json"))?;
-        let (first, last) = (log.first, log.first + log.events.len() as u64);
-        let ReadMode::Resume { position, max_rows } = &spec.mode else {
-            unreachable!("declared as a limit");
+        let def = |s: &StreamOpen| {
+            let name = s.stream.name.clone();
+            let def = log.tables.get(&name).cloned();
+            def.map(|d| (name.clone(), d))
+                .ok_or_else(|| Error::config(format!("no table named {name:?}")))
         };
-        let from = match position {
-            Some(p) => parse(p.clone())?,
-            None => 0,
+        let streams = spec.streams.iter().map(def).collect::<Result<Vec<_>>>()?;
+        let base = |name: &str| log.base.get(name).map_or(&[][..], Vec::as_slice);
+        let mut view = View {
+            config: self.clone(),
+            tables: vec![],
+            changes: None,
+            bounds: vec![None; streams.len()],
+            end: ReadEnd::default(),
+            streams,
         };
-        if from < first {
-            let why = format!("the log now starts at {first}, after position {from}");
-            return Err(Error::new(ErrorClass::PositionLost, why));
+        match &spec.mode {
+            ReadMode::Table => {
+                for (i, ((name, def), open)) in view.streams.iter().zip(&spec.streams).enumerate() {
+                    let mine = log.events.iter().filter(|e| e.stream == *name);
+                    let rows = replay(def, base(name), mine);
+                    if let Some(cursor) = &open.cursor {
+                        let at = def.at(cursor)?;
+                        let ty = &def.schema.fields[at].ty;
+                        let values = rows.iter().map(|s| &s.row[at]);
+                        let max = values.clone().filter(|c| **c != Cell::Null);
+                        view.bounds[i] = Some(CursorBounds {
+                            max: max.max_by(|a, b| a.order(b)).and_then(|c| cursor_value(c, ty)),
+                            unique: def.key == [cursor.clone()],
+                            has_nulls: values.into_iter().any(|c| *c == Cell::Null),
+                        });
+                    }
+                    view.tables.push(rows);
+                }
+            }
+            ReadMode::Resume { position, max_rows } => {
+                let from: Option<u64> = position.clone().map(parse).transpose()?;
+                let last = log.first + log.events.len() as u64;
+                let lost = from.filter(|f| *f < log.first && !self.faulty("skip_lost"));
+                if let Some(from) = lost {
+                    let why = format!("the log now starts at {}, after position {from}", log.first);
+                    return Err(Error::new(ErrorClass::PositionLost, why));
+                }
+                let start = from.unwrap_or(log.first);
+                let to = max_rows.map_or(last, |n| last.min(start + n));
+                let changes = view.streams.iter().map(|(name, _)| {
+                    // Without a position the tables as they were come first.
+                    let old = base(name).iter().filter(|_| from.is_none()).map(|s| {
+                        let (row, corrupt) = (s.row.clone(), s.corrupt);
+                        (0, Event { stream: name.clone(), row, deleted: false, corrupt })
+                    });
+                    let new = (log.first..).zip(&log.events);
+                    let new = new.filter(|(o, e)| (start..to).contains(o) && e.stream == *name);
+                    old.chain(new.map(|(o, e)| (o as i64 + 1, e.clone()))).collect()
+                });
+                view.changes = Some(changes.collect());
+                view.end = ReadEnd { position: Some(json!(to)), more: to < last };
+            }
         }
-        let to = max_rows.map_or(last, |n| last.min(from + n));
-        let events = (first..).zip(log.events).filter(|(o, _)| (from..to).contains(o)).collect();
-        let streams = spec.streams.iter().map(|s| s.stream.clone()).collect();
-        let end = ReadEnd { position: Some(json!(to)), more: to < last };
-        Ok(Box::new(View { streams, events, end }))
+        Ok(Box::new(view))
     }
     fn acknowledge(&self, position: &Value, _: &Cancel) -> Result<()> {
         let path = self.dir.join("log.json");
         let (mut log, upto): (Log, u64) = (load(&path)?, parse(position.clone())?);
         let done = upto.saturating_sub(log.first).min(log.events.len() as u64);
-        log.events.drain(..done as usize);
+        let events: Vec<_> = log.events.drain(..done as usize).collect();
+        for (name, def) in &log.tables {
+            let mine = events.iter().filter(|e| e.stream == *name);
+            let base = log.base.entry(name.clone()).or_default();
+            *base = replay(def, base, mine);
+        }
         log.first += done;
         store(&path, &log)
     }
 }
 
 impl Snapshot for View {
-    /// Deals events out in turn, so changes to one row end up in different lanes on purpose.
-    fn plan(&self, _: usize, spec: &ReadSpec) -> Result<StreamPlan> {
-        let n = spec.target_partitions.max(1);
-        let partitions = (0..n).map(|index| Partition { index, descriptor: json!(n) }).collect();
-        Ok(StreamPlan { schema: schema(), changes: true, key: vec!["id".into()], partitions })
+    fn bounds(&self, stream: usize) -> Option<CursorBounds> {
+        self.bounds[stream].clone()
+    }
+    /// Deals rows out in turn, so changes to one row end up in different lanes on purpose.
+    fn plan(&self, stream: usize, spec: &ReadSpec) -> Result<StreamPlan> {
+        let def = &self.streams[stream].1;
+        let columns = match &spec.columns {
+            Some(names) => names.iter().map(|n| def.at(n)).collect::<Result<Vec<_>>>()?,
+            None => (0..def.schema.fields.len()).collect(),
+        };
+        let fields = columns.iter().map(|&i| def.schema.fields[i].clone()).collect();
+        let of = spec.target_partitions.max(1);
+        let part = json!(Part { of, columns, window: spec.window.clone() });
+        let partitions =
+            (0..of).map(|index| Partition { index, descriptor: part.clone() }).collect();
+        Ok(StreamPlan {
+            schema: protocol::Schema { fields },
+            changes: self.changes.is_some(),
+            key: def.key.clone(),
+            partitions,
+        })
     }
     fn read(
         &self,
@@ -170,26 +333,86 @@ impl Snapshot for View {
         partition: &Partition,
         schema: SchemaRef,
         out: &mut LaneWriter,
-        _: &Cancel,
+        cancel: &Cancel,
     ) -> Result<()> {
-        let n: u64 = parse(partition.descriptor.clone())?;
-        let name = &self.streams[stream].name;
-        let mine = |o: &u64, e: &Event| o % n == u64::from(partition.index) && e.stream == *name;
+        let part: Part = parse(partition.descriptor.clone())?;
+        let (name, def) = &self.streams[stream];
+        if self.config.faulty("ignore_cancel") {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        // Looking at the table again, instead of at the view fixed by `open`.
+        let live: Option<Vec<Stored>> = if self.config.faulty("live_view") {
+            let log: Log = load(&self.config.dir.join("log.json"))?;
+            let base = log.base.get(name).map_or(&[][..], Vec::as_slice);
+            Some(replay(def, base, log.events.iter().filter(|e| e.stream == *name)))
+        } else {
+            None
+        };
+        let mut indexes = vec![partition.index];
+        if self.config.faulty("duplicate_partition") && partition.index == 1 {
+            indexes.push(0);
+        }
+        let mine = |i: usize| indexes.contains(&(i as u32 % part.of));
+        let project = |row: &Row| part.columns.iter().map(|&c| row[c].clone()).collect::<Row>();
         let mut rows = vec![];
-        for (offset, event) in self.events.iter().filter(|(o, e)| mine(o, e)) {
-            if event.corrupt {
-                out.reject(format!("event {offset}: value is not text"))?;
-            } else {
-                rows.push((*offset as i64, event));
+        if let Some(changes) = &self.changes {
+            for (i, (sequence, event)) in changes[stream].iter().enumerate() {
+                if !mine(i) {
+                    continue;
+                }
+                if event.corrupt {
+                    out.reject(format!("change {sequence}: a value does not fit its column"))?;
+                    continue;
+                }
+                let mut row = project(&event.row);
+                row.extend([Cell::Bool(event.deleted), Cell::Int(*sequence)]);
+                rows.push(row);
+            }
+        } else {
+            let window = match &part.window {
+                Some(w) => {
+                    let at = def.at(&w.cursor)?;
+                    let ty = &def.schema.fields[at].ty;
+                    let cell = |b: &Option<Bound>| {
+                        let edge =
+                            |b: &Bound| Ok::<_, Error>((bound_cell(&b.value, ty)?, b.inclusive));
+                        b.as_ref().map(edge).transpose()
+                    };
+                    Some((at, cell(&w.lower)?, cell(&w.upper)?, w.include_nulls))
+                }
+                None => None,
+            };
+            let current = live.as_ref().unwrap_or(&self.tables[stream]);
+            for (i, stored) in current.iter().enumerate() {
+                let inside = window.as_ref().is_none_or(|(at, lower, upper, nulls)| {
+                    let c = &stored.row[*at];
+                    if *c == Cell::Null {
+                        return *nulls;
+                    }
+                    lower.as_ref().is_none_or(|(v, eq)| c.order(v).is_gt() || (*eq && c == v))
+                        && upper
+                            .as_ref()
+                            .is_none_or(|(v, eq)| c.order(v).is_lt() || (*eq && c == v))
+                });
+                if !mine(i) || !inside {
+                    continue;
+                }
+                if stored.corrupt {
+                    out.reject(format!("row {i}: a value does not fit its column"))?;
+                    continue;
+                }
+                rows.push(project(&stored.row));
             }
         }
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(rows.iter().map(|r| Some(r.1.id)).collect::<Int64Array>()),
-            Arc::new(rows.iter().map(|r| r.1.value.clone()).collect::<StringArray>()),
-            Arc::new(rows.iter().map(|r| Some(r.1.value.is_none())).collect::<BooleanArray>()),
-            Arc::new(rows.iter().map(|r| Some(r.0)).collect::<Int64Array>()),
-        ];
-        out.send(&RecordBatch::try_new(schema, columns).expect("valid"))
+        if self.config.faulty("source_loses_row") && partition.index == 0 {
+            rows.pop();
+        }
+        let lane = convert::from_arrow(&schema)?;
+        for batch in rows.chunks(1000) {
+            cancel.check()?;
+            out.send(&to_batch(&lane, batch)?)?;
+        }
+        Ok(())
     }
     fn finish(&self) -> Result<ReadEnd> {
         Ok(self.end.clone())
@@ -204,14 +427,16 @@ struct Db {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Table {
     schema: Option<protocol::Schema>,
-    rows: BTreeMap<i64, Option<String>>,
-    /// Appended changes: (sequence, id, deleted).
-    history: Vec<(i64, i64, bool)>,
+    /// Rows of an appended history carry the deleted flag and sequence after the schema's columns.
+    history: bool,
+    rows: Vec<Row>,
+    /// Chunks of an unfinished replace, by run.
+    pending: Option<(String, Vec<Row>)>,
     receipts: Vec<CommitReceipt>,
 }
 
-type Row = (i64, i64, bool, Option<String>); // sequence, id, deleted, value
-type Staged = Arc<Mutex<HashMap<(u32, u32), Vec<Row>>>>; // by chunk and stream
+/// Staged rows by chunk, stream and partition, so that order within a lane is kept.
+type Staged = Arc<Mutex<BTreeMap<(u32, u32, u32), Vec<Row>>>>;
 
 struct Locked {
     config: Config,
@@ -223,8 +448,8 @@ struct Locked {
 }
 
 impl elver_sdk::Sink for Config {
-    fn check(&self, cancel: &Cancel) -> Result<()> {
-        Source::check(self, cancel)
+    fn check(&self, _: &Cancel) -> Result<()> {
+        self.login()
     }
     fn lock(
         &self,
@@ -233,9 +458,13 @@ impl elver_sdk::Sink for Config {
         run_id: &str,
         _: &Cancel,
     ) -> Result<Box<dyn Target>> {
+        self.login()?;
         let lock = File::create(self.dir.join("db.lock"))?;
-        lock.try_lock()
-            .map_err(|e| Error::new(ErrorClass::Transient, format!("database is locked: {e}")))?;
+        if !self.faulty("no_lock") {
+            lock.try_lock().map_err(|e| {
+                Error::new(ErrorClass::Transient, format!("database is locked: {e}"))
+            })?;
+        }
         Ok(Box::new(Locked {
             config: self.clone(),
             names: streams.iter().map(|s| s.name.clone()).collect(),
@@ -247,6 +476,86 @@ impl elver_sdk::Sink for Config {
     }
 }
 
+/// A value of a narrower column, as the wider one holds it.
+fn widen(cell: &Cell, from: &ColumnType, to: &ColumnType) -> Result<Cell> {
+    let scale = |t: &ColumnType| match t {
+        ColumnType::Decimal { scale, .. } => *scale as u32,
+        _ => 0,
+    };
+    let number = |v: &str| v.parse::<i128>().map_err(|e| Error::fatal(e.to_string()));
+    Ok(match (cell, to) {
+        (Cell::Decimal(v), ColumnType::Decimal { .. }) => {
+            Cell::decimal(number(v)? * 10i128.pow(scale(to) - scale(from)))
+        }
+        (Cell::Int(v), ColumnType::NumericText) => Cell::text(v.to_string()),
+        (Cell::Decimal(v), ColumnType::NumericText) => {
+            let value = CursorValue::Decimal(String::new());
+            match cursor_value(&Cell::Decimal(v.clone()), from).unwrap_or(value) {
+                CursorValue::Decimal(text) => Cell::Text(text),
+                _ => return Err(Error::fatal("not a decimal")),
+            }
+        }
+        _ => cell.clone(),
+    })
+}
+
+impl Table {
+    /// Applies the schema changes, rewriting the rows already there.
+    fn alter(&mut self, load: &StreamLoad) -> Result<protocol::Schema> {
+        let Some(old) = self.schema.clone() else {
+            return Ok(load.schema.clone());
+        };
+        let mut new = old.clone();
+        for change in &load.alter {
+            match change {
+                SchemaChange::AddColumn { field } => new.fields.push(field.clone()),
+                SchemaChange::Widen { column, to } => {
+                    new.fields.iter_mut().filter(|f| f.name == *column).for_each(|f| {
+                        f.ty = to.clone();
+                    });
+                }
+                SchemaChange::AllowNull { column } => {
+                    new.fields.iter_mut().filter(|f| f.name == *column).for_each(|f| {
+                        f.nullable = true;
+                    });
+                }
+            }
+        }
+        let pending = self.pending.iter_mut().flat_map(|p| &mut p.1);
+        for row in self.rows.iter_mut().chain(pending) {
+            let extra = row.split_off(old.fields.len());
+            for (i, field) in new.fields.iter().enumerate() {
+                match old.fields.get(i) {
+                    Some(was) => row[i] = widen(&row[i], &was.ty, &field.ty)?,
+                    None => row.push(Cell::Null),
+                }
+            }
+            row.extend(extra);
+        }
+        Ok(new)
+    }
+}
+
+/// Staged rows, rearranged into the target's columns.
+fn conform(rows: Vec<Row>, load: &StreamLoad, target: &protocol::Schema) -> Result<Vec<Row>> {
+    let from = &load.schema.fields;
+    let sources: Vec<_> =
+        target.fields.iter().map(|f| from.iter().position(|s| s.name == f.name)).collect();
+    rows.into_iter()
+        .map(|row| {
+            let mut out = Vec::with_capacity(row.len());
+            for (field, source) in target.fields.iter().zip(&sources) {
+                out.push(match source {
+                    Some(i) => widen(&row[*i], &from[*i].ty, &field.ty)?,
+                    None => Cell::Null,
+                });
+            }
+            out.extend_from_slice(&row[from.len()..]);
+            Ok(out)
+        })
+        .collect()
+}
+
 impl Locked {
     fn load(&self) -> Result<Db> {
         load(&self.config.dir.join("db.json"))
@@ -255,46 +564,115 @@ impl Locked {
         let mut db = self.load()?;
         Ok(self.names.iter().map(|n| f(db.tables.remove(n).unwrap_or_default())).collect())
     }
+    fn stored(&self, mut receipt: CommitReceipt) -> CommitReceipt {
+        if self.config.faulty("wrong_count") {
+            receipt.rows += 1;
+        }
+        receipt
+    }
+
+    fn merge(&self, table: &mut Table, load: &StreamLoad, mut rows: Vec<Row>) -> Result<()> {
+        let schema = table.schema.clone().unwrap_or_default();
+        let def = Def { schema, key: load.key.clone() };
+        let width = def.schema.fields.len();
+        if load.changes {
+            if !self.config.faulty("ignore_sequence") {
+                rows.sort_by_key(|r| r[width + 1].clone());
+            }
+        } else if let Some(cursor) = &load.dedup_cursor {
+            let at = def.at(cursor)?;
+            rows.sort_by(|a, b| a[at].order(&b[at]));
+        }
+        // By key, the last row or delete wins.
+        let mut latest = BTreeMap::new();
+        for mut row in rows {
+            let extra = row.split_off(width);
+            let key = def.key_of(&row);
+            if key.contains(&Cell::Null) {
+                return Err(Error::new(ErrorClass::BadData, "cannot merge a row with a null key"));
+            }
+            let deleted = extra.first() == Some(&Cell::Bool(true));
+            latest.insert(key, (!deleted).then_some(row));
+        }
+        table.rows.retain(|r| !latest.contains_key(&def.key_of(r)));
+        table.rows.extend(latest.into_values().flatten());
+        Ok(())
+    }
 }
 
 impl Target for Locked {
     fn status(&self) -> Result<Vec<TargetStatus>> {
-        self.each(|mut t| TargetStatus { schema: t.schema, last_commit: t.receipts.pop() })
+        self.each(|mut t| TargetStatus {
+            schema: t.schema,
+            last_commit: t.receipts.pop().map(|r| self.stored(r)),
+        })
     }
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
         let wanted = |r: &CommitReceipt| r.run_id == run_id && r.chunk == chunk;
-        self.each(|t| t.receipts.into_iter().find(wanted))
+        self.each(|t| t.receipts.into_iter().find(wanted).map(|r| self.stored(r)))
     }
     fn prepare(&self, streams: &[StreamLoad], _: &[SchemaRef]) -> Result<()> {
         *self.loads.lock().unwrap() = streams.to_vec();
         Ok(())
     }
     fn writer(&self, slot: Slot, _: &Cancel) -> Result<Box<dyn StageWriter>> {
-        Ok(Box::new(Writer { slot, staged: self.staged.clone(), rows: vec![] }))
+        let load = self.loads.lock().unwrap()[slot.stream as usize].clone();
+        let schema = load.lane_schema()?;
+        Ok(Box::new(Writer { slot, schema, staged: self.staged.clone(), rows: vec![] }))
     }
     fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
         let (mut db, receipts) = (self.load()?, spec.receipts(&self.run_id));
         let (mut staged, loads) = (self.staged.lock().unwrap(), self.loads.lock().unwrap());
         for (i, name) in self.names.iter().enumerate() {
-            let mut rows = staged.remove(&(spec.chunk, i as u32)).unwrap_or_default();
+            let key = (spec.chunk, i as u32);
+            let lanes: Vec<_> = staged
+                .range((key.0, key.1, 0)..=(key.0, key.1, u32::MAX))
+                .map(|(k, _)| *k)
+                .collect();
+            let mut rows: Vec<Row> =
+                lanes.iter().filter_map(|k| staged.remove(k)).flatten().collect();
             if rows.len() as u64 != spec.streams[i].staged_rows {
                 return Err(Error::fatal("staging lost rows"));
             }
+            if self.config.faulty("lose_row") {
+                rows.pop();
+            }
+            let load = &loads[i];
             let table = db.tables.entry(name.clone()).or_default();
-            table.schema = Some(loads[i].schema.clone());
-            rows.sort();
-            for (sequence, id, deleted, value) in rows {
-                match (loads[i].mode, deleted) {
-                    (WriteMode::Append, _) => table.history.push((sequence, id, deleted)),
-                    (_, true) => drop(table.rows.remove(&id)),
-                    (_, false) => drop(table.rows.insert(id, value)),
+            let schema = table.alter(load)?;
+            let rows = conform(rows, load, &schema)?;
+            table.schema = Some(schema);
+            match load.mode {
+                WriteMode::Merge => self.merge(table, load, rows)?,
+                WriteMode::Append => {
+                    table.history |= load.changes;
+                    table.rows.extend(rows);
+                }
+                WriteMode::Replace => {
+                    let earlier = table.pending.take().filter(|p| p.0 == self.run_id);
+                    let mut all =
+                        earlier.map(|p| p.1).filter(|_| spec.chunk > 0).unwrap_or_default();
+                    all.extend(rows);
+                    if spec.last {
+                        (table.rows, table.history) = (all, false);
+                    } else {
+                        table.pending = Some((self.run_id.clone(), all));
+                    }
                 }
             }
+        }
+        let path = self.config.dir.join("db.json");
+        if self.config.faulty("non_atomic") {
+            // Data first, receipts a moment later: the mistake this connector must be caught at.
+            store(&path, &db)?;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        for (i, name) in self.names.iter().enumerate() {
             if i == 0 || !self.config.faulty("partial_receipts") {
-                table.receipts.push(receipts[i].clone());
+                db.tables.entry(name.clone()).or_default().receipts.push(receipts[i].clone());
             }
         }
-        store(&self.config.dir.join("db.json"), &db)?;
+        store(&path, &db)?;
         if self.config.faulty("exit_after_commit") {
             std::process::abort();
         }
@@ -307,25 +685,20 @@ impl Target for Locked {
 
 struct Writer {
     slot: Slot,
+    schema: protocol::Schema,
     staged: Staged,
     rows: Vec<Row>,
 }
 
 impl StageWriter for Writer {
-    fn write(&mut self, b: RecordBatch) -> Result<()> {
-        let ids = b.column(0).as_primitive::<Int64Type>();
-        let values = b.column(1).as_string::<i32>();
-        let (deleted, seq) = (b.column(2).as_boolean(), b.column(3).as_primitive::<Int64Type>());
-        self.rows.extend((0..b.num_rows()).map(|i| {
-            let value = values.is_valid(i).then(|| values.value(i).to_string());
-            (seq.value(i), ids.value(i), deleted.value(i), value)
-        }));
+    fn write(&mut self, batch: RecordBatch) -> Result<()> {
+        self.rows.extend(from_batch(&self.schema, &batch));
         Ok(())
     }
     fn finish(self: Box<Self>) -> Result<u64> {
         let n = self.rows.len() as u64;
-        let key = (self.slot.chunk, self.slot.stream);
-        self.staged.lock().unwrap().entry(key).or_default().extend(self.rows);
+        let key = (self.slot.chunk, self.slot.stream, self.slot.partition);
+        self.staged.lock().unwrap().insert(key, self.rows);
         Ok(n)
     }
 }

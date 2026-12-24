@@ -1,5 +1,10 @@
-//! A minimal, strict load driver used to test connectors. The real runner adds retries, chunking
-//! and persistent state on top of the same sequence.
+//! Testing connectors from the outside: the [`conformance`] suite that judges them, and [`Load`],
+//! a minimal, strict load driver. The real runner adds retries, chunking and persistent state on
+//! top of the same sequence.
+
+pub mod conformance;
+pub mod data;
+pub mod peer;
 
 use elver_protocol::{client::Client, *};
 use serde_json::{json, Value};

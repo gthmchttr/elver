@@ -22,12 +22,29 @@ fn streams(names: &[&str]) -> Vec<StreamId> {
     names.iter().map(|n| StreamId { namespace: None, name: n.to_string() }).collect()
 }
 fn write_log(dir: &Path, events: &[(&str, i64, Option<&str>)]) {
+    let text = |v: &str| json!({"Text": v});
+    let column = |name, kind| json!({"name": name, "type": {"kind": kind}, "nullable": true});
+    let table = json!({
+        "schema": {"fields": [column("id", "int64"), column("value", "text")]},
+        "key": ["id"],
+    });
     let events: Vec<_> = events
         .iter()
-        .map(|(s, id, v)| json!({"stream": s, "id": id, "value": v, "corrupt": *v == Some("BAD")}))
+        .map(|(s, id, v)| {
+            let value = v.map_or(json!("Null"), text);
+            let row = json!([{"Int": id}, value]);
+            json!({"stream": s, "row": row, "deleted": v.is_none(), "corrupt": *v == Some("BAD")})
+        })
         .collect();
-    std::fs::write(dir.join("log.json"), json!({"first": 0, "events": events}).to_string())
-        .unwrap();
+    let tables = json!({"users": table, "orders": table});
+    let log = json!({"first": 0, "tables": tables, "base": {}, "events": events});
+    std::fs::write(dir.join("log.json"), log.to_string()).unwrap();
+}
+/// `{id: value}` of a two-column table in the ledger's database.
+fn rows(db: &Value, table: &str) -> Value {
+    let rows = db["tables"][table]["rows"].as_array().unwrap();
+    let pair = |r: &Value| (r[0]["Int"].to_string(), r[1]["Text"].clone());
+    Value::Object(rows.iter().map(pair).collect())
 }
 fn read(dir: &Path, file: &str) -> Value {
     serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap()
@@ -79,8 +96,8 @@ const EVENTS: &[(&str, i64, Option<&str>)] = &[
 
 fn assert_final(dir: &Path) {
     let db = read(dir, "db.json");
-    assert_eq!(db["tables"]["users"]["rows"], json!({"1": "anna", "3": "cleo"}));
-    assert_eq!(db["tables"]["orders"]["rows"], json!({"7": "paid", "8": "new"}));
+    assert_eq!(rows(&db, "users"), json!({"1": "anna", "3": "cleo"}));
+    assert_eq!(rows(&db, "orders"), json!({"7": "paid", "8": "new"}));
 }
 
 /// Changes to one row are spread over three lanes, so this also proves the sequence decides.
@@ -96,7 +113,8 @@ fn changes_and_deletes_apply_in_order_whatever_the_commit_size() {
         }
         assert_eq!(rounds, (EVENTS.len() as u64).div_ceil(size), "commit size {size}");
         assert_final(dir.path());
-        assert_eq!(read(dir.path(), "log.json"), json!({"first": 10, "events": []}), "released");
+        let log = read(dir.path(), "log.json");
+        assert_eq!((&log["first"], &log["events"]), (&json!(10), &json!([])), "released");
     }
 }
 
@@ -105,8 +123,14 @@ fn appending_changes_keeps_the_full_history() {
     let dir = tempfile::tempdir().unwrap();
     write_log(dir.path(), EVENTS);
     Run { mode: WriteMode::Append, ..merge(dir.path(), &["orders"]) }.go("a").unwrap();
-    let history = &read(dir.path(), "db.json")["tables"]["orders"]["history"];
-    assert_eq!(*history, json!([[1, 7, false], [4, 7, false], [6, 8, false]]));
+    let db = read(dir.path(), "db.json");
+    let history = db["tables"]["orders"]["rows"].as_array().unwrap();
+    let brief: Vec<_> = history
+        .iter()
+        .map(|r| (r[3]["Int"].as_i64(), r[0]["Int"].as_i64(), r[2]["Bool"].as_bool()))
+        .collect();
+    let change = |seq, id| (Some(seq), Some(id), Some(false));
+    assert_eq!(brief, [change(2, 7), change(5, 7), change(7, 8)]);
 }
 
 /// Data landed, but the source was never told. The next run must release it and lose nothing.
@@ -128,10 +152,20 @@ fn crash_between_commit_and_acknowledge_is_repaired() {
 #[test]
 fn a_trimmed_log_is_reported_not_skipped() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("log.json"), r#"{"first": 5, "events": []}"#).unwrap();
-    let e = merge(dir.path(), &["users"]).go("a").unwrap_err();
+    write_log(dir.path(), EVENTS);
+    Run { max_rows: Some(2), ..merge(dir.path(), &["users"]) }.go("a").unwrap();
+    let before = std::fs::read(dir.path().join("db.json")).unwrap();
+    std::fs::write(
+        dir.path().join("log.json"),
+        r#"{"first": 5, "tables": {}, "base": {}, "events": []}"#,
+    )
+    .unwrap();
+    let mut log = read(dir.path(), "log.json");
+    log["tables"]["users"] = json!({"schema": {"fields": []}, "key": []});
+    std::fs::write(dir.path().join("log.json"), log.to_string()).unwrap();
+    let e = merge(dir.path(), &["users"]).go("b").unwrap_err();
     assert_eq!(e.class, ErrorClass::PositionLost, "{e}");
-    assert!(!dir.path().join("db.json").exists());
+    assert_eq!(std::fs::read(dir.path().join("db.json")).unwrap(), before);
 }
 
 #[test]
@@ -154,7 +188,7 @@ fn bad_rows_fail_unless_allowed_and_are_then_reported() {
     assert!(!dir.path().join("db.json").exists(), "nothing was loaded");
     let done = Run { max_rejected: 1, ..merge(dir.path(), &["users"]) }.go("b").unwrap();
     assert_eq!((done.receipts[0].rows, done.rejected.count), (1, 1));
-    assert_eq!(done.rejected.samples, ["event 1: value is not text"]);
+    assert_eq!(done.rejected.samples, ["change 2: a value does not fit its column"]);
 }
 
 /// A position that moved past unread rows would lose them for good.
