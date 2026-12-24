@@ -242,7 +242,7 @@ macro_rules! ensure {
 }
 pub(crate) use ensure;
 
-/// Processes started by a check that are still alive.
+/// Processes started by a check that are still alive. Only Linux can tell; elsewhere none are found.
 fn survivors(mark: &str) -> Vec<u32> {
     let Ok(all) = std::fs::read_dir("/proc") else { return vec![] };
     let wanted = format!("{MARK}={mark}");

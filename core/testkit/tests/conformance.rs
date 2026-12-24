@@ -217,6 +217,7 @@ fn ignoring_cancel_is_caught() {
 fn writing_to_stdout_is_caught() {
     caught_by("chatty", "only protocol on stdout, exits with its runner");
 }
+#[cfg(target_os = "linux")]
 #[test]
 fn leaving_a_process_behind_is_caught() {
     caught_by("orphan", "discover lists tables");

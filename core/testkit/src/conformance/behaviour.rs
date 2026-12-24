@@ -45,8 +45,11 @@ fn cancel_and_time(conn: &Conn, waiting: client::InFlight) -> Result<()> {
 
 /// A zombie is finished; only its parent has not collected it yet.
 fn running(pid: u32) -> bool {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    stat.rsplit_once(") ").is_some_and(|(_, rest)| !rest.starts_with('Z'))
+    // `ps` rather than /proc, which macOS does not have. A zombie has exited.
+    let pid = pid.to_string();
+    let ps = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid]).output();
+    let stat = ps.expect("ps is needed to watch processes").stdout;
+    !stat.is_empty() && !stat.starts_with(b"Z")
 }
 
 fn cancel_source(ctx: &Ctx) -> CheckResult {
