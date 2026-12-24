@@ -16,4 +16,4 @@ pub use settings::{Setting, SettingKind};
 pub use types::{lane_schema, ColumnType, Field, Schema, SchemaChange, DELETED, SEQUENCE};
 
 /// Version spoken by this crate. See [`Version::negotiate`].
-pub const PROTOCOL: Version = Version { major: 0, minor: 2 };
+pub const PROTOCOL: Version = Version { major: 0, minor: 0 };
