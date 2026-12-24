@@ -23,6 +23,8 @@ struct Switches {
     /// Report a failed commit, after really doing it or not.
     commit: Option<bool>,
     rollback_fails: bool,
+    /// Says that a stage has this many rows.
+    staged: Option<u64>,
     locked: Vec<String>,
 }
 
@@ -156,6 +158,9 @@ impl Dialect for Sqlite {
         let (names, from, to) = (names.join(", "), t.sql(), rebuilt.sql());
         self.execute(&format!("INSERT INTO {to} ({names}) SELECT {names} FROM {from}"), &[])?;
         self.swap(&rebuilt, t)
+    }
+    fn staged(&mut self, _: &Stage) -> Result<Option<u64>> {
+        Ok(self.switches.lock().unwrap().staged)
     }
     fn direct(&self, _: &StreamLoad) -> bool {
         self.switches.lock().unwrap().direct
@@ -849,6 +854,26 @@ fn a_wrong_count_or_a_second_commit_is_refused() {
         let before = db.everything();
         assert_eq!(db.load("r1", &l, &[json!([1, "a"])]).unwrap_err().class, ErrorClass::BadData);
         assert_eq!(db.everything(), before);
+    }
+}
+
+#[test]
+fn a_reported_count_must_match_and_never_stands_for_the_keys_of_a_merge() {
+    let rows = [json!([1, "a"]), json!([2, "b"])];
+    for mode in [WriteMode::Append, WriteMode::Replace, WriteMode::Merge] {
+        let db = Db::new();
+        db.set(|s| s.staged = Some(3));
+        let done = db.load("wrong", &simple(mode), &rows);
+        if mode == WriteMode::Merge {
+            done.unwrap();
+            continue;
+        }
+        let e = done.unwrap_err();
+        assert!(e.message.contains("2 rows expected, 3 staged"), "{e}");
+        assert!(!db.everything().iter().any(|t| t.starts_with("t")));
+        db.set(|s| s.staged = Some(2));
+        db.load("right", &simple(mode), &rows).unwrap();
+        assert_eq!(db.table("t"), ["1 a", "2 b"]);
     }
 }
 

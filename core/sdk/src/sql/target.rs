@@ -414,6 +414,12 @@ impl<D: Dialect> Inner<D> {
     }
 
     fn check_staged(&mut self, stage: &Stage, load: &StreamLoad, rows: u64) -> Result<()> {
+        // A merge also needs to know about its keys.
+        if load.mode != WriteMode::Merge {
+            if let Some(staged) = self.db.staged(stage)? {
+                return same_count(staged, rows);
+            }
+        }
         // `count(column)` leaves out nulls, so one scan answers both questions. The writers refused
         // nulls already, but a database may store other values as null: SQLite does that to NaN.
         let mut columns = vec!["count(*)".to_string()];
