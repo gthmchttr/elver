@@ -218,20 +218,15 @@ impl Store {
     pub(crate) fn prune(&mut self, pipeline: &str) -> Result<()> {
         let old = "(SELECT id FROM runs WHERE pipeline = ?1 \
                    ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET ?2)";
-        // Kept if a clock jumped, too: what counts is the order they were written in.
-        let newest = |status: &str| {
-            format!(
-                "(SELECT max(rowid) FROM commits WHERE pipeline = ?1 AND status {status} \
-                 GROUP BY target)"
-            )
-        };
-        let (landed, last) = (newest("= 'committed'"), newest("!= 'not_committed'"));
+        // By the order they were written in, since clocks may jump.
+        let newest = "(SELECT max(rowid) FROM commits WHERE pipeline = ?1 AND \
+                      status = 'committed' GROUP BY target)";
         let mut run = || {
             let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 &format!(
                     "DELETE FROM commits WHERE pipeline = ?1 AND status != 'pending' \
-                     AND run_id IN {old} AND rowid NOT IN {landed} AND rowid NOT IN {last}"
+                     AND run_id IN {old} AND rowid NOT IN {newest}"
                 ),
                 params![pipeline, RUNS],
             )?;
@@ -550,10 +545,13 @@ mod tests {
         commit("p", "older", "once", true, Some(true));
         commit("p", "part", "unfinished", false, Some(true));
         commit("p", "doubt", "lost", true, None);
+        commit("p", "after", "lost", true, Some(true));
         commit("p", "undone", "often", true, Some(false));
         commit("q", "other", "often", true, Some(true));
         (0..RUNS).for_each(|n| commit("p", &format!("r{n}"), "often", true, Some(true)));
-        for (run, pipeline) in ["old", "older", "part", "doubt", "undone"].map(|r| (r, "p")) {
+        for (run, pipeline) in
+            ["old", "older", "part", "doubt", "after", "undone"].map(|r| (r, "p"))
+        {
             store.start_run(run, pipeline).unwrap();
         }
         store.start_run("other", "q").unwrap();
@@ -565,13 +563,13 @@ mod tests {
         let runs = store.runs("p", 9999).unwrap();
         assert_eq!((runs.len(), runs.last().unwrap().id.as_str()), (RUNS as usize, "r0"));
         assert_eq!(store.runs("q", 9).unwrap().len(), 1);
-        assert_eq!(store.latest_commits("p").unwrap().len(), 3);
+        assert_eq!(store.latest_commits("p").unwrap().len(), 4);
         assert!(store.loaded_before("p", "once").unwrap());
         assert_eq!(store.unfinished("p", "unfinished").unwrap().as_deref(), Some("part"));
         assert_eq!(store.pending("p").unwrap()[0].0, "doubt");
         let all: u32 =
             store.db.query_row("SELECT count(*) FROM commits", [], |r| r.get(0)).unwrap();
-        assert_eq!(all, RUNS + 4);
+        assert_eq!(all, RUNS + 5);
     }
 
     #[test]

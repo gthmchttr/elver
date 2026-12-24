@@ -261,3 +261,18 @@ impl Pair {
         // Dropping a connector kills its process.
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_starts_after_a_kill() {
+        let cancel = Cancel::default();
+        let client = cancel.start(Command::new("cat")).unwrap();
+        cancel.kill();
+        assert!(!client.process().lock().unwrap().wait().unwrap().success());
+        let e = cancel.start(Command::new("cat")).err().unwrap();
+        assert_eq!(e.class, ErrorClass::Cancelled);
+    }
+}

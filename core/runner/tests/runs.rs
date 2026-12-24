@@ -614,3 +614,17 @@ fn kill_ends_stuck_connectors_at_once_and_lets_no_others_start() {
     });
     assert!(target(d.path()).is_empty());
 }
+
+/// Whoever writes gets a broken lane, which must not hide what really happened.
+#[test]
+fn the_side_that_failed_is_the_one_that_is_reported() {
+    let d = dir();
+    // More than fits into any buffer, so the source is still writing.
+    let big = |i| (i, Some(i), "x".repeat(20_000));
+    set_source(d.path(), &(0..600).map(big).collect::<Vec<_>>());
+    fault(d.path(), "write_error", 1);
+    let mut p = table(d.path(), None, None);
+    p.source.settings["slow"] = 5.into();
+    let f = bad(d.path(), &p);
+    assert!(f.what.contains("sink table: injected write_error"), "{f}");
+}
