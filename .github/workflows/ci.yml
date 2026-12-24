@@ -50,7 +50,7 @@ jobs:
         with: { workspaces: core }
       - run: cargo test --locked
       - name: Repeat crash tests to catch races
-        run: for i in $(seq 25); do cargo test --locked -q -p elver-testkit --test faults || exit 1; done
+        run: for i in $(seq 25); do cargo test --locked -q -p elver-testkit --test faults --test scenarios || exit 1; done
 
   dependencies:
     runs-on: ubuntu-latest

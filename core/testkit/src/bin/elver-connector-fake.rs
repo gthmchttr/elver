@@ -30,6 +30,8 @@ enum Fault {
     WriteLoseRow,
     ExitBeforeCommit,
     ExitAfterCommit,
+    PanicAfterCommit,
+    WrongReceipt,
 }
 
 struct Fake;
@@ -41,12 +43,28 @@ impl Connector for Fake {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
-    fn source_caps(&self) -> Option<SourceCaps> {
-        Some(SourceCaps::default())
-    }
-    fn sink_caps(&self) -> Option<SinkCaps> {
-        let modes = vec![WriteMode::Append, WriteMode::Replace];
-        Some(SinkCaps { modes, max_writers: None, chunked: false })
+    fn capabilities(&self) -> Capabilities {
+        let fault = || Setting::optional("fault", SettingKind::Text, "Where to fail");
+        let caps = Capabilities {
+            source_settings: vec![
+                Setting::required("rows", SettingKind::Int, "How many rows to generate"),
+                Setting::optional("batch", SettingKind::Int, "Rows per batch").default(1000),
+                fault(),
+            ],
+            sink_settings: vec![
+                Setting::required("dir", SettingKind::Text, "Where to keep the totals"),
+                fault(),
+            ],
+            ..Capabilities::default()
+        };
+        caps.limit(Feature::Cursor, "generated rows never change")
+            .limit(Feature::Resume, "generated rows never change")
+            .limit(Feature::ReadTogether, "there is only one stream")
+            .limit(Feature::Merge, "only totals are kept")
+            .limit(Feature::Deletes, "only totals are kept")
+            .limit(Feature::Alter, "only totals are kept")
+            .limit(Feature::Chunks, "only totals are kept")
+            .limit(Feature::CommitTogether, "each target is its own file")
     }
     fn source(&self, config: Value) -> Result<Box<dyn Source>> {
         let config: SourceConfig = parse(config)?;
@@ -82,7 +100,7 @@ impl Source for SourceConfig {
             est_bytes: None,
         }])
     }
-    fn open(&self, _: &StreamId, _: Option<&str>, _: &Cancel) -> Result<Box<dyn Snapshot>> {
+    fn open(&self, _: &OpenSpec, _: &Cancel) -> Result<Box<dyn Snapshot>> {
         Ok(Box::new(self.clone()))
     }
 }
@@ -93,19 +111,18 @@ fn schema() -> protocol::Schema {
 }
 
 impl Snapshot for SourceConfig {
-    fn bounds(&self) -> Option<CursorBounds> {
-        None
-    }
-    fn plan(&self, spec: &ReadSpec) -> Result<(protocol::Schema, Vec<Partition>)> {
+    fn plan(&self, _: usize, spec: &ReadSpec) -> Result<StreamPlan> {
         let n = i64::from(spec.target_partitions.max(1));
         let part = |i| Partition {
             index: i as u32,
             descriptor: json!([self.rows * i / n, self.rows * (i + 1) / n]),
         };
-        Ok((schema(), (0..n).map(part).collect()))
+        let partitions = (0..n).map(part).collect();
+        Ok(StreamPlan { schema: schema(), changes: false, key: vec!["id".into()], partitions })
     }
     fn read(
         &self,
+        _: usize,
         p: &Partition,
         schema: SchemaRef,
         out: &mut LaneWriter,
@@ -169,10 +186,11 @@ impl elver_sdk::Sink for SinkConfig {
     fn lock(
         &self,
         _: &str,
-        stream: &StreamId,
+        streams: &[StreamId],
         run_id: &str,
         _: &Cancel,
     ) -> Result<Box<dyn Target>> {
+        let stream = &streams[0];
         let lock = File::create(self.dir.join(format!("{}.lock", stream.name)))?;
         lock.try_lock()
             .map_err(|e| Error::new(ErrorClass::Transient, format!("target is locked: {e}")))?;
@@ -198,27 +216,28 @@ impl FakeTarget {
 }
 
 impl Target for FakeTarget {
-    fn status(&self) -> Result<TargetStatus> {
+    fn status(&self) -> Result<Vec<TargetStatus>> {
         let schema = self.path.exists().then(schema);
-        Ok(TargetStatus { schema, last_commit: self.load()?.receipts.pop() })
+        Ok(vec![TargetStatus { schema, last_commit: self.load()?.receipts.pop() }])
     }
-    fn lookup(&self, run_id: &str, chunk: u32) -> Result<Option<CommitReceipt>> {
+    fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
         let mut receipts = self.load()?.receipts.into_iter();
-        Ok(receipts.find(|r| r.run_id == run_id && r.chunk == chunk))
+        Ok(vec![receipts.find(|r| r.run_id == run_id && r.chunk == chunk)])
     }
-    fn prepare(&self, spec: &LoadSpec, _: SchemaRef) -> Result<()> {
-        *self.mode.lock().unwrap() = Some(spec.mode);
+    fn prepare(&self, streams: &[StreamLoad], _: &[SchemaRef]) -> Result<()> {
+        *self.mode.lock().unwrap() = Some(streams[0].mode);
         Ok(())
     }
     fn writer(&self, slot: Slot, _: &Cancel) -> Result<Box<dyn StageWriter>> {
         let staged = self.staged.clone();
         Ok(Box::new(Writer { slot, staged, fault: self.config.fault, rows: 0, sum: 0 }))
     }
-    fn commit(&self, spec: &CommitSpec) -> Result<CommitReceipt> {
+    fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
         let staged = self.staged.lock().unwrap();
         let rows: u64 = staged.values().map(|s| s.0).sum();
-        if rows != spec.staged_rows {
-            return Err(Error::fatal(format!("staging holds {rows}, not {}", spec.staged_rows)));
+        let expected = spec.streams[0].staged_rows;
+        if rows != expected {
+            return Err(Error::fatal(format!("staging holds {rows}, not {expected}")));
         }
         let mut table = self.load()?;
         if *self.mode.lock().unwrap() == Some(WriteMode::Replace) {
@@ -226,14 +245,8 @@ impl Target for FakeTarget {
         }
         table.rows += rows;
         table.sum += staged.values().map(|s| s.1).sum::<i64>();
-        let receipt = CommitReceipt {
-            run_id: self.run_id.clone(),
-            chunk: spec.chunk,
-            last: spec.last,
-            rows,
-            state: spec.state.clone(),
-        };
-        table.receipts.push(receipt.clone());
+        let mut receipts = spec.receipts(&self.run_id);
+        table.receipts.extend(receipts.clone());
 
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec(&table).expect("serializable"))?;
@@ -246,7 +259,11 @@ impl Target for FakeTarget {
         if self.config.fault == Some(Fault::ExitAfterCommit) {
             std::process::abort();
         }
-        Ok(receipt)
+        assert!(self.config.fault != Some(Fault::PanicAfterCommit), "injected commit panic");
+        if self.config.fault == Some(Fault::WrongReceipt) {
+            receipts[0].rows += 1;
+        }
+        Ok(receipts)
     }
     fn abort(&self) {
         self.staged.lock().unwrap().clear();

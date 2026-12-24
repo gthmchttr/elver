@@ -68,8 +68,7 @@ impl Client {
                 name: program.clone(),
                 version: String::new(),
                 protocol: PROTOCOL,
-                source: None,
-                sink: None,
+                capabilities: Capabilities::default(),
             },
         };
         let hello = client.send(Request::Hello { protocol: PROTOCOL })?;
