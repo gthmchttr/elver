@@ -125,6 +125,8 @@ New nullable columns, dropped columns and new partitions are followed.
 - Generated columns are not in the log before version 18, and virtual ones never are. Leave them out with a list of columns.
 - Changes are kept in `TMPDIR` while a run reads them. Use `max_rows` to bound that; one transaction is never split.
 - Rows inserted under a savepoint into a table that is attached as a partition in the same transaction are not noticed.
+- From version 16 on, a standby works too. Make the publication on the primary and name it, and turn on `hot_standby_feedback`. Reading goes on after the standby takes over.
+- The first run waits for transactions that are open when it starts.
 - Unlogged and foreign tables, and parents of plain inheritance, cannot be followed.
 
 ## Sink

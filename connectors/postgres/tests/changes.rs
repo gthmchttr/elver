@@ -513,6 +513,36 @@ fn tables_that_cannot_be_followed_are_refused_before_anything_is_made() {
     copy.check("a publication of all tables");
 }
 
+/// Whether the log has a computed column depends on the version and on the publication.
+#[test]
+fn computed_columns_are_followed_or_refused() {
+    let db = Database::new();
+    let version: u32 = db.value("SHOW server_version_num").unwrap().parse().unwrap();
+    db.run(
+        "CREATE TABLE t (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2) STORED); \
+         INSERT INTO t VALUES (1, 1); CREATE PUBLICATION mine FOR TABLE t",
+    );
+    let refused = |copy: &mut Follower| {
+        let e = copy.read(None).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{e}");
+        assert!(e.message.contains("computed by Postgres"), "{e}");
+    };
+    let mut copy = Follower::new(&db, "t");
+    if version >= 180_000 {
+        copy.read(None).unwrap();
+        db.run("INSERT INTO t VALUES (2, 5); UPDATE t SET a = 7 WHERE id = 1");
+        assert_eq!(copy.read(None).unwrap().len(), 2);
+        copy.check("computed values");
+        db.run("CREATE TABLE v (id int PRIMARY KEY, a int GENERATED ALWAYS AS (id * 2) VIRTUAL)");
+        refused(&mut Follower::new(&db, "v"));
+    } else {
+        refused(&mut copy);
+    }
+    let mut config = db.settings();
+    config["publication"] = json!("mine");
+    refused(&mut Follower::with(config, "t"));
+}
+
 #[test]
 fn missing_rights_are_explained() {
     let db = Database::new();
