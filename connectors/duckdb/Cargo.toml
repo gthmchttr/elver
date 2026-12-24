@@ -17,6 +17,7 @@ unsafe_code = "forbid"
 # from source; build.rs links the official one.
 duckdb = { version = "=1.20001.0", default-features = false, features = ["appender-arrow"] }
 elver-sdk = { path = "../../core/sdk" }
+serde = "1"
 serde_json = "1"
 
 [build-dependencies]

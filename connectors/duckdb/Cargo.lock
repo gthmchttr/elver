@@ -417,6 +417,7 @@ dependencies = [
  "duckdb",
  "elver-sdk",
  "elver-testkit",
+ "serde",
  "serde_json",
  "sha2",
 ]

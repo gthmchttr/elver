@@ -70,8 +70,7 @@ fn main() {
     }
     shim += "__attribute__((constructor)) static void elver_register_extensions(void) {\n";
     for name in EXTENSIONS {
-        shim +=
-            &format!("  duckdb_register_static_extension(duckdb_extension_{name}_describe);\n");
+        shim += &format!("  duckdb_register_static_extension(duckdb_extension_{name}_describe);\n");
     }
     shim += "}\n";
     let source = out.join("extensions.c");
