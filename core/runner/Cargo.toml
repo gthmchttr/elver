@@ -1,0 +1,15 @@
+[package]
+name = "elver-runner"
+description = "Plans and runs pipelines, and keeps their state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+elver-config = { path = "../config", version = "0.2.0" }
+elver-protocol = { path = "../protocol", version = "0.2.0" }
+serde_json = "1"
