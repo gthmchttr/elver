@@ -2,7 +2,7 @@
 
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
 use serde_json::{json, Value};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -353,16 +353,22 @@ fn a_second_ctrl_c_leaves_no_connector_behind_even_if_it_is_stuck() {
     for (side, fault) in [("a", "read_freeze"), ("b", "commit_hang_before")] {
         let p = Place::new(9);
         p.fault(side, fault);
-        let child = p.start(&["run", "p.yaml"]);
+        let mut child = p.start(&["run", "p.yaml"]);
         let file = p.path(&format!("{side}/fault-{fault}"));
         wait_for(|| std::fs::read_to_string(&file).is_ok_and(|n| n == "0"));
         assert_eq!(p.left().len(), 3);
         signal(&child, Signal::INT);
-        std::thread::sleep(Duration::from_millis(100));
-        let at = Instant::now();
+        // Two that arrive before the first is handled count as one.
+        let mut err = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("Stopping.") {
+            line.clear();
+            assert_ne!(err.read_line(&mut line).unwrap(), 0, "it ended without saying so");
+        }
         signal(&child, Signal::INT);
-        finish(child).code(130);
-        assert!(at.elapsed() < Duration::from_millis(400), "took {:?}", at.elapsed());
+        let said = finish(child).code(130);
+        // Ending in good order says this, however fast it is.
+        assert!(!said.out.contains("Cancelled"), "it did not quit at once: {}", said.out);
         p.nothing_left();
         assert_eq!(p.loaded(), 0);
     }
