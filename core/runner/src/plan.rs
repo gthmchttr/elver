@@ -1,0 +1,741 @@
+//! Decides how each stream is loaded, and says why. Pure: it only looks at what the user wrote,
+//! what both connectors can do and what the source holds.
+
+use crate::failure::Failure;
+use crate::Tuning;
+use elver_config::{Pipeline, Profile, Read, Stream};
+use elver_protocol::*;
+use std::collections::HashMap;
+use std::fmt;
+
+/// Written in place of a stream name to mean all of them.
+pub const ALL: &str = "*";
+/// Used when a source knows how many rows it has, but not how many bytes.
+const ROW_BYTES: u64 = 100;
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub pipeline: String,
+    /// Lanes at a time.
+    pub lanes: u32,
+    /// Loaded one after the other.
+    pub units: Vec<Unit>,
+}
+
+/// Streams that are read from one view and committed together. Usually just one.
+#[derive(Debug, Clone)]
+pub struct Unit {
+    pub streams: Vec<StreamPlan>,
+    /// May be committed in several chunks.
+    pub large: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamPlan {
+    pub source: StreamId,
+    pub target: StreamId,
+    pub read: Read,
+    pub write: WriteMode,
+    pub key: Vec<String>,
+    /// The user chose the key, rather than the source.
+    pub own_key: bool,
+    pub columns: Option<Vec<String>>,
+    pub max_rejected: u64,
+    pub est_rows: Option<u64>,
+    /// What the source said the stream looks like, after choosing columns.
+    pub schema: Schema,
+    /// What an existing target needs first. `None` if the target could not be looked at.
+    pub alter: Option<Vec<SchemaChange>>,
+    pub choices: Vec<Choice>,
+}
+
+/// One decision, as `elver plan` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub what: &'static str,
+    pub chosen: String,
+    pub why: String,
+}
+
+impl fmt::Display for Choice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {} ({})", self.what, self.chosen, self.why)
+    }
+}
+
+pub(crate) fn choice(what: &'static str, chosen: impl Into<String>, why: &str) -> Choice {
+    Choice { what, chosen: chosen.into(), why: why.into() }
+}
+
+pub(crate) fn label(id: &StreamId) -> String {
+    match &id.namespace {
+        Some(namespace) => format!("{namespace}.{}", id.name),
+        None => id.name.clone(),
+    }
+}
+
+impl Unit {
+    pub(crate) fn label(&self) -> String {
+        self.streams.iter().map(|s| label(&s.target)).collect::<Vec<_>>().join(", ")
+    }
+}
+
+const YOU: &str = "you asked for it";
+
+pub(crate) fn plan(
+    pipeline: &Pipeline,
+    source: &ConnectorInfo,
+    sink: &ConnectorInfo,
+    found: &[StreamInfo],
+    tuning: &Tuning,
+) -> Result<Plan, Vec<Failure>> {
+    let mut problems = vec![];
+    let streams = expand(&pipeline.streams, found, &mut problems);
+    let planner = Planner {
+        source,
+        sink,
+        tuning,
+        // Everything in a group is read in the same way, so one wish decides for all.
+        resume: pipeline.options.together
+            && streams.iter().any(|(s, _)| s.read == Some(Read::Resume)),
+    };
+    let mut planned = vec![];
+    for (stream, info) in &streams {
+        match planner.stream(stream, info) {
+            Ok(plan) => planned.push(plan),
+            Err(e) => problems.push(Failure::early(Some(&label(&stream.target)), e)),
+        }
+    }
+
+    let mut targets = HashMap::<_, u32>::new();
+    streams.iter().for_each(|(s, _)| *targets.entry(&s.target).or_default() += 1);
+    for (target, _) in targets.iter().filter(|(_, n)| **n > 1) {
+        let e = Error::config("several streams would be loaded into this target");
+        let next = "give each stream its own target";
+        problems.push(Failure::early(Some(&label(target)), e).next(next));
+    }
+
+    let mut units = vec![];
+    if pipeline.options.together && streams.len() > 1 {
+        let resumed = planned.iter().filter(|s| s.read == Read::Resume).count();
+        let mixed = resumed > 0 && resumed < planned.len();
+        let mixed = mixed.then(|| {
+            Error::config("`together` cannot mix streams that resume with streams that do not")
+        });
+        let able = [
+            planner.source.can(Feature::ReadTogether),
+            planner.sink.can(Feature::CommitTogether),
+            mixed.map_or(Ok(()), Err),
+        ];
+        problems.extend(able.into_iter().filter_map(Result::err).map(|e| Failure::early(None, e)));
+        if !planned.is_empty() {
+            units.push(planned);
+        }
+    } else {
+        units.extend(planned.into_iter().map(|s| vec![s]));
+    }
+    let mut out = vec![];
+    for streams in units {
+        let name = label(&streams[0].target);
+        match planner.profile(streams, pipeline.options.profile, found) {
+            Ok(unit) => out.push(unit),
+            Err(e) => problems.push(Failure::early(Some(&name), e)),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+
+    let cpus = || std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let lanes = [source.capabilities.max_readers, sink.capabilities.max_writers]
+        .into_iter()
+        .flatten()
+        .fold(pipeline.options.parallelism.unwrap_or_else(cpus), u32::min);
+    Ok(Plan { pipeline: pipeline.name.clone(), lanes: lanes.max(1), units: out })
+}
+
+/// Replaces `*` by what the source holds and finds every other stream in it.
+fn expand<'a>(
+    wanted: &[Stream],
+    found: &'a [StreamInfo],
+    problems: &mut Vec<Failure>,
+) -> Vec<(Stream, &'a StreamInfo)> {
+    let mut out = vec![];
+    for s in wanted {
+        let mut problem = |what: String, next: &str| {
+            let e = Error::config(what);
+            problems.push(Failure::early(Some(&label(&s.target)), e).next(next));
+        };
+        if s.source.name != ALL {
+            match found.iter().find(|f| f.id == s.source) {
+                Some(info) => out.push((s.clone(), info)),
+                None => {
+                    let near = found.iter().find(|f| {
+                        f.id.name.eq_ignore_ascii_case(&s.source.name)
+                            || label(&f.id) == label(&s.source)
+                    });
+                    let next = match near {
+                        Some(f) => format!("did you mean {:?}?", label(&f.id)),
+                        None => "check its name, and that this user may read it".into(),
+                    };
+                    problem(format!("the source has no stream {:?}", label(&s.source)), &next);
+                }
+            }
+            continue;
+        }
+        if s.target.name != ALL {
+            problem(
+                "many streams cannot be loaded into one target".into(),
+                "leave out the target's name, or name one stream",
+            );
+            continue;
+        }
+        let moved = s.target.namespace != s.source.namespace;
+        // A stream that is also named on its own keeps those settings.
+        let named = |id: &StreamId| wanted.iter().any(|w| w.source == *id);
+        let all =
+            |f: &&StreamInfo| s.source.namespace.is_none() || s.source.namespace == f.id.namespace;
+        let matching: Vec<_> = found.iter().filter(all).collect();
+        if matching.is_empty() {
+            problem(
+                format!("the source has no streams matching {:?}", label(&s.source)),
+                "check the name, and that this user may read them",
+            );
+        }
+        for info in matching.into_iter().filter(|f| !named(&f.id)) {
+            let namespace = if moved { &s.target.namespace } else { &info.id.namespace }.clone();
+            let target = StreamId { namespace, name: info.id.name.clone() };
+            out.push((Stream { source: info.id.clone(), target, ..s.clone() }, info));
+        }
+    }
+    out
+}
+
+trait Can {
+    fn can(&self, feature: Feature) -> Result<()>;
+}
+impl Can for ConnectorInfo {
+    fn can(&self, feature: Feature) -> Result<()> {
+        self.capabilities.require(feature).map_err(|e| e.context(&self.name))
+    }
+}
+
+struct Planner<'a> {
+    source: &'a ConnectorInfo,
+    sink: &'a ConnectorInfo,
+    tuning: &'a Tuning,
+    resume: bool,
+}
+
+fn feature(write: WriteMode) -> Feature {
+    match write {
+        WriteMode::Append => Feature::Append,
+        WriteMode::Replace => Feature::Replace,
+        WriteMode::Merge => Feature::Merge,
+    }
+}
+
+impl Planner<'_> {
+    fn stream(&self, s: &Stream, info: &StreamInfo) -> Result<StreamPlan> {
+        let schema = select(&info.schema, s.columns.as_deref())?;
+        let has = |c: &String| schema.fields.iter().any(|f| f.name == *c);
+        let mut choices = vec![];
+
+        let own_key = s.key.as_ref().is_some_and(|k| !k.is_empty());
+        let key = match &s.key {
+            Some(key) => {
+                if let Some(missing) = key.iter().find(|c| !has(c)) {
+                    return Err(no_column("key", missing, info, s.columns.is_some()));
+                }
+                key.clone()
+            }
+            // Loading a part of a key would make different rows look the same.
+            None if info.primary_key.iter().all(has) => info.primary_key.clone(),
+            None => vec![],
+        };
+
+        let (read, why) = self.read(s, !key.is_empty())?;
+        choices.push(choice("read", describe(&read), &why));
+        match &read {
+            Read::Full => self.source.can(Feature::ReadTable)?,
+            Read::Resume => self.source.can(Feature::Resume)?,
+            Read::Cursor { column } => {
+                self.source.can(Feature::ReadTable)?;
+                self.source.can(Feature::Cursor)?;
+                let Some(field) = info.schema.fields.iter().find(|f| f.name == *column) else {
+                    return Err(no_column("cursor", column, info, false));
+                };
+                orderable(field)?;
+            }
+        }
+
+        let (write, why) = self.write(s, &read, &key)?;
+        choices.push(choice("write", describe_write(write), &why));
+        self.sink.can(feature(write))?;
+        if write == WriteMode::Merge && key.is_empty() {
+            let why = if info.primary_key.is_empty() {
+                "merge needs a key, and the source reports none: set `key`"
+            } else {
+                "merge needs a key, and `columns` leaves a part of it out"
+            };
+            return Err(Error::config(why));
+        }
+        if write == WriteMode::Replace && read != Read::Full {
+            let why = "replace needs the whole table, but only new rows would be read";
+            return Err(Error::config(why));
+        }
+        match &read {
+            Read::Cursor { column } if write == WriteMode::Merge && own_key && !has(column) => {
+                let why = format!(
+                    "`columns` must include the cursor {column:?}, which tells the newest of \
+                     several rows with the same key"
+                );
+                return Err(Error::config(why));
+            }
+            _ => {}
+        }
+        if !key.is_empty() {
+            let why = if own_key { YOU } else { "the source's primary key" };
+            choices.push(choice("key", key.join(", "), why));
+        }
+
+        Ok(StreamPlan {
+            source: s.source.clone(),
+            target: s.target.clone(),
+            read,
+            write,
+            key,
+            own_key,
+            columns: s.columns.clone(),
+            max_rejected: s.max_rejected,
+            est_rows: info.est_rows,
+            schema,
+            alter: None,
+            choices,
+        })
+    }
+
+    fn read(&self, s: &Stream, keyed: bool) -> Result<(Read, String)> {
+        if let Some(read) = &s.read {
+            return Ok((read.clone(), YOU.into()));
+        }
+        if self.resume {
+            return Ok((Read::Resume, "the streams it is loaded together with resume too".into()));
+        }
+        let table = self.source.can(Feature::ReadTable);
+        let resume = self.source.can(Feature::Resume);
+        let merge = keyed && self.sink.can(Feature::Merge).is_ok();
+        match s.write {
+            // Appending a whole table twice duplicates it.
+            Some(WriteMode::Append) => match resume {
+                Ok(()) => Ok((Read::Resume, "append must only get what was not loaded yet".into())),
+                Err(e) => Err(Error::config(format!(
+                    "append must know which rows are new: set `read` to a cursor column that only \
+                     grows, or to `full` to add the whole table every time ({e})"
+                ))),
+            },
+            None if table.is_ok() && self.sink.can(Feature::Replace).is_err() && !merge => {
+                resume.map_err(|_| {
+                    Error::config(
+                        "no way to load this is always safe: replace and merge are not possible, \
+                         and append needs a cursor. Set `read` and `write`",
+                    )
+                })?;
+                Ok((Read::Resume, "the target can be neither replaced nor merged into".into()))
+            }
+            Some(WriteMode::Replace) if table.is_err() => Err(table.unwrap_err()),
+            _ => match table {
+                Ok(()) => {
+                    let why = "without a cursor, only a full read is sure to miss nothing";
+                    Ok((Read::Full, why.into()))
+                }
+                Err(e) => {
+                    resume?;
+                    Ok((Read::Resume, e.message))
+                }
+            },
+        }
+    }
+
+    fn write(&self, s: &Stream, read: &Read, key: &[String]) -> Result<(WriteMode, String)> {
+        if let Some(write) = s.write {
+            return Ok((write, YOU.into()));
+        }
+        let merge = match key {
+            [] => Err(Error::config("there is no key")),
+            _ => self.sink.can(Feature::Merge),
+        };
+        match read {
+            Read::Full => match (self.sink.can(Feature::Replace), merge) {
+                (Ok(()), _) => Ok((WriteMode::Replace, "the whole table is read".into())),
+                (Err(e), Ok(())) => {
+                    let why = format!("{e}; rows deleted in the source stay in the target");
+                    Ok((WriteMode::Merge, why))
+                }
+                (Err(a), Err(b)) => Err(Error::config(format!(
+                    "a full read can be neither replaced ({a}) nor merged ({b}). Set `write: \
+                     append` if the whole table should be added every time"
+                ))),
+            },
+            Read::Cursor { .. } => match merge {
+                Ok(()) => Ok((
+                    WriteMode::Merge,
+                    "rows that changed replace their old version, by key".into(),
+                )),
+                Err(e) => Err(Error::config(format!(
+                    "cannot tell how to write: merge is not possible ({e}), and append would keep \
+                     every old version of a row that changes. Set `write: append` if rows never \
+                     change, or if you want that"
+                ))),
+            },
+            // Whether deletes will come is only known once the read is open.
+            Read::Resume => match merge.and_then(|()| self.sink.can(Feature::Deletes)) {
+                Ok(()) => {
+                    Ok((WriteMode::Merge, "changes are applied to the target, by key".into()))
+                }
+                Err(e) => Ok((WriteMode::Append, format!("everything new is added as it is: {e}"))),
+            },
+        }
+    }
+
+    /// Chunks only help where a failed load can continue after the last one.
+    fn profile(
+        &self,
+        mut streams: Vec<StreamPlan>,
+        profile: Profile,
+        found: &[StreamInfo],
+    ) -> Result<Unit> {
+        let single = |why: String| Ok((false, why));
+        let chunks = self.sink.can(Feature::Chunks);
+        let decide = || match (&streams[0].read, profile) {
+            (_, Profile::Small) => single(YOU.into()),
+            (Read::Full, Profile::Large) => {
+                single("a full read cannot be continued without mixing two points in time".into())
+            }
+            (Read::Resume, Profile::Large) => chunks.map(|()| (true, YOU.into())),
+            (Read::Resume, Profile::Auto) => match chunks {
+                Ok(()) => {
+                    Ok((true, "how much has changed is unknown, so commits are bounded".into()))
+                }
+                Err(e) => single(e.message),
+            },
+            (Read::Cursor { .. }, _) if streams.len() > 1 => {
+                single("streams loaded together are read from one moment".into())
+            }
+            (Read::Cursor { .. }, Profile::Large) => chunks.map(|()| (true, YOU.into())),
+            (Read::Full, Profile::Auto) => single("a failed full read starts again".into()),
+            (Read::Cursor { .. }, Profile::Auto) => {
+                let info = found.iter().find(|f| f.id == streams[0].source);
+                let size = info.and_then(|f| {
+                    f.est_bytes.or(f.est_rows.map(|rows| rows.saturating_mul(ROW_BYTES)))
+                });
+                match (size, chunks) {
+                    (None, _) => single("the source does not say how large the table is".into()),
+                    (Some(n), _) if n < self.tuning.large_bytes => {
+                        single("the table is small enough for one commit".into())
+                    }
+                    (_, Ok(())) => {
+                        Ok((true, "the table is large, so a failure need not start again".into()))
+                    }
+                    (_, Err(e)) => single(e.message),
+                }
+            }
+        };
+        let (mut large, mut why) = decide()?;
+        if let (true, Read::Cursor { column }) = (large, &streams[0].read) {
+            // Judged by type here; whether a first load can be divided shows once it runs.
+            let ty = streams[0].schema.fields.iter().find(|f| f.name == *column).map(|f| &f.ty);
+            use ColumnType::*;
+            match ty {
+                Some(Text | Decimal { .. } | NumericText) => {
+                    large = false;
+                    why = format!("values of cursor {column:?} cannot be divided evenly");
+                }
+                Some(Date | Timestamp { .. }) => {
+                    why += "; the first load is one commit, as the oldest value is unknown";
+                }
+                _ => {}
+            }
+        }
+        let chosen = if large { "several" } else { "one" };
+        streams.iter_mut().for_each(|s| s.choices.push(choice("commits", chosen, &why)));
+        Ok(Unit { streams, large })
+    }
+}
+
+fn describe(read: &Read) -> String {
+    match read {
+        Read::Full => "full".into(),
+        Read::Cursor { column } => format!("cursor {column}"),
+        Read::Resume => "resume".into(),
+    }
+}
+
+pub(crate) fn describe_write(write: WriteMode) -> &'static str {
+    match write {
+        WriteMode::Append => "append",
+        WriteMode::Replace => "replace",
+        WriteMode::Merge => "merge",
+    }
+}
+
+fn select(schema: &Schema, columns: Option<&[String]>) -> Result<Schema> {
+    let Some(columns) = columns else { return Ok(schema.clone()) };
+    let missing: Vec<_> =
+        columns.iter().filter(|c| schema.fields.iter().all(|f| f.name != **c)).collect();
+    if !missing.is_empty() {
+        return Err(Error::config(format!("the source has no columns {missing:?}")));
+    }
+    if columns.is_empty() {
+        return Err(Error::config("`columns` is empty"));
+    }
+    let fields = schema.fields.iter().filter(|f| columns.contains(&f.name)).cloned().collect();
+    Ok(Schema { fields })
+}
+
+fn no_column(role: &str, column: &str, info: &StreamInfo, selected: bool) -> Error {
+    if selected && info.schema.fields.iter().any(|f| f.name == column) {
+        return Error::config(format!("{role} column {column:?} is missing from `columns`"));
+    }
+    let names: Vec<_> = info.schema.fields.iter().map(|f| f.name.as_str()).collect();
+    Error::config(format!("{role} column {column:?} does not exist, only: {}", names.join(", ")))
+}
+
+fn orderable(f: &Field) -> Result<()> {
+    use ColumnType::*;
+    match f.ty {
+        Int16 | Int32 | Int64 | Decimal { .. } | NumericText | Text | Date | Timestamp { .. } => {
+            Ok(())
+        }
+        Float32 | Float64 => Err(Error::config(format!(
+            "column {:?} cannot be a cursor: floating-point numbers are not exact",
+            f.name
+        ))),
+        Bool | Binary | Time | Uuid | Json => Err(Error::config(format!(
+            "column {:?} cannot be a cursor: {:?} values do not grow over time",
+            f.name, f.ty
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elver_config::{Endpoint, Options};
+
+    fn id(namespace: Option<&str>, name: &str) -> StreamId {
+        StreamId { namespace: namespace.map(String::from), name: name.into() }
+    }
+    fn wanted(source: StreamId) -> Stream {
+        Stream {
+            target: source.clone(),
+            source,
+            read: None,
+            write: None,
+            key: None,
+            columns: None,
+            max_rejected: 0,
+        }
+    }
+    fn pipeline(streams: Vec<Stream>) -> Pipeline {
+        let end = || Endpoint { connector: "x".into(), settings: serde_json::Value::Null };
+        let options = Options { parallelism: Some(8), ..Options::default() };
+        Pipeline { name: "p".into(), source: end(), sink: end(), streams, options }
+    }
+    fn side(limits: &[Feature]) -> ConnectorInfo {
+        let caps = limits.iter().fold(Capabilities::default(), |c, f| c.limit(*f, "it is a test"));
+        ConnectorInfo {
+            name: "x".into(),
+            version: String::new(),
+            protocol: PROTOCOL,
+            capabilities: caps,
+        }
+    }
+    fn table(id: StreamId, key: &[&str]) -> StreamInfo {
+        let fields = vec![
+            Field::new("id", ColumnType::Int64, false),
+            Field::new("at", ColumnType::Timestamp { utc: true }, true),
+            Field::new("price", ColumnType::Float64, true),
+        ];
+        StreamInfo {
+            id,
+            schema: Schema { fields },
+            primary_key: key.iter().map(|k| k.to_string()).collect(),
+            est_rows: None,
+            est_bytes: Some(1),
+        }
+    }
+    fn go(
+        p: &Pipeline,
+        source: &[Feature],
+        sink: &[Feature],
+        found: &[StreamInfo],
+    ) -> Result<Plan, Vec<Failure>> {
+        plan(p, &side(source), &side(sink), found, &Tuning::default())
+    }
+    /// Plans one table. `Err` holds the only problem.
+    fn one(
+        s: Stream,
+        key: &[&str],
+        source: &[Feature],
+        sink: &[Feature],
+    ) -> Result<(Read, WriteMode), String> {
+        let found = [table(s.source.clone(), key)];
+        match go(&pipeline(vec![s]), source, sink, &found) {
+            Ok(mut plan) => {
+                let s = plan.units.remove(0).streams.remove(0);
+                assert!(s.choices.iter().all(|c| !c.why.is_empty()), "{:?}", s.choices);
+                Ok((s.read, s.write))
+            }
+            Err(mut f) => {
+                assert_eq!(f.len(), 1, "{f:?}");
+                Err(f.remove(0).what)
+            }
+        }
+    }
+
+    #[test]
+    fn defaults_are_safe_for_every_combination() {
+        use Feature as F;
+        use Read::{Full, Resume};
+        use WriteMode::{Append, Merge, Replace};
+        let id = &["id"][..];
+        let at = || Read::Cursor { column: "at".into() };
+        let cases: &[(Option<Read>, Option<WriteMode>, &[&str], &[Feature], &[Feature], _)] = &[
+            (None, None, id, &[], &[], Ok((Full, Replace))),
+            (None, None, &[], &[], &[F::Merge], Ok((Full, Replace))),
+            (None, None, id, &[], &[F::Replace], Ok((Full, Merge))),
+            (None, None, &[], &[], &[F::Replace], Ok((Resume, Append))),
+            (None, None, &[], &[F::Resume], &[F::Replace], Err("always safe")),
+            (None, None, id, &[F::ReadTable], &[], Ok((Resume, Merge))),
+            (None, None, id, &[F::ReadTable], &[F::Deletes], Ok((Resume, Append))),
+            (None, None, id, &[F::ReadTable, F::Resume], &[], Err("cannot continue")),
+            (Some(Full), None, &[], &[], &[F::Replace], Err("neither")),
+            (Some(at()), None, id, &[], &[], Ok((at(), Merge))),
+            (Some(at()), None, &[], &[], &[], Err("cannot tell how to write")),
+            (Some(at()), None, id, &[], &[F::Merge], Err("it is a test")),
+            (Some(at()), Some(Append), &[], &[], &[], Ok((at(), Append))),
+            (Some(at()), Some(Append), id, &[F::Cursor], &[], Err("by cursor: it is a test")),
+            (Some(at()), Some(Replace), id, &[], &[], Err("whole table")),
+            (None, Some(Append), id, &[], &[], Ok((Resume, Append))),
+            (None, Some(Append), id, &[F::Resume], &[], Err("which rows are new")),
+            (Some(Full), Some(Append), id, &[], &[], Ok((Full, Append))),
+            (None, Some(Merge), &[], &[], &[], Err("needs a key")),
+            (None, Some(Merge), id, &[], &[F::Merge], Err("cannot merge: it is a test")),
+            (None, Some(Replace), id, &[F::ReadTable], &[], Err("read whole tables: it is a test")),
+        ];
+        for (n, (read, write, key, source, sink, expect)) in cases.iter().enumerate() {
+            let s = Stream { read: read.clone(), write: *write, ..wanted(self::id(None, "t")) };
+            match (one(s, key, source, sink), expect) {
+                (Ok(got), Ok(expect)) => assert_eq!(got, *expect, "case {n}"),
+                (Err(got), Err(expect)) => assert!(got.contains(expect), "case {n}: {got}"),
+                (got, _) => panic!("case {n}: {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn columns_keys_and_cursors_are_checked() {
+        let t = || wanted(id(None, "t"));
+        let list = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        let cursor = |c: &str| Some(Read::Cursor { column: c.into() });
+        let merge = Some(WriteMode::Merge);
+        for (s, expect) in [
+            (Stream { columns: list(&["id", "nope"]), ..t() }, "no columns"),
+            (Stream { key: list(&["nope"]), ..t() }, "does not exist"),
+            (
+                Stream { key: list(&["id"]), columns: list(&["at"]), ..t() },
+                "missing from `columns`",
+            ),
+            (Stream { write: merge, columns: list(&["at"]), ..t() }, "leaves a part of it out"),
+            (Stream { read: cursor("price"), ..t() }, "not exact"),
+            (Stream { read: cursor("nope"), ..t() }, "does not exist"),
+            (
+                Stream { read: cursor("at"), key: list(&["id"]), columns: list(&["id"]), ..t() },
+                "must include the cursor",
+            ),
+        ] {
+            let got = one(s, &["id"], &[], &[]).unwrap_err();
+            assert!(got.contains(expect), "{got}");
+        }
+        assert!(one(Stream { key: list(&["at"]), write: merge, ..t() }, &[], &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn stars_expand_and_named_streams_keep_their_settings() {
+        let found =
+            [("a", "x"), ("a", "y"), ("b", "x")].map(|(ns, n)| table(id(Some(ns), n), &["id"]));
+        let names = |p: &Plan| p.units.iter().map(Unit::label).collect::<Vec<_>>();
+        let named = Stream { max_rejected: 5, ..wanted(id(Some("a"), "x")) };
+        let p = go(&pipeline(vec![wanted(id(None, ALL)), named]), &[], &[], &found).unwrap();
+        assert_eq!(names(&p), ["a.y", "b.x", "a.x"]);
+        assert_eq!(p.units[2].streams[0].max_rejected, 5);
+
+        let moved = Stream { target: id(Some("raw"), ALL), ..wanted(id(Some("a"), ALL)) };
+        let p = go(&pipeline(vec![moved.clone()]), &[], &[], &found).unwrap();
+        assert_eq!(names(&p), ["raw.x", "raw.y"]);
+        let clash = Stream { source: id(None, ALL), ..moved };
+        let f = go(&pipeline(vec![clash]), &[], &[], &found).unwrap_err();
+        assert!(f[0].what.contains("several streams"), "{f:?}");
+        assert!(go(&pipeline(vec![wanted(id(Some("c"), ALL))]), &[], &[], &found).is_err());
+    }
+
+    #[test]
+    fn all_problems_are_collected() {
+        let found = [table(id(None, "t"), &[]), table(id(None, "Users"), &[])];
+        let merge = Stream { write: Some(WriteMode::Merge), ..wanted(id(None, "t")) };
+        let mut p = pipeline(vec![merge, wanted(id(None, "users")), wanted(id(None, "gone"))]);
+        assert_eq!(go(&p, &[], &[], &found).unwrap_err().len(), 3);
+        let f = go(&p, &[], &[], &found).unwrap_err();
+        assert!(f.iter().any(|f| f.next.contains("did you mean \"Users\"")), "{f:?}");
+
+        p.streams = vec![wanted(id(None, "t")), wanted(id(None, "Users"))];
+        p.options.together = true;
+        let limits = [Feature::ReadTogether, Feature::CommitTogether];
+        assert_eq!(go(&p, &limits, &limits, &found).unwrap_err().len(), 2);
+        assert_eq!(go(&p, &[], &[], &found).unwrap().units.len(), 1);
+        p.streams[0].read = Some(Read::Resume);
+        let plan = go(&p, &[], &[], &found).unwrap();
+        assert!(plan.units[0].streams.iter().all(|s| s.read == Read::Resume));
+        p.streams[1].read = Some(Read::Full);
+        assert!(go(&p, &[], &[], &found).unwrap_err()[0].what.contains("mix"));
+    }
+
+    #[test]
+    fn chunks_are_used_where_a_load_can_continue() {
+        let large = |read, profile, bytes, limits: &[Feature]| {
+            let mut p = pipeline(vec![Stream { read: Some(read), ..wanted(id(None, "t")) }]);
+            p.options.profile = profile;
+            let found = [StreamInfo { est_bytes: bytes, ..table(id(None, "t"), &["id"]) }];
+            go(&p, &[], limits, &found).map(|p| p.units[0].large).map_err(|f| f[0].what.clone())
+        };
+        let at = |c: &str| Read::Cursor { column: c.into() };
+        let big = Some(20_000_000_000);
+        assert_eq!(large(at("id"), Profile::Auto, big, &[]), Ok(true));
+        assert_eq!(large(at("id"), Profile::Auto, Some(5), &[]), Ok(false));
+        assert_eq!(large(at("id"), Profile::Auto, None, &[]), Ok(false));
+        assert_eq!(large(at("id"), Profile::Auto, big, &[Feature::Chunks]), Ok(false));
+        assert_eq!(large(at("id"), Profile::Small, big, &[]), Ok(false));
+        assert_eq!(large(Read::Full, Profile::Large, big, &[]), Ok(false));
+        assert_eq!(large(Read::Resume, Profile::Auto, None, &[]), Ok(true));
+        let e = large(Read::Resume, Profile::Large, None, &[Feature::Chunks]).unwrap_err();
+        assert!(e.contains("in chunks: it is a test"), "{e}");
+    }
+
+    #[test]
+    fn lanes_respect_everyone() {
+        let mut p = pipeline(vec![wanted(id(None, "t"))]);
+        let (mut a, mut b) = (side(&[]), side(&[]));
+        let found = [table(id(None, "t"), &[])];
+        let mut lanes = |readers, writers, wish| {
+            a.capabilities.max_readers = readers;
+            b.capabilities.max_writers = writers;
+            p.options.parallelism = Some(wish);
+            plan(&p, &a, &b, &found, &Tuning::default()).unwrap().lanes
+        };
+        assert_eq!(lanes(None, None, 8), 8);
+        assert_eq!(lanes(Some(3), None, 8), 3);
+        assert_eq!(lanes(Some(3), Some(1), 8), 1);
+        assert_eq!(lanes(None, None, 0), 1);
+    }
+}

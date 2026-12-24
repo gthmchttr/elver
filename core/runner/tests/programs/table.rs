@@ -1,0 +1,412 @@
+//! A database in one directory whose tables have a cursor column, to test what the connectors in
+//! the testkit cannot do. Source: `source.json`. Sink: `target.json`, replaced atomically.
+//!
+//! A file `fault-<name>` holding a number makes the next so many processes fail there, so a retry
+//! can succeed.
+
+use elver_sdk::arrow::array::TimestampMicrosecondArray;
+use elver_sdk::arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray};
+use elver_sdk::arrow::datatypes::{Int64Type, SchemaRef, TimestampMicrosecondType};
+use elver_sdk::arrow::record_batch::RecordBatch;
+use elver_sdk::protocol::{self, *};
+use elver_sdk::{serve, Cancel, Connector, LaneWriter, Snapshot, Source, StageWriter, Target};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| Error::fatal(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Clone, Deserialize)]
+struct Dir {
+    dir: PathBuf,
+    /// Milliseconds to sleep per batch.
+    slow: u64,
+}
+
+impl Dir {
+    fn fault(&self, name: &str) -> bool {
+        let path = self.dir.join(format!("fault-{name}"));
+        let left = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
+        match left {
+            None | Some(0) => return false,
+            Some(n) => std::fs::write(&path, (n - 1).to_string()).unwrap(),
+        }
+        true
+    }
+    fn transient(&self, name: &str) -> Result<()> {
+        if self.fault(name) {
+            return Err(Error::new(ErrorClass::Transient, format!("injected {name}")));
+        }
+        Ok(())
+    }
+}
+
+/// (id, cursor, value)
+type Row = (i64, Option<i64>, String);
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SourceTable {
+    rows: Vec<Row>,
+    unique: bool,
+    /// The cursor is a timestamp.
+    time: bool,
+    keyless: bool,
+    /// An additional column, always null.
+    extra: Option<String>,
+}
+
+type Tables = BTreeMap<String, SourceTable>;
+
+impl SourceTable {
+    fn schema(&self) -> protocol::Schema {
+        let at = if self.time { ColumnType::Timestamp { utc: true } } else { ColumnType::Int64 };
+        let mut fields = vec![
+            Field::new("id", ColumnType::Int64, false),
+            Field::new("at", at, true),
+            Field::new("v", ColumnType::Text, true),
+        ];
+        fields.extend(self.extra.iter().map(|e| Field::new(e, ColumnType::Text, true)));
+        protocol::Schema { fields }
+    }
+    fn key(&self) -> Vec<String> {
+        if self.keyless {
+            vec![]
+        } else {
+            vec!["id".into()]
+        }
+    }
+    fn value(&self, n: i64) -> CursorValue {
+        if self.time {
+            CursorValue::TimestampMicros { micros: n, utc: true }
+        } else {
+            CursorValue::Int(n)
+        }
+    }
+}
+
+struct Table;
+
+impl Connector for Table {
+    fn name(&self) -> &str {
+        "table"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn capabilities(&self) -> Capabilities {
+        let settings = vec![
+            Setting::required("dir", SettingKind::Text, "Directory of the database"),
+            Setting::optional("slow", SettingKind::Int, "Milliseconds per batch").default(0),
+        ];
+        let caps = Capabilities {
+            source_settings: settings.clone(),
+            sink_settings: settings,
+            max_readers: Some(3),
+            ..Capabilities::default()
+        };
+        caps.limit(Feature::Resume, "it keeps no log")
+    }
+    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
+        let dir: Dir = serde_json::from_value(config).map_err(|e| Error::config(e.to_string()))?;
+        Ok(Box::new(dir))
+    }
+    fn sink(&self, config: Value) -> Result<Box<dyn elver_sdk::Sink>> {
+        let dir: Dir = serde_json::from_value(config).map_err(|e| Error::config(e.to_string()))?;
+        Ok(Box::new(dir))
+    }
+}
+
+struct View {
+    dir: Dir,
+    tables: Vec<SourceTable>,
+    cursors: Vec<bool>,
+    planned: Mutex<HashMap<usize, Vec<Row>>>,
+    columns: Mutex<HashMap<usize, Vec<String>>>,
+}
+
+impl Source for Dir {
+    fn check(&self, _: &Cancel) -> Result<()> {
+        self.transient("check")
+    }
+    fn discover(&self, _: &Cancel) -> Result<Vec<StreamInfo>> {
+        let tables: Tables = load(&self.dir.join("source.json"))?;
+        let info = |(name, t): (String, SourceTable)| StreamInfo {
+            id: StreamId { namespace: None, name },
+            schema: t.schema(),
+            primary_key: t.key(),
+            est_rows: Some(t.rows.len() as u64),
+            est_bytes: None,
+        };
+        Ok(tables.into_iter().map(info).collect())
+    }
+    fn open(&self, spec: &OpenSpec, _: &Cancel) -> Result<Box<dyn Snapshot>> {
+        self.transient("open")?;
+        let mut all: Tables = load(&self.dir.join("source.json"))?;
+        let mut take = |s: &StreamOpen| {
+            all.remove(&s.stream.name).ok_or_else(|| Error::config("no such table"))
+        };
+        Ok(Box::new(View {
+            dir: self.clone(),
+            tables: spec.streams.iter().map(&mut take).collect::<Result<_>>()?,
+            cursors: spec.streams.iter().map(|s| s.cursor.is_some()).collect(),
+            planned: Mutex::default(),
+            columns: Mutex::default(),
+        }))
+    }
+}
+
+fn inside(w: &Window, cursor: Option<i64>) -> bool {
+    let Some(c) = cursor else { return w.include_nulls };
+    let value = |b: &Bound| match b.value {
+        CursorValue::Int(n) => n,
+        CursorValue::TimestampMicros { micros, .. } => micros,
+        _ => unreachable!("only offers these"),
+    };
+    w.lower.as_ref().is_none_or(|b| c > value(b) || (b.inclusive && c == value(b)))
+        && w.upper.as_ref().is_none_or(|b| c < value(b) || (b.inclusive && c == value(b)))
+}
+
+impl Snapshot for View {
+    fn bounds(&self, stream: usize) -> Option<CursorBounds> {
+        let t = &self.tables[stream];
+        self.cursors[stream].then(|| CursorBounds {
+            max: t.rows.iter().filter_map(|r| r.1).max().map(|n| t.value(n)),
+            unique: t.unique,
+            has_nulls: t.rows.iter().any(|r| r.1.is_none()),
+        })
+    }
+    fn plan(&self, stream: usize, spec: &ReadSpec) -> Result<StreamPlan> {
+        let t = &self.tables[stream];
+        let wanted = |r: &&Row| spec.window.as_ref().is_none_or(|w| inside(w, r.1));
+        let rows = t.rows.iter().filter(wanted).cloned().collect();
+        self.planned.lock().unwrap().insert(stream, rows);
+        let mut schema = t.schema();
+        if let Some(columns) = &spec.columns {
+            schema.fields.retain(|f| columns.contains(&f.name));
+        }
+        let names = schema.fields.iter().map(|f| f.name.clone()).collect();
+        self.columns.lock().unwrap().insert(stream, names);
+        let n = spec.target_partitions;
+        let partitions = (0..n).map(|index| Partition { index, descriptor: json!(n) }).collect();
+        Ok(StreamPlan { schema, changes: false, key: t.key(), partitions })
+    }
+    fn read(
+        &self,
+        stream: usize,
+        partition: &Partition,
+        schema: SchemaRef,
+        out: &mut LaneWriter,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let n = partition.descriptor.as_u64().expect("made by plan") as usize;
+        let mine = |(i, _): &(usize, &Row)| i % n == partition.index as usize;
+        let planned = self.planned.lock().unwrap()[&stream].clone();
+        let columns = self.columns.lock().unwrap()[&stream].clone();
+        let mut rows = vec![];
+        for (_, row) in planned.iter().enumerate().filter(mine) {
+            if row.2 == "BAD" {
+                out.reject(format!("row {}", row.0))?;
+            } else {
+                rows.push(row);
+            }
+        }
+        for rows in rows.chunks(3) {
+            if self.dir.fault("read_exit") {
+                std::process::abort();
+            }
+            self.dir.transient("read_transient")?;
+            if self.dir.fault("read_freeze") {
+                std::thread::sleep(Duration::from_secs(600)); // Deaf to a cancel.
+            }
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(self.dir.slow));
+            let at = rows.iter().map(|r| r.1);
+            let column = |name: &String| -> ArrayRef {
+                match (name.as_str(), self.tables[stream].time) {
+                    ("id", _) => Arc::new(rows.iter().map(|r| Some(r.0)).collect::<Int64Array>()),
+                    ("at", false) => Arc::new(at.clone().collect::<Int64Array>()),
+                    ("at", true) => Arc::new(
+                        at.clone().collect::<TimestampMicrosecondArray>().with_timezone("UTC"),
+                    ),
+                    ("v", _) => Arc::new(rows.iter().map(|r| Some(&r.2)).collect::<StringArray>()),
+                    _ => Arc::new(StringArray::new_null(rows.len())),
+                }
+            };
+            let columns = columns.iter().map(column).collect();
+            out.send(&RecordBatch::try_new(schema.clone(), columns).expect("valid"))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct TargetTable {
+    schema: Option<protocol::Schema>,
+    rows: Vec<Row>,
+    receipts: Vec<CommitReceipt>,
+}
+
+type Staged = Arc<Mutex<HashMap<(u32, u32), Vec<Row>>>>; // by chunk and stream
+
+struct Locked {
+    dir: Dir,
+    names: Vec<String>,
+    run_id: String,
+    loads: Mutex<Vec<StreamLoad>>,
+    staged: Staged,
+    _lock: File,
+}
+
+impl elver_sdk::Sink for Dir {
+    fn check(&self, _: &Cancel) -> Result<()> {
+        Ok(())
+    }
+    fn lock(
+        &self,
+        _: &str,
+        streams: &[StreamId],
+        run_id: &str,
+        _: &Cancel,
+    ) -> Result<Box<dyn Target>> {
+        let lock = File::create(self.dir.join("target.lock"))?;
+        lock.try_lock().map_err(|e| Error::new(ErrorClass::Transient, format!("locked: {e}")))?;
+        Ok(Box::new(Locked {
+            dir: self.clone(),
+            names: streams.iter().map(|s| s.name.clone()).collect(),
+            run_id: run_id.into(),
+            loads: Mutex::default(),
+            staged: Staged::default(),
+            _lock: lock,
+        }))
+    }
+}
+
+impl Locked {
+    fn tables(&self) -> Result<BTreeMap<String, TargetTable>> {
+        load(&self.dir.dir.join("target.json"))
+    }
+    fn each<T>(&self, f: impl Fn(TargetTable) -> T) -> Result<Vec<T>> {
+        let mut all = self.tables()?;
+        Ok(self.names.iter().map(|n| f(all.remove(n).unwrap_or_default())).collect())
+    }
+}
+
+impl Target for Locked {
+    fn status(&self) -> Result<Vec<TargetStatus>> {
+        self.each(|mut t| TargetStatus { schema: t.schema, last_commit: t.receipts.pop() })
+    }
+    fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
+        if self.dir.fault("lookup") {
+            return Err(Error::fatal("injected lookup failure"));
+        }
+        self.each(|t| t.receipts.into_iter().find(|r| r.run_id == run_id && r.chunk == chunk))
+    }
+    fn prepare(&self, streams: &[StreamLoad], _: &[SchemaRef]) -> Result<()> {
+        *self.loads.lock().unwrap() = streams.to_vec();
+        Ok(())
+    }
+    fn writer(&self, slot: Slot, _: &Cancel) -> Result<Box<dyn StageWriter>> {
+        let loads = self.loads.lock().unwrap();
+        let columns =
+            loads[slot.stream as usize].schema.fields.iter().map(|f| f.name.clone()).collect();
+        let (dir, staged) = (self.dir.clone(), self.staged.clone());
+        Ok(Box::new(Writer { dir, slot, staged, columns, rows: vec![] }))
+    }
+    fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
+        self.dir.transient("commit_transient")?;
+        let (mut all, receipts) = (self.tables()?, spec.receipts(&self.run_id));
+        let (mut staged, loads) = (self.staged.lock().unwrap(), self.loads.lock().unwrap());
+        for (i, name) in self.names.iter().enumerate() {
+            let mut rows = staged.remove(&(spec.chunk, i as u32)).unwrap_or_default();
+            assert_eq!(rows.len() as u64, spec.streams[i].staged_rows);
+            let table = all.entry(name.clone()).or_default();
+            table.schema = Some(loads[i].schema.clone());
+            match loads[i].mode {
+                WriteMode::Append => table.rows.append(&mut rows),
+                WriteMode::Replace => table.rows = rows,
+                WriteMode::Merge => {
+                    rows.sort_by_key(|r| r.1);
+                    for row in rows {
+                        table.rows.retain(|r| r.0 != row.0);
+                        table.rows.push(row);
+                    }
+                }
+            }
+            table.receipts.push(receipts[i].clone());
+        }
+        if self.dir.fault("commit_exit_before") {
+            std::process::abort();
+        }
+        if self.dir.fault("commit_hang_before") {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        let path = self.dir.dir.join("target.json");
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&all).expect("serializable"))?;
+        std::fs::rename(&tmp, &path)?;
+        if self.dir.fault("commit_exit_after") {
+            std::process::abort();
+        }
+        if self.dir.fault("commit_hang_after") {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        Ok(receipts)
+    }
+    fn abort(&self) {
+        self.staged.lock().unwrap().clear();
+    }
+}
+
+struct Writer {
+    dir: Dir,
+    slot: Slot,
+    staged: Staged,
+    columns: Vec<String>,
+    rows: Vec<Row>,
+}
+
+impl StageWriter for Writer {
+    fn write(&mut self, b: RecordBatch) -> Result<()> {
+        if self.dir.fault("write_exit") {
+            std::process::abort();
+        }
+        if self.dir.fault("write_error") {
+            return Err(Error::fatal("injected write_error"));
+        }
+        let column = |name| self.columns.iter().position(|c| c == name).map(|i| b.column(i));
+        let (id, at, v) = (column("id").unwrap(), column("at"), column("v"));
+        let at = |i| {
+            let at = at.filter(|a| a.is_valid(i))?;
+            Some(match at.as_primitive_opt::<Int64Type>() {
+                Some(at) => at.value(i),
+                None => at.as_primitive::<TimestampMicrosecondType>().value(i),
+            })
+        };
+        let v = |i| v.map_or("", |v| v.as_string::<i32>().value(i)).to_string();
+        let id = id.as_primitive::<Int64Type>();
+        self.rows.extend((0..b.num_rows()).map(|i| (id.value(i), at(i), v(i))));
+        Ok(())
+    }
+    fn finish(self: Box<Self>) -> Result<u64> {
+        let n = self.rows.len() as u64;
+        let key = (self.slot.chunk, self.slot.stream);
+        self.staged.lock().unwrap().entry(key).or_default().extend(self.rows);
+        Ok(n)
+    }
+}
+
+fn main() -> ExitCode {
+    serve(Table)
+}
