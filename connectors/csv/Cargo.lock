@@ -349,8 +349,22 @@ version = "0.0.1"
 dependencies = [
  "chrono",
  "csv",
+ "elver-files",
  "elver-sdk",
  "elver-testkit",
+ "flate2",
+ "memchr",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zstd",
+]
+
+[[package]]
+name = "elver-files"
+version = "0.0.1"
+dependencies = [
+ "elver-sdk",
  "flate2",
  "glob",
  "itoa",
@@ -359,7 +373,6 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
- "tempfile",
  "zstd",
 ]
 

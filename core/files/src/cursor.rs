@@ -1,8 +1,6 @@
 //! The values of a cursor column: finding the highest, and filtering by a window.
 
-use crate::input::Row;
-use crate::token::Field;
-use crate::value::{date, decimal, integer, timestamp, unescape, Bad, Nulls, Number, Reader};
+use crate::value::{date, decimal, integer, timestamp, Bad, Number, Reader};
 use elver_sdk::protocol::{Bound, ColumnType, CursorValue, Window};
 use elver_sdk::{Error, Result};
 use std::cmp::Ordering;
@@ -31,7 +29,8 @@ pub fn usable(ty: &ColumnType) -> Result<()> {
 }
 
 impl<'a> Key<'a> {
-    fn parse(ty: &ColumnType, bytes: &'a [u8], strict: bool) -> Result<Self, Bad> {
+    pub fn parse(reader: &Reader, bytes: &'a [u8]) -> Result<Self, Bad> {
+        let (ty, strict) = (&reader.ty, reader.strict);
         const NOT: Bad = "not a number";
         let text = || std::str::from_utf8(bytes).map_err(|_| "not valid UTF-8");
         if *ty == ColumnType::Text {
@@ -91,32 +90,10 @@ impl<'a> Key<'a> {
     }
 }
 
-/// The cursor of a row, `None` if it is null.
-pub fn of<'a>(
-    field: Option<usize>,
-    row: &Row<'a>,
-    reader: &Reader,
-    nulls: &Nulls,
-    scratch: &'a mut Vec<u8>,
-) -> Result<Option<Key<'a>>, Bad> {
-    let Some(field) = field.map(|f: usize| -> &Field { &row.fields[f] }) else { return Ok(None) };
-    let bytes = row.bytes(field);
-    if nulls.matches(bytes, field.quoted) {
-        return Ok(None);
-    }
-    let bytes = if field.doubled {
-        unescape(row, field, scratch);
-        scratch
-    } else {
-        bytes
-    };
-    Key::parse(&reader.ty, bytes, reader.strict).map(Some)
-}
-
 /// Decides which rows are inside a window.
 pub struct Filter<'a> {
     pub column: usize,
-    reader: &'a Reader,
+    pub reader: &'a Reader,
     lower: Option<(Key<'a>, bool)>,
     upper: Option<(Key<'a>, bool)>,
     nulls: bool,
@@ -151,20 +128,15 @@ impl<'a> Filter<'a> {
         Ok(Self { column, reader, lower, upper, nulls: window.include_nulls })
     }
 
-    pub fn keeps(
-        &self,
-        field: Option<usize>,
-        row: &Row,
-        nulls: &Nulls,
-        scratch: &mut Vec<u8>,
-    ) -> Result<bool, Bad> {
-        let Some(key) = of(field, row, self.reader, nulls, scratch)? else { return Ok(self.nulls) };
+    /// `key` is what the row has in the cursor column, `None` for null.
+    pub fn keeps(&self, key: Option<Key>) -> bool {
+        let Some(key) = key else { return self.nulls };
         let inside = |edge: &Option<(Key, bool)>, side: Ordering| {
             edge.as_ref().is_none_or(|(edge, inclusive)| match key.compare(edge) {
                 Some(Ordering::Equal) => *inclusive,
                 order => order == Some(side),
             })
         };
-        Ok(inside(&self.lower, Ordering::Greater) && inside(&self.upper, Ordering::Less))
+        inside(&self.lower, Ordering::Greater) && inside(&self.upper, Ordering::Less)
     }
 }

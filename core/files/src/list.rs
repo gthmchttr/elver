@@ -1,6 +1,6 @@
 //! Which files make up which stream.
 
-use crate::config::Read;
+use crate::settings::{uncompressed, Find};
 use elver_sdk::{Error, ErrorClass, Result};
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
@@ -63,12 +63,10 @@ impl Entry {
 /// By name. Files are in the order of their names too.
 pub type Streams = BTreeMap<String, Vec<Entry>>;
 
-pub const PLAIN: [&str; 3] = [".csv", ".tsv", ".txt"];
-
-/// The name without `.csv` and the like, if it has one of these endings.
-fn stem(name: &str) -> Option<&str> {
-    let plain = name.strip_suffix(".gz").or(name.strip_suffix(".zst")).unwrap_or(name);
-    PLAIN.iter().find_map(|e| plain.strip_suffix(e))
+/// The name without its ending, if that is one of `endings`.
+fn stem<'a>(name: &'a str, endings: &[&str]) -> Option<&'a str> {
+    let plain = uncompressed(name);
+    endings.iter().find_map(|e| plain.strip_suffix(e))
 }
 
 /// Hidden files are never data: editors and programs, this one included, keep unfinished work there.
@@ -101,12 +99,12 @@ fn children(folder: &Path) -> Result<Vec<(String, PathBuf, Metadata)>> {
     Ok(out)
 }
 
-/// All CSV files in a folder, however deep.
-fn within(folder: &Path, root: &Path, out: &mut Vec<Entry>) -> Result<()> {
+/// All files with one of these endings in a folder, however deep.
+fn within(folder: &Path, root: &Path, endings: &[&str], out: &mut Vec<Entry>) -> Result<()> {
     for (name, path, m) in children(folder)? {
         if m.is_dir() {
-            within(&path, root, out)?;
-        } else if stem(&name).is_some() {
+            within(&path, root, endings, out)?;
+        } else if stem(&name, endings).is_some() {
             out.push(Entry::new(path, root, &m)?);
         }
     }
@@ -124,7 +122,7 @@ fn fixed(pattern: &str) -> PathBuf {
 }
 
 /// What `path` finds: files, and folders to look into.
-fn found(config: &Read) -> Result<(PathBuf, Vec<(PathBuf, Metadata)>)> {
+fn found(config: &Find, endings: &[&str]) -> Result<(PathBuf, Vec<(PathBuf, Metadata)>)> {
     let path = match config.path.trim_start_matches("./") {
         "" => ".",
         rest => rest,
@@ -140,8 +138,9 @@ fn found(config: &Read) -> Result<(PathBuf, Vec<(PathBuf, Metadata)>)> {
         if config.stream.is_some() {
             return Ok((path.into(), vec![(path.into(), m)]));
         }
-        let csv = |(name, _, m): &(String, _, Metadata)| m.is_dir() || stem(name).is_some();
-        let mine = children(path)?.into_iter().filter(csv).map(|(_, p, m)| (p, m)).collect();
+        let mine =
+            |(name, _, m): &(String, _, Metadata)| m.is_dir() || stem(name, endings).is_some();
+        let mine = children(path)?.into_iter().filter(mine).map(|(_, p, m)| (p, m)).collect();
         return Ok((path.into(), mine));
     }
     let options = glob::MatchOptions { require_literal_leading_dot: true, ..Default::default() };
@@ -158,15 +157,15 @@ fn found(config: &Read) -> Result<(PathBuf, Vec<(PathBuf, Metadata)>)> {
     Ok((fixed(pattern), out))
 }
 
-/// Finds all streams. There may be none, and a stream may be without files if its folder is empty.
-pub fn list(config: &Read) -> Result<Streams> {
-    let (root, found) = found(config)?;
+/// Finds all streams, looking in folders for files with one of `endings` such as `.csv`. There may be none, and a stream may be without files if its folder is empty.
+pub fn list(config: &Find, endings: &[&str]) -> Result<Streams> {
+    let (root, found) = found(config, endings)?;
     let mut out = Streams::new();
     for (path, m) in found {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mut files = vec![];
         if m.is_dir() {
-            within(&path, &root, &mut files)?;
+            within(&path, &root, endings, &mut files)?;
         } else {
             files.push(Entry::new(path.clone(), &root, &m)?);
         }
@@ -174,7 +173,7 @@ pub fn list(config: &Read) -> Result<Streams> {
             out.entry(stream.clone()).or_default().extend(files);
             continue;
         }
-        let name = if m.is_dir() { &name } else { stem(&name).unwrap_or(&name) };
+        let name = if m.is_dir() { &name } else { stem(&name, endings).unwrap_or(&name) };
         if let Some(other) = out.insert(name.into(), files) {
             let other = other.first().map_or(String::new(), |f| format!(" and {}", f.name));
             return Err(Error::config(format!(

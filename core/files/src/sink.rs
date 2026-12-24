@@ -21,9 +21,8 @@
 //! What is renamed is a file for append and for a single file. To replace a folder it is a new
 //! folder that swaps places with the old one.
 
-use crate::config::{Compress, Write as Settings};
-use crate::files::PLAIN;
-use crate::format::{compress, Format, Target as Column};
+use crate::settings::{uncompressed, Compress, Place};
+use crate::write::{compress, Target as Column};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::*;
@@ -43,8 +42,48 @@ const BLOCK: usize = 1 << 20;
 const RECEIPTS: usize = 20;
 const HOME: &str = ".elver";
 
-pub struct Csv {
-    pub config: Settings,
+/// How rows are written in one format. All of it is text, or can at least be cut anywhere between
+/// two rows, because lanes write blocks of rows in any order.
+pub trait Format: Clone + Send + Sync + 'static {
+    /// For messages, like `CSV`.
+    const NAME: &'static str;
+    /// The endings of such files, like `.csv`.
+    const ENDINGS: &'static [&'static str];
+    /// A file says once which columns all its rows have.
+    const HEADER: bool;
+
+    /// The ending of new files in a folder, one of [`ENDINGS`](Self::ENDINGS).
+    fn ending(&self) -> &'static str;
+
+    /// Appends what comes before the first row.
+    fn start(&self, names: &[String], out: &mut Vec<u8>);
+
+    /// What stands between two rows, apart from what every row ends with.
+    fn between(&self) -> &'static [u8] {
+        b""
+    }
+
+    /// What comes after the last row.
+    fn end(&self) -> &'static [u8] {
+        b""
+    }
+
+    /// Appends all rows of a batch, with [`between`](Self::between) in front of each unless `out`
+    /// is empty. Calls `full` after each row, which may take what is there.
+    fn rows(
+        &self,
+        names: &[String],
+        batch: &RecordBatch,
+        columns: &[Column],
+        out: &mut Vec<u8>,
+        full: impl FnMut(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<()>;
+}
+
+/// A sink for files of one format.
+pub struct Files<F> {
+    pub place: Place,
+    pub format: F,
 }
 
 /// What is known about a target.
@@ -74,7 +113,7 @@ struct Pending {
 struct Load {
     mode: WriteMode,
     schema: Schema,
-    names: Vec<String>,
+    names: Arc<Vec<String>>,
     columns: Arc<Vec<Column>>,
     altered: bool,
 }
@@ -83,16 +122,27 @@ struct Load {
 struct Stage {
     path: PathBuf,
     file: File,
-    end: AtomicU64,
+    end: Mutex<End>,
     rows: AtomicU64,
     /// A lane gave up, and its rows are somewhere in the file.
     broken: AtomicBool,
     compression: Compress,
+    /// What stands between two blocks, compressed.
+    between: Vec<u8>,
 }
 
-struct Locked {
-    config: Settings,
-    format: Arc<Format>,
+/// Where the next block goes.
+struct End {
+    at: u64,
+    /// Rows come before it, in this file or in one that it will be joined to.
+    rows: bool,
+    /// The end of the file is written.
+    complete: bool,
+}
+
+struct Locked<F> {
+    config: Place,
+    format: F,
     run_id: String,
     stream: StreamId,
     /// The name used in file names.
@@ -176,9 +226,9 @@ fn file_name(stream: &StreamId) -> String {
     }
 }
 
-impl elver_sdk::Sink for Csv {
+impl<F: Format> elver_sdk::Sink for Files<F> {
     fn check(&self, _: &Cancel) -> Result<()> {
-        let target = self.config.target("check");
+        let target = self.place.target("check");
         let mut folder = parent(&target);
         while !folder.exists() {
             folder = parent(folder);
@@ -202,7 +252,7 @@ impl elver_sdk::Sink for Csv {
         let [stream] = streams else {
             return Err(Error::fatal("only one target can be locked at a time"));
         };
-        let config = self.config.clone();
+        let config = self.place.clone();
         let name = file_name(stream);
         let mut target = config.target(&name);
         if fs::symlink_metadata(&target).is_ok_and(|m| m.is_symlink()) {
@@ -228,7 +278,7 @@ impl elver_sdk::Sink for Csv {
         })?;
 
         let mut locked = Locked {
-            format: Arc::new(Format::new(&config)),
+            format: self.format.clone(),
             config,
             run_id: run_id.into(),
             stream: stream.clone(),
@@ -246,7 +296,7 @@ impl elver_sdk::Sink for Csv {
     }
 }
 
-impl Locked {
+impl<F: Format> Locked<F> {
     fn stage(&self) -> PathBuf {
         self.home.join("stage")
     }
@@ -330,24 +380,20 @@ impl Locked {
         Ok(())
     }
 
-    fn extension(&self) -> &'static str {
-        match self.config.compression {
-            Compress::None => ".csv",
-            Compress::Gzip => ".csv.gz",
-            Compress::Zstd => ".csv.zst",
-        }
-    }
-
     fn numbered(&self, sequence: u64) -> String {
-        format!("{}-{sequence:06}{}", self.name, self.extension())
+        let compressed = match self.config.compression {
+            Compress::None => "",
+            Compress::Gzip => ".gz",
+            Compress::Zstd => ".zst",
+        };
+        format!("{}-{sequence:06}{}{compressed}", self.name, self.format.ending())
     }
 
     /// The number in the name of a file this connector wrote to the folder.
     fn number_of(&self, file: &str) -> Option<u64> {
         let rest = file.strip_prefix(&self.name)?.strip_prefix('-')?;
         let digits = rest.find('.')?;
-        let ending = rest[digits..].trim_end_matches(".gz").trim_end_matches(".zst");
-        PLAIN.contains(&ending).then_some(())?;
+        F::ENDINGS.contains(&uncompressed(&rest[digits..])).then_some(())?;
         rest[..digits].parse().ok()
     }
 
@@ -388,8 +434,9 @@ impl Locked {
         swapped.map_err(|e| {
             Error::config(format!(
                 "this file system cannot swap two folders, so {} cannot be replaced in one step \
-                 ({e}); use one file for each stream instead, with a path like out/{{stream}}.csv",
-                self.target.display()
+                 ({e}); use one file for each stream instead, with a path like out/{{stream}}{}",
+                self.target.display(),
+                self.format.ending()
             ))
         })
     }
@@ -402,7 +449,7 @@ impl Locked {
         }
         let load = self.load.lock().unwrap();
         let load = load.as_ref().ok_or_else(|| Error::fatal("write before prepare"))?;
-        let mut header = self.config.header;
+        let (mut first, mut rows) = (true, false);
         let mut path = self.stage().join(format!("chunk-{chunk}"));
         if load.mode == WriteMode::Replace {
             if chunk == 0 && self.pending.lock().unwrap().take().is_some() {
@@ -417,9 +464,10 @@ impl Locked {
                 return Err(Error::fatal(why));
             }
             if self.config.one_file {
-                header &= chunk == 0;
+                first = chunk == 0;
+                rows = pending.iter().flat_map(|p| &p.receipts).any(|r| r.rows > 0);
                 let changed = pending.as_ref().is_some_and(|p| p.schema != load.schema);
-                if changed {
+                if F::HEADER && changed {
                     let why = "the columns changed during the load, and one file has one header; \
                                start the load again";
                     return Err(Error::new(ErrorClass::Schema, why));
@@ -431,19 +479,25 @@ impl Locked {
                 path = folder.join(self.numbered(sequence + 1 + u64::from(chunk)));
             }
         }
+        let compression = self.config.compression;
+        let between = match self.format.between() {
+            b"" => vec![], // which a compressed file would still give a size
+            some => compress(compression, some)?,
+        };
         let file = File::create(&path).at(&path)?;
         let stage = Arc::new(Stage {
             path,
             file,
-            end: AtomicU64::new(0),
+            end: Mutex::new(End { at: 0, rows, complete: false }),
             rows: AtomicU64::new(0),
             broken: AtomicBool::new(false),
-            compression: self.config.compression,
+            compression,
+            between,
         });
-        if header {
+        if first {
             let mut out = vec![];
-            self.format.header(load.names.iter().map(String::as_str), &mut out);
-            stage.append(&out)?;
+            self.format.start(&load.names, &mut out);
+            stage.append(&out, false)?;
         }
         stages.insert(chunk, stage.clone());
         Ok(stage)
@@ -598,7 +652,7 @@ fn altered(old: Option<&Schema>, load: &StreamLoad) -> Schema {
     new
 }
 
-impl Target for Locked {
+impl<F: Format> Target for Locked<F> {
     fn status(&self) -> Result<Vec<TargetStatus>> {
         let (state, pending) = (self.state.lock().unwrap(), self.pending.lock().unwrap());
         let chunk = pending.as_ref().and_then(|p| p.receipts.last());
@@ -646,7 +700,7 @@ impl Target for Locked {
         *self.load.lock().unwrap() = Some(Load {
             mode: load.mode,
             schema,
-            names,
+            names: Arc::new(names),
             columns: Arc::new(columns),
             altered: !load.alter.is_empty(),
         });
@@ -657,9 +711,9 @@ impl Target for Locked {
         let stage = self.chunk(slot.chunk)?;
         let load = self.load.lock().unwrap();
         let load = load.as_ref().ok_or_else(|| Error::fatal("write before prepare"))?;
-        let (format, columns) = (self.format.clone(), load.columns.clone());
-        let text = Vec::with_capacity(BLOCK + BLOCK / 4);
-        Ok(Box::new(Lane { stage, format, columns, text, rows: 0, finished: false }))
+        let (names, columns) = (load.names.clone(), load.columns.clone());
+        let (format, text) = (self.format.clone(), Vec::with_capacity(BLOCK + BLOCK / 4));
+        Ok(Box::new(Lane { stage, format, names, columns, text, rows: 0, finished: false }))
     }
 
     fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
@@ -670,10 +724,16 @@ impl Target for Locked {
         if stage.broken.load(SeqCst) {
             return refuse("a lane did not finish".into());
         }
-        let (rows, end) = (stage.rows.load(SeqCst), stage.end.load(SeqCst));
+        let rows = stage.rows.load(SeqCst);
         if rows != receipt.rows {
             return refuse(format!("{} rows expected, {rows} staged", receipt.rows));
         }
+        let ends = spec.last || !self.config.one_file;
+        // A commit that failed may be tried again.
+        if ends && !std::mem::replace(&mut stage.end.lock().unwrap().complete, true) {
+            stage.append(self.format.end(), false)?;
+        }
+        let end = stage.end.lock().unwrap().at;
         stage.file.sync_all().at(&stage.path)?;
         if stage.file.metadata().at(&stage.path)?.len() != end {
             return refuse("the staged file does not have the size that was written".into());
@@ -703,36 +763,49 @@ impl Target for Locked {
 }
 
 impl Stage {
-    /// Whole rows only. Lanes may do this at the same time: each gets its own place in the file.
-    fn append(&self, rows: &[u8]) -> Result<()> {
+    /// Whole rows only, or what comes before or after all rows. Lanes may do this at the same
+    /// time: each gets its own place in the file.
+    fn append(&self, text: &[u8], rows: bool) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
         let packed;
         let bytes = match self.compression {
-            Compress::None => rows,
+            Compress::None => text,
             how => {
-                packed = compress(how, rows)?;
+                packed = compress(how, text)?;
                 &packed
             }
         };
-        let at = self.end.fetch_add(bytes.len() as u64, SeqCst);
-        self.file.write_all_at(bytes, at).at(&self.path)
+        let (at, between) = {
+            let mut end = self.end.lock().unwrap();
+            let between: &[u8] = if rows && end.rows { &self.between } else { b"" };
+            let at = end.at;
+            end.at += (between.len() + bytes.len()) as u64;
+            end.rows |= rows;
+            (at, between)
+        };
+        self.file.write_all_at(between, at).at(&self.path)?;
+        self.file.write_all_at(bytes, at + between.len() as u64).at(&self.path)
     }
 }
 
-struct Lane {
+struct Lane<F> {
     stage: Arc<Stage>,
-    format: Arc<Format>,
+    format: F,
+    names: Arc<Vec<String>>,
     columns: Arc<Vec<Column>>,
     text: Vec<u8>,
     rows: u64,
     finished: bool,
 }
 
-impl StageWriter for Lane {
+impl<F: Format> StageWriter for Lane<F> {
     fn write(&mut self, batch: RecordBatch) -> Result<()> {
         let stage = &self.stage;
-        self.format.rows(&batch, &self.columns, &mut self.text, |text| {
+        self.format.rows(&self.names, &batch, &self.columns, &mut self.text, |text| {
             if text.len() >= BLOCK {
-                stage.append(text)?;
+                stage.append(text, true)?;
                 text.clear();
             }
             Ok(())
@@ -742,16 +815,14 @@ impl StageWriter for Lane {
     }
 
     fn finish(mut self: Box<Self>) -> Result<u64> {
-        if !self.text.is_empty() {
-            self.stage.append(&self.text)?;
-        }
+        self.stage.append(&self.text, true)?;
         self.stage.rows.fetch_add(self.rows, SeqCst);
         self.finished = true;
         Ok(self.rows)
     }
 }
 
-impl Drop for Lane {
+impl<F> Drop for Lane<F> {
     fn drop(&mut self) {
         if !self.finished {
             self.stage.broken.store(true, SeqCst);

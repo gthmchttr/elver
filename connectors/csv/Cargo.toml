@@ -13,23 +13,22 @@ publish = false
 unsafe_code = "forbid"
 
 [dependencies]
+elver-files = { path = "../../core/files" }
 elver-sdk = { path = "../../core/sdk" }
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
-glob = "0.3.4"
-itoa = "1.0.19"
 memchr = "2.8.4"
-rustix = { version = "1.1.7", features = ["fs"] }
-ryu = "1.0.23"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
-zstd = "0.14.6"
 
-# The tests parse a lot, and this crate is slow at it without. Its dependencies stay quick to build.
+# The tests parse a lot, and these are slow at it without. The other dependencies stay quick to build.
 [profile.dev.package.elver-connector-csv]
+opt-level = 1
+[profile.dev.package.elver-files]
 opt-level = 1
 
 [dev-dependencies]
 chrono = "0.4.46"
 csv = "1.4.0"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 elver-testkit = { path = "../../core/testkit" }
 tempfile = "3.27.0"
+zstd = "0.14.6"

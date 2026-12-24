@@ -8,8 +8,8 @@
 //!
 //! On top of that, `input::rows` fails if a piece turns out to end inside a row.
 
-use crate::input::{read_full, At, MAX_ROW};
 use crate::token::Dialect;
+use elver_files::input::{read_full, At, MAX_ROW};
 use elver_sdk::{Cancel, Result};
 use memchr::memchr2_iter;
 use std::fs::File;
@@ -192,7 +192,8 @@ impl Scan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::{rows, Compression, Head, Part};
+    use crate::input::rows;
+    use elver_files::input::{Compression, Head, Part};
     use std::io::Write;
     use std::ops::ControlFlow::Continue;
     use std::sync::Arc;
