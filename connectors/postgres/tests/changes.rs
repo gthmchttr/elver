@@ -668,7 +668,7 @@ fn a_pipeline_killed_at_random_ends_with_the_same_tables() {
     let rounds: u64 =
         std::env::var("ELVER_KILL_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
     let stop = AtomicBool::new(false);
-    let mut kills = 0;
+    let (mut kills, mut commits) = (0, 0);
     std::thread::scope(|scope| {
         for writer in 0..3u32 {
             let (from, stop) = (&from, &stop);
@@ -712,14 +712,24 @@ fn a_pipeline_killed_at_random_ends_with_the_same_tables() {
         }
         let _stop = Stop(&stop);
         let lanes = Lanes::new();
+        let mut span = Duration::from_millis(400);
         for round in 0..rounds {
+            if round == rounds / 5 {
+                // So far only first copies were killed. From here on there is something to resume.
+                let source = connector(Role::Source, &from.settings());
+                let sink = connector(Role::Sink, &to.settings());
+                load(&source, &sink, &["a", "b"], "first", &lanes).unwrap();
+                let started = std::time::Instant::now();
+                load(&source, &sink, &["a", "b"], "second", &lanes).unwrap();
+                span = started.elapsed() * 4;
+            }
             let source = connector(Role::Source, &from.settings());
             let sink = connector(Role::Sink, &to.settings());
             let done = AtomicBool::new(false);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     // Spread over the length of a run, from the first request to the last.
-                    let wait = Duration::from_millis((round * 7919) % 400);
+                    let wait = span * (round * 7919 % 1000) as u32 / 1000;
                     let started = std::time::Instant::now();
                     while started.elapsed() < wait && !done.load(Relaxed) {
                         std::thread::sleep(Duration::from_millis(1));
@@ -733,7 +743,7 @@ fn a_pipeline_killed_at_random_ends_with_the_same_tables() {
                 for step in 0..10 {
                     let run = format!("r{round}-{step}");
                     match load(&source, &sink, &["a", "b"], &run, &lanes) {
-                        Ok(_) => {}
+                        Ok(_) => commits += 1,
                         Err(e) => {
                             let expected = [
                                 ErrorClass::Disconnected,
@@ -746,7 +756,9 @@ fn a_pipeline_killed_at_random_ends_with_the_same_tables() {
                                 expected.contains(&e.class)
                                     || e.message.contains("lane")
                                     || e.message.contains("pipe")
-                                    || e.message.contains("trailer"),
+                                    || e.message.contains("trailer")
+                                    // Its header never came.
+                                    || e.message == "failed to fill whole buffer",
                                 "{e:?}"
                             );
                             kills += 1;
@@ -770,8 +782,8 @@ fn a_pipeline_killed_at_random_ends_with_the_same_tables() {
         }
         step += 1;
     }
-    println!("{kills} of {rounds} rounds were cut short");
-    assert!(kills > rounds / 3, "{kills}");
+    println!("{kills} of {rounds} rounds were cut short, {commits} loads committed");
+    assert!(kills > rounds / 3 && commits > rounds / 3, "{kills} {commits}");
     for (table, columns) in [("a", "id, n, large, list::text"), ("b", "id, k, v")] {
         let contents = |db: &Database, columns: &str| {
             db.column(&format!(
