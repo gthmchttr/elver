@@ -643,7 +643,7 @@ fn load(source: &Client, sink: &Client, tables: &[&str], run: &str, lanes: &Lane
         streams: &streams,
         run_id: run,
         mode: WriteMode::Merge,
-        resume: Some(Some(500)),
+        resume: Some(Some(100)),
         partitions: 3,
         max_rejected: 0,
         lanes: lanes.path(),
