@@ -1,0 +1,171 @@
+# elver-connector-json
+
+Reads and writes JSON files: an object on each line (NDJSON, JSON Lines) or an array of objects;
+plain, gzip or zstd.
+
+```yaml
+from: { json: { path: orders.ndjson } }
+to:   { duckdb: { path: warehouse.db } }
+streams: [orders]
+```
+
+## Reading
+
+### Which files, which streams
+
+| `path` | Streams |
+| --- | --- |
+| `data/orders.json` | `orders` |
+| `data` (a folder) | each file is a stream with its name; each subfolder is one stream of all files in it, at any depth |
+| `data/orders-*.json`, `data/**/*.json` | each match is a stream with its name; a matching folder is one stream |
+
+Set `stream: orders` to load everything `path` finds as one stream of that name.
+
+Folders are searched for `.ndjson`, `.jsonl` and `.json`, also followed by `.gz` or `.zst`. Names
+starting with a dot are ignored. Two files that would give the same stream name are an error. In the
+pipeline file, a stream name containing a dot needs double quotes: `'"report.2024"'`.
+
+### Settings
+
+| Setting | Default | |
+| --- | --- | --- |
+| `path` | required | a file, a folder or a pattern |
+| `stream` | | load everything as one stream with this name |
+| `records` | | the keys that lead to the list of records, like `data.items` |
+| `types` | | column types, see below |
+| `infer_types` | `true` | work out the types that are not set; if `false` they are text |
+| `sample_rows` | `10000` | rows of each stream looked at for that; `0` for all |
+| `key` | | the columns that identify a row, needed to merge into a destination |
+
+`types` and `key` apply to all streams, or are given for each:
+
+```yaml
+types: { price: "decimal(12,2)", code: text }
+types: { orders: { price: "decimal(12,2)" }, items: { code: text } }
+key: { orders: id, items: [order_id, line] }
+```
+
+### Records and columns
+
+A file that starts with `[` is a list of records. Any other has one record on each line. An answer of
+an API often has the list inside an object: for `{"data": {"items": [...]}}` set
+`records: data.items`. Such a file may also hold several of these objects, one after another.
+
+Each key of a record is a column. Objects and lists inside a record become one `json` column, with
+their text unchanged. Files must be UTF-8. A byte order mark is skipped.
+
+- **A missing key** is null, the same as `"key": null`. Only a column that you set to `json` tells
+  them apart: there `null` is the JSON value `null`, and a missing key is null.
+- **A key that is not among the first rows** has no column, so its row is rejected rather than loaded
+  without it. Set its type in `types`, or `sample_rows: 0`. If the pipeline chooses the columns, other
+  keys are ignored.
+- **A key that is there twice** in one record rejects the row.
+
+### Types
+
+`text`, `bool`, `smallint`, `int`, `bigint`, `real`, `double`, `decimal(12,2)`, `numeric` (any number
+of digits), `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `json`, `binary` (`\x00ff`).
+
+Without a type set, the first 10,000 rows of a stream decide, spread over its files with at least
+100 of each:
+
+| Values | Type |
+| --- | --- |
+| `true`, `false` | `bool` |
+| whole numbers that fit 64 bits | `bigint` |
+| other numbers | `double` if it holds each of them exactly as written, or else `numeric` |
+| text | `date`, `timestamp` or `timestamptz` if all values are, or else `text`; never a number |
+| objects, lists, different kinds, only null | `json` |
+
+`"NaN"`, `"Infinity"` and `"-Infinity"` among numbers are numbers, as JSON has no other way to write
+them.
+
+**A later value that does not fit is never rounded, cut or turned into null.** That includes `1.0` or
+`"1"` in a `bigint` column. Its row is rejected, with file, line and column in the message, but not
+the value. The load fails when there are more than `max_rejected` such rows, 0 by default. Then set
+the type, or `sample_rows: 0`.
+
+A type that you set takes every value that it can hold: `7.0` and `"7"` are 7 in a `bigint` column,
+and anything is text in a `text` column. A `double` that you set is rounded to the nearest one.
+
+A line that is not valid JSON is a rejected row. In a list, it fails the load, as nothing after it can
+be understood. So does a list that is cut short.
+
+### Speed
+
+A large plain file with a record on each line is read in several parts at a time. A list or a
+compressed file is read from start to end, so several smaller ones are faster than a large one. A list
+does not have to fit in memory, but each record must, and can have up to 128 MB.
+
+### What changed since the last run
+
+`read: resume` loads files that were not loaded before. It remembers each file by name, size and
+time of change, and the column types. Files may be deleted after a load. A file that was loaded and
+then changed is an error, since its rows would be loaded twice: write new rows to new files.
+
+`read: { cursor: updated_at }` reads all files and keeps the rows after the last value.
+
+If a file changes while it is read, the load fails and nothing is committed. Programs that write
+files should write them under another name and rename them when they are complete.
+
+## Writing
+
+```yaml
+to: { json: { path: out } }
+```
+
+| `path` | Result |
+| --- | --- |
+| `out` (a folder) | a folder for each stream: `out/orders/orders-000001.ndjson`, one more file for each load |
+| `out/{stream}.json` | one file for each stream |
+| `out/orders.json` | one file, for one stream |
+
+| Setting | Default | |
+| --- | --- | --- |
+| `path` | required | a folder or a file |
+| `format` | `lines` | `lines`: an object on each line; `array`: one array of objects |
+| `compression` | from the file name | `none`, `gzip` or `zstd` |
+
+How values are written:
+
+| Type | JSON |
+| --- | --- |
+| null | `null`; in a `json` column the key is left out, as `null` is a value there |
+| whole numbers, `decimal`, `numeric` | a number with all its digits; some programs round those with more than 15 |
+| `real`, `double` | a number, or `"NaN"`, `"Infinity"`, `"-Infinity"` |
+| `date`, `time` | `"2024-01-31"`, `"10:30:00"` |
+| `timestamp`, `timestamptz` | `"2024-01-31T10:30:00"`, `"2024-01-31T10:30:00Z"` |
+| `binary` | `"\\x00ff"` |
+| `uuid` | text |
+| `json` | the value itself, with line breaks between its parts turned into spaces |
+
+The files can be read back to exactly the same values with the same `types`.
+
+- `write: append` adds a file, and needs a folder.
+- `write: replace` replaces the file, or everything in the stream's folder. It refuses if someone
+  else's files are in there. A folder can only be replaced on a file system that can swap two
+  folders in one step (ext4, XFS, Btrfs and APFS can). On others, use `out/{stream}.json`.
+
+A load becomes visible in one step, when it is complete. A program that is reading a folder at the
+moment it is replaced may find the old files gone, and should start again.
+
+What a load needs to know about the last one is in `.elver` beside the target, such as
+`out/.elver/orders`. Do not delete it while a load runs. To start over, delete both that and the
+data. If the target itself is deleted, the next load starts over on its own.
+
+### What files cannot do
+
+- **merge and deletes**: files have no keys, so a row cannot be found and changed.
+- **commit streams together**: every stream has its own files, and a file system changes one name at
+  a time.
+- **append to a single file**: rows would be visible before the load is complete.
+
+When a load adds a column, older files do not have it. It is null for their rows.
+
+## Development
+
+```sh
+cargo test --locked
+```
+
+`tests/speed.rs` measures how long a large file takes to read and to copy.

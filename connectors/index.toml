@@ -16,3 +16,7 @@ path = "connectors/duckdb"
 [[connector]]
 name = "sqlite"
 path = "connectors/sqlite"
+
+[[connector]]
+name = "json"
+path = "connectors/json"

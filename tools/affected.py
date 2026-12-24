@@ -5,7 +5,7 @@ Usage: affected.py BASE HEAD
 
 Rules:
 - A file under connectors/<name>/ selects that connector, if it still exists at HEAD.
-- Anything under core/protocol, core/sdk, core/testkit, tools/ or .github/ selects every connector.
+- Anything under core/protocol, core/sdk, core/files, core/testkit, tools/ or .github/ selects every connector.
 - Anything else selects nothing.
 - A connector is a directory directly in connectors/ that has a Cargo.toml at HEAD, and whose name
   does not start with "_".
@@ -17,7 +17,7 @@ import json
 import subprocess
 import sys
 
-ALL_TRIGGERS = ("core/protocol/", "core/sdk/", "core/testkit/", "tools/", ".github/")
+ALL_TRIGGERS = ("core/protocol/", "core/sdk/", "core/files/", "core/testkit/", "tools/", ".github/")
 ZEROS = "0" * 40, "0" * 64
 
 

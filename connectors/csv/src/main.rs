@@ -1,16 +1,14 @@
 //! CSV files as a source and a sink. See README.md for how files and streams belong together.
 
 mod config;
-mod cursor;
-mod files;
 mod format;
 mod input;
-mod sink;
 mod source;
 mod split;
 mod token;
 mod value;
 
+use elver_files::settings::{Find, Place};
 use elver_sdk::protocol::{Capabilities, Feature};
 use elver_sdk::{serve, Connector, Result, Sink, Source};
 use serde_json::Value;
@@ -43,9 +41,12 @@ impl Connector for Csv {
             )
     }
     fn source(&self, config: Value) -> Result<Box<dyn Source>> {
-        Ok(Box::new(source::Csv { config: config::Read::new(config)? }))
+        let format = source::Csv { config: config::Read::new(&config)? };
+        Ok(Box::new(elver_files::source::Files { find: Find::new(&config)?, format }))
     }
     fn sink(&self, config: Value) -> Result<Box<dyn Sink>> {
-        Ok(Box::new(sink::Csv { config: config::Write::new(config)? }))
+        let place = Place::new(&config, &config::ENDINGS)?;
+        let format = format::Format::new(&config::Write::new(&config)?);
+        Ok(Box::new(elver_files::sink::Files { place, format }))
     }
 }
