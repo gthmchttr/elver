@@ -22,10 +22,6 @@ use std::fs::{File, TryLockError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-/// Parameters one statement may have, and rows it is worth giving it.
-const MAX_PARAMETERS: usize = 32_766;
-const ROWS_PER_STATEMENT: usize = 64;
-
 pub struct SqliteSink(pub Settings);
 
 impl Sink for SqliteSink {
@@ -601,24 +597,19 @@ impl Dialect for Sqlite {
                 Some((check, refused(&stage.table.name, column)))
             })
             .collect();
-        let rows = (MAX_PARAMETERS / names.len().max(1)).clamp(1, ROWS_PER_STATEMENT);
-        let insert = |rows: usize| {
-            let row = format!("({})", vec!["?"; names.len()].join(", "));
-            let sql = format!(
-                "INSERT INTO {} ({}) VALUES {}",
-                stage.table.sql(),
-                names.join(", "),
-                vec![row; rows].join(", ")
-            );
-            strict(sql, target.as_ref().map_or("", |t| &t.sql))
-        };
+        // One row for each statement: SQLite runs that faster than a list of many.
+        let insert = format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            stage.table.sql(),
+            names.join(", "),
+            vec!["?"; names.len()].join(", ")
+        );
+        let insert = strict(insert, target.as_ref().map_or("", |t| &t.sql));
         let shared = locked(&self.shared)?;
         let interrupt = shared.connection.get_interrupt_handle();
         Ok(Box::new(Lane {
             shared: self.shared.clone(),
-            many: insert(rows),
-            one: insert(1),
-            rows_per_statement: rows,
+            insert,
             checks,
             direct: stage.direct,
             cancel: cancel.clone(),
@@ -835,9 +826,7 @@ enum Check {
 /// Inserts one lane's rows through the one connection.
 struct Lane {
     shared: Arc<Mutex<Shared>>,
-    many: String,
-    one: String,
-    rows_per_statement: usize,
+    insert: String,
     /// By column: what the target would change, and the error to give then.
     checks: Vec<Option<(Check, Error)>>,
     direct: bool,
@@ -857,31 +846,18 @@ impl StageWriter for Lane {
         let mut scratch = String::new();
         let mut added = 0;
         {
-            let connection = &shared.connection;
-            let mut insert = |sql: &str, from: usize, rows: usize| -> Result<()> {
-                let mut statement = connection.prepare_cached(sql).map_err(db::failed)?;
-                let mut parameter = 1;
-                for row in from..from + rows {
-                    for (values, check) in columns.iter().zip(&self.checks) {
-                        if let Some((check, refused)) = check {
-                            if !values.passes(*check, row) {
-                                return Err(refused.clone());
-                            }
+            let mut statement =
+                shared.connection.prepare_cached(&self.insert).map_err(db::failed)?;
+            for row in 0..batch.num_rows() {
+                for (i, (values, check)) in columns.iter().zip(&self.checks).enumerate() {
+                    if let Some((check, refused)) = check {
+                        if !values.passes(*check, row) {
+                            return Err(refused.clone());
                         }
-                        values.bind(&mut statement, parameter, row, &mut scratch)?;
-                        parameter += 1;
                     }
+                    values.bind(&mut statement, i + 1, row, &mut scratch)?;
                 }
                 added += statement.raw_execute().map_err(db::failed)? as u64;
-                Ok(())
-            };
-            let per = self.rows_per_statement;
-            let whole = batch.num_rows() / per * per;
-            for from in (0..whole).step_by(per) {
-                insert(&self.many, from, per)?;
-            }
-            for from in whole..batch.num_rows() {
-                insert(&self.one, from, 1)?;
             }
         }
         if self.direct {

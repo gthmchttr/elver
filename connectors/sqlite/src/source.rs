@@ -850,21 +850,22 @@ fn append(
         }
         Builder::Decimal(b) => {
             let T::Decimal { precision, scale } = *ty else { return false };
+            let parsed = |text: &str| types::parse_decimal(text, precision, scale);
             let number = match value {
                 Integer(v) => {
                     scratch.clear();
                     let _ = write!(scratch, "{v}");
-                    Some(scratch.as_str())
+                    parsed(scratch)
                 }
-                // The shortest text that gives this number back.
-                Real(v) => {
+                Real(v) => types::short_decimal(v, precision, scale).or_else(|| {
+                    // The shortest text that gives this number back.
                     scratch.clear();
                     let _ = write!(scratch, "{v}");
-                    Some(scratch.as_str())
-                }
-                _ => text(),
+                    parsed(scratch)
+                }),
+                _ => text().and_then(parsed),
             };
-            put!(b, number.and_then(|n| types::parse_decimal(n, precision, scale)))
+            put!(b, number)
         }
         Builder::Text(b) => match (ty, value) {
             (T::Text, _) => put!(b, text()),

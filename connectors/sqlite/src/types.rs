@@ -252,6 +252,18 @@ pub fn parse_decimal(text: &str, precision: u8, scale: i8) -> Option<i128> {
     Some(if negative { -value } else { value })
 }
 
+/// The unscaled value of a number with few digits, which is most of them, without writing it out.
+/// `None` also for numbers that only the text can decide.
+pub fn short_decimal(value: f64, precision: u8, scale: i8) -> Option<i128> {
+    // Up to here there is one number of this scale for each float.
+    const EXACT: f64 = 1e15;
+    let power = 10f64.powi(i32::from(scale.clamp(0, 15)));
+    let unscaled = (value * power).round();
+    let kept = scale <= 15 && unscaled.abs() < EXACT && unscaled / power == value;
+    let unscaled = unscaled as i128;
+    (kept && unscaled.unsigned_abs() < 10u128.pow(precision.into())).then_some(unscaled)
+}
+
 pub fn write_decimal(out: &mut String, unscaled: i128, scale: i8) {
     let sign = if unscaled < 0 { "-" } else { "" };
     let magnitude = unscaled.unsigned_abs();
@@ -468,6 +480,21 @@ pub fn micros(value: ValueRef, form: Form) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reals_read_as_the_decimal_their_shortest_text_says() {
+        let odd = [0.0, -0.0, 0.1 + 0.2, 1e15, 1e-7, f64::INFINITY, f64::NAN, -99.995];
+        let many = (-200_000i64..200_000).map(|i| i as f64 * 0.01 + (i % 7) as f64 * 0.001);
+        for v in odd.into_iter().chain(many) {
+            for (precision, scale) in [(10, 2), (4, 2), (38, 10), (20, 0)] {
+                let text = parse_decimal(&v.to_string(), precision, scale);
+                let short = short_decimal(v, precision, scale);
+                assert!(short.is_none() || short == text, "{v} ({precision},{scale})");
+            }
+        }
+        assert_eq!(short_decimal(12.5, 10, 2), Some(1250));
+        assert_eq!(short_decimal(1.005, 10, 2), None);
+    }
 
     #[test]
     fn every_type_written_is_read_back_and_keeps_its_values() {
