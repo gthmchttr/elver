@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV and DuckDB have a connector, each as source and sink; Postgres, SQLite and JSON are next.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Postgres, SQLite and DuckDB each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, object storage, Windows.
 
@@ -90,7 +90,6 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - Merge always deduplicates in core. DuckDB silently keeps the *first* duplicate in a batch; Postgres raises an error.
 
 ## Connector notes
-For Postgres, SQLite and JSON these are the intended design.
 - **CSV:** many files and globs, gzip and zstd. Resume keeps the list of files already loaded.
 - **CSV:** own tokenizer, because `""` and an empty field must differ. Parallel splitting by quote parity, verified at each boundary.
 - **Postgres (15–19, direct connection):** binary `COPY`. Append is one direct `COPY` in the committing transaction. Replace loads a logged table and swaps it by rename, unless views, grants or foreign keys depend on the target (a rename leaves views reading the old table); then truncate and insert. Merge uses unlogged staging, whose count is checked inside the commit because it is emptied by a server crash.
@@ -117,6 +116,16 @@ Everything is 0.0.1 and nothing promises compatibility: change whatever is wrong
 ## State of the work
 | Exists | Next |
 |---|---|
-| Protocol, SDK with a shared SQL sink, conformance suite, runner, `elver` command, CSV, DuckDB | Postgres with change capture, SQLite, JSON; benchmarks; installing connectors |
+| Protocol, SDK with a shared SQL sink, conformance suite, runner, `elver` command, connectors for CSV, JSON, Postgres (with change capture), SQLite and DuckDB, release workflow | First release |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.2M CSV → SQLite on a 4-core machine; process overhead under 5%.
+
+**Measured** with 6,001,215 rows of TPC-H `lineitem` (731 MB as CSV) on 4 cores, medians of 3 or 5 runs:
+
+| From CSV to | Time | Rows per second | Target |
+|---|---|---|---|
+| DuckDB, new table or replace | 2.57 s | 2.33M | 2.76 s (DuckDB alone: 2.21 s) |
+| Postgres 18, append | 2.96 s | 2.03M | 1.5M rows/s |
+| SQLite, append | 5.35 s | 1.12M | 1.2M rows/s |
+
+Moving data between the two processes takes about 4% of the CPU time of a load into DuckDB. All 25 pairs of source and destination return exactly the rows that went in.

@@ -65,6 +65,10 @@ options:
   together: true   # read all streams from one moment and commit them at once
 ```
 
+Streams that depend on each other, such as orders and their lines, belong together: with
+`read: resume`, `together: true` makes every commit hold the changes of all of them up to the same
+moment.
+
 A pipeline finds its place by its name. If you rename the file or change `name`, `elver plan` says
 that the target was last loaded under the old name; keep `name: <old name>` to continue where it
 stopped. A pipeline that appends refuses to load until you do.

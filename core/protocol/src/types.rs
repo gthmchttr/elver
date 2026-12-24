@@ -15,7 +15,8 @@ pub enum ColumnType {
         precision: u8,
         scale: i8,
     },
-    /// Exact decimal text, for numbers with no declared or representable precision.
+    /// Exact decimal text, for numbers with no declared or representable precision. A source that has
+    /// them may also send `NaN`, `Infinity` and `-Infinity`; a sink that cannot hold one refuses it.
     NumericText,
     Text,
     Binary,
