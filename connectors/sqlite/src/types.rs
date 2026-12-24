@@ -282,7 +282,8 @@ fn push_digits(out: &mut String, mut value: u128, width: usize) {
         value /= 10;
     }
     let at = at.min(digits.len().saturating_sub(width));
-    out.extend(digits[at..].iter().map(|&d| char::from(d)));
+    // Digits are ASCII.
+    out.push_str(std::str::from_utf8(&digits[at..]).unwrap_or_default());
 }
 
 pub fn write_decimal(out: &mut String, unscaled: i128, scale: i8) {
@@ -395,11 +396,21 @@ pub fn write_date(out: &mut String, days: i64) -> bool {
     if !(0..=9999).contains(&year) {
         return false;
     }
-    push_digits(out, year as u128, 4);
-    for part in [month, day] {
-        out.push('-');
-        push_digits(out, part as u128, 2);
-    }
+    // Dates are most of what is written here, so all ten bytes at once.
+    let digit = |v: i64| b'0' + (v % 10) as u8;
+    let text = [
+        digit(year / 1000),
+        digit(year / 100),
+        digit(year / 10),
+        digit(year),
+        b'-',
+        digit(month / 10),
+        digit(month),
+        b'-',
+        digit(day / 10),
+        digit(day),
+    ];
+    out.push_str(std::str::from_utf8(&text).unwrap_or_default());
     true
 }
 
