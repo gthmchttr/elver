@@ -7,6 +7,7 @@ description = "Elver source and sink for DuckDB 2.x database files"
 version = "0.0.1"
 edition = "2021"
 rust-version = "1.89"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [lints.rust]

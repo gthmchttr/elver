@@ -1,0 +1,133 @@
+name: Release
+# A version tag ends in a draft release that a person publishes. A pull request that changes how
+# releases are built tries the build and the installer, and stops there.
+# No job restores a cache, so nothing a pull request ran can reach a released program.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, install.sh, tools/**]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+jobs:
+  # Refuses a tag that is not the version of the code, or a commit that has not passed CI.
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: python3 tools/check_index.py
+      - if: github.event_name == 'push'
+        run: python3 tools/release.py check-version "$GITHUB_REF_NAME"
+      - if: github.event_name == 'push'
+        run: python3 tools/release.py check-ci "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # CI on main tests only the connectors a change touched, so test them all here.
+  connectors:
+    if: github.event_name == 'push'
+    needs: gate
+    uses: ./.github/workflows/connectors.yml
+    with: { all: true }
+
+  build:
+    needs: gate
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      # glibc 2.28, as RHEL 8 has.
+      BUILD_IMAGE: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build on an old system
+        run: |
+          mkdir -p target/release-bin # or the container would make target/ root's
+          python3 tools/release.py projects |
+            docker run --rm --interactive --env CARGO_TERM_COLOR \
+              --volume "$PWD:/src" --volume "$(rustc --print sysroot):/rust:ro" --workdir /src \
+              "$BUILD_IMAGE" sh tools/build-release.sh target/release-bin
+      - name: Check the glibc the programs need
+        run: python3 tools/check_glibc.py target/release-bin/*
+      - name: Collect third-party licences
+        run: |
+          tools/get-cargo-about.sh "$RUNNER_TEMP/bin"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          mkdir -p target/licences
+          python3 tools/release.py projects | while read -r program _; do
+            python3 tools/release.py licences "$program" "target/licences/$program.txt" </dev/null
+          done
+      - run: python3 tools/release.py package "$TARGET" target/release-bin target/licences dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  # Apart from the release job, because the programs it runs must not hold that job's tokens.
+  install:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: dist-*, path: dist, merge-multiple: true }
+      - run: python3 tools/release.py checksums dist
+      - name: Install from these archives with install.sh
+        run: tools/smoke-install.sh dist
+
+  # The only job that may write. It runs no program that was built or downloaded here.
+  release:
+    if: github.event_name == 'push'
+    needs: [build, connectors, install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the draft release
+      id-token: write # signing the attestations
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: dist-*, path: dist, merge-multiple: true }
+      - run: python3 tools/release.py checksums dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*
+            install.sh
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "$GITHUB_REF_NAME" --generate-notes dist/* install.sh

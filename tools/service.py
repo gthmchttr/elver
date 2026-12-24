@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Servers that a connector's tests need, as described in connectors/index.toml.
+
+    service.py matrix NAMES         JSON list of jobs for the JSON list of connector names: one per
+                                    connector, or one per server version
+    service.py start NAME VERSION   start that server, wait until it answers, and put its address
+                                    into $GITHUB_ENV (VERSION may be empty: nothing to start)
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+import tomllib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONTAINER = "elver-test-service"
+
+
+class Failed(Exception):
+    pass
+
+
+def services(root=ROOT):
+    with open(os.path.join(root, "connectors", "index.toml"), "rb") as f:
+        index = tomllib.load(f)
+    return {c["name"]: c.get("service") for c in index.get("connector", [])}
+
+
+def matrix(names, root=ROOT):
+    known = services(root)
+    jobs = []
+    for name in names:
+        service = known.get(name)
+        versions = service["versions"] if service else [""]
+        jobs += [{"connector": name, "version": v} for v in versions]
+    return jobs
+
+
+def docker_run(service, version):
+    port = service["port"]
+    command = ["docker", "run", "--detach", "--name", CONTAINER, "--publish", f"127.0.0.1:{port}:{port}"]
+    for key, value in service.get("environment", {}).items():
+        command += ["--env", f"{key}={value}"]
+    return command + [f"{service['image']}:{version}", *service.get("args", [])]
+
+
+def start(name, version, root=ROOT, attempts=90, pause=1.0):
+    if not version:
+        return
+    service = services(root)[name]
+    if version not in service["versions"]:
+        raise Failed(f"{name} lists no version {version}")
+    subprocess.run(docker_run(service, version), check=True)
+    ready = ["docker", "exec", CONTAINER, *service["ready"]]
+    for _ in range(attempts):
+        if subprocess.run(ready, capture_output=True, check=False).returncode == 0:
+            break
+        time.sleep(pause)
+    else:
+        subprocess.run(["docker", "logs", CONTAINER], check=False)
+        raise Failed(f"{service['image']}:{version} did not become ready")
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+        f.write(f"{service['variable']}={service['url']}\n")
+
+
+def main(argv):
+    try:
+        if len(argv) == 3 and argv[1] == "matrix":
+            print(json.dumps(matrix(json.loads(argv[2])), separators=(",", ":")))
+        elif len(argv) == 4 and argv[1] == "start":
+            start(argv[2], argv[3])
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except (Failed, subprocess.CalledProcessError) as err:
+        print(f"service.py: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

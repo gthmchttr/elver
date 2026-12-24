@@ -6,6 +6,18 @@ Usage: check_index.py [ROOT]    (ROOT defaults to the repository this file is in
 Each connector is a directory directly in connectors/ with a Cargo.toml, whose name does not start
 with "_". Each one needs exactly one [[connector]] entry with name and path, and every entry must
 point at such a directory.
+
+An entry may have a [connector.service] table, for a server its tests need (tools/service.py starts
+it, one job for each version):
+
+    image = "postgres"                     Docker image, without a tag
+    versions = ["15", "16"]                its tags
+    port = 5432
+    variable = "ELVER_TEST_POSTGRES"       the tests get `url` in this environment variable
+    url = "postgres://postgres:secret@127.0.0.1:5432"
+    ready = ["pg_isready", "-h", "127.0.0.1"]   run inside the container until it succeeds
+    environment = { POSTGRES_PASSWORD = "secret" }    optional, for the server
+    args = ["-c", "wal_level=logical"]                optional, for the server
 """
 
 import os
@@ -14,6 +26,13 @@ import sys
 import tomllib
 
 NAME = re.compile(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")
+# These end up on a docker command line and in $GITHUB_ENV.
+IMAGE = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
+TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# A prefix of our own, so that an entry cannot replace PATH or the like.
+VARIABLE = re.compile(r"^ELVER_TEST_[A-Z0-9_]+$")
+REQUIRED = {"image", "versions", "port", "variable", "url", "ready"}
+OPTIONAL = {"environment", "args"}
 
 
 def connector_dirs(root):
@@ -27,6 +46,48 @@ def connector_dirs(root):
         if os.path.isfile(os.path.join(base, name, "Cargo.toml")):
             found.add(name)
     return found
+
+
+def one_line(value):
+    return isinstance(value, str) and value != "" and "\n" not in value and "\r" not in value
+
+
+def strings(value):
+    return isinstance(value, list) and all(one_line(v) for v in value)
+
+
+def service_problems(service):
+    if not isinstance(service, dict):
+        return ["service must be a table"]
+    errors = []
+    if missing := REQUIRED - set(service):
+        errors.append(f"service lacks {sorted(missing)}")
+    if unknown := set(service) - REQUIRED - OPTIONAL:
+        errors.append(f"service has unknown keys {sorted(unknown)}")
+
+    def matches(pattern):
+        return lambda v: isinstance(v, str) and pattern.fullmatch(v) is not None
+
+    checks = {
+        "image": (matches(IMAGE), "a Docker image name without a tag"),
+        "versions": (
+            lambda v: strings(v) and v and len(set(v)) == len(v) and all(map(TAG.fullmatch, v)),
+            "a list of different image tags",
+        ),
+        "port": (lambda v: type(v) is int and 0 < v < 65536, "a port number"),
+        "variable": (matches(VARIABLE), "a name starting with ELVER_TEST_"),
+        "url": (one_line, "one line of text"),
+        "ready": (lambda v: strings(v) and v, "a command as a list of words"),
+        "environment": (
+            lambda v: isinstance(v, dict) and all(map(one_line, v.values())),
+            "a table of one-line texts",
+        ),
+        "args": (strings, "a list of words"),
+    }
+    for key, (good, wanted) in checks.items():
+        if key in service and not good(service[key]):
+            errors.append(f"service {key} must be {wanted}, got {service[key]!r}")
+    return errors
 
 
 def problems(root):
@@ -46,7 +107,7 @@ def problems(root):
         where = f"index.toml entry {i}"
         name = entry.get("name")
         path = entry.get("path")
-        extra = set(entry) - {"name", "path"}
+        extra = set(entry) - {"name", "path", "service"}
         if extra:
             errors.append(f"{where}: unknown keys {sorted(extra)}")
         if not isinstance(name, str) or not NAME.match(name):
@@ -57,6 +118,8 @@ def problems(root):
             errors.append(f"{where}: listed twice")
             continue
         seen[name] = path
+        if "service" in entry:
+            errors += [f"{where}: {p}" for p in service_problems(entry["service"])]
         if path != f"connectors/{name}":
             errors.append(f"{where}: path must be connectors/{name}, got {path!r}")
         if name not in connector_dirs(root):

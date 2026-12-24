@@ -2,7 +2,7 @@
 
 A fast, reliable tool for loading data from A to B. No server, no scheduler, no containers.
 
-**Status:** early, version 0.0.1. It loads CSV files and DuckDB databases, in either direction.
+**Status:** early, version 0.0.1. It loads CSV and JSON files, DuckDB and SQLite databases, in any direction.
 
 ```yaml
 # orders.yaml
@@ -23,8 +23,7 @@ elver run orders.yaml    # load
 ## Build
 ```sh
 (cd core && cargo build --release --locked)
-(cd connectors/csv && cargo build --release --locked)
-(cd connectors/duckdb && cargo build --release --locked)
+for c in csv json duckdb sqlite; do (cd connectors/$c && cargo build --release --locked); done
 ```
 Put `core/target/release/elver` and the `elver-connector-*` programs from each connector's `target/release` in one directory, and that directory in your `PATH`.
 
@@ -37,11 +36,13 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/config` | Reads pipeline files |
 | `core/protocol` | Messages and data framing between the runner and connectors |
 | `core/sdk` | What every connector is built on |
+| `core/files` | What connectors for files have in common |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
-| `connectors/` | One independent project per connector: `csv`, `duckdb` |
+| `connectors/` | One independent project per connector: `csv`, `json`, `duckdb`, `sqlite` |
 | `docs/cli.md` | The command, its output and exit codes |
 | `docs/pipeline-file.md` | Everything a pipeline file can say |
 | `docs/design.md` | Decisions and why |
+| `docs/releasing.md` | How a release is made and installed |
 | `docs/connectors.md` | How to build a connector, written for AI agents and people |
 
 ```sh
