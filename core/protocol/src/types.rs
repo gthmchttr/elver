@@ -122,7 +122,8 @@ impl ColumnType {
 
 impl Schema {
     /// What `target` needs before rows of this schema fit. Fails if only a lossy change would do.
-    /// Columns that disappeared from the source stay in the target and become null.
+    /// Columns that only the target has stay: null in new rows, untouched in rows a merge updates.
+    /// They may be the user's own.
     pub fn changes_for(&self, target: &Schema) -> Result<Vec<SchemaChange>> {
         let mut out = vec![];
         for f in &self.fields {
