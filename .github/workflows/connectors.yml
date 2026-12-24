@@ -4,6 +4,12 @@ on:
   merge_group:
   push:
     branches: [main]
+  # The release runs every connector's tests on the commit it releases.
+  workflow_call:
+    inputs:
+      all:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +22,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Decides which connectors changed. An empty list is normal: the matrix jobs are then skipped.
+  # Decides which connectors changed, with one job for each server version one of them needs. An empty list is normal: the matrix jobs are then skipped.
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -28,10 +34,13 @@ jobs:
       - name: List affected connectors
         id: affected
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+          # An empty base selects every connector.
+          BASE: ${{ !inputs.all && (github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before) || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
         run: |
-          list="$(python3 tools/affected.py "$BASE" "$HEAD")"
+          python3 tools/check_index.py
+          names="$(python3 tools/affected.py "$BASE" "$HEAD")"
+          list="$(python3 tools/service.py matrix "$names")"
           echo "Testing: $list"
           echo "connectors=$list" >> "$GITHUB_OUTPUT"
 
@@ -42,7 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
-      - name: Test affected.py and check_index.py
+      - name: Test the scripts in tools/ and install.sh
         run: |
           python3 -m unittest discover -s tools -p 'test_*.py' -v
           python3 tools/check_index.py
@@ -58,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        connector: ${{ fromJSON(needs.plan.outputs.connectors) }}
+        include: ${{ fromJSON(needs.plan.outputs.connectors) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -69,6 +78,12 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with: { workspaces: "${{ env.CONNECTOR_DIR }}" }
+      - name: Start the server its tests need
+        if: matrix.version != ''
+        env:
+          CONNECTOR: ${{ matrix.connector }}
+          VERSION: ${{ matrix.version }}
+        run: python3 tools/service.py start "$CONNECTOR" "$VERSION"
       - name: Format
         run: cd "$CONNECTOR_DIR" && cargo fmt --check
       - name: Clippy

@@ -94,7 +94,8 @@ class AffectedTests(unittest.TestCase):
 
     def test_shared_trigger_paths_select_every_connector(self):
         for trigger in ["core/protocol/src/lib.rs", "core/sdk/src/lib.rs",
-                        "core/testkit/src/lib.rs", "tools/affected.py", ".github/workflows/ci.yml"]:
+                        "core/testkit/src/lib.rs", "tools/affected.py", ".github/workflows/ci.yml",
+                        "connectors/index.toml"]:
             with self.subTest(trigger=trigger):
                 base = self.base_with("alpha", "beta", "gamma")
                 head = self.repo.commit([trigger])
@@ -102,7 +103,7 @@ class AffectedTests(unittest.TestCase):
 
     def test_docs_and_other_core_crates_select_nothing(self):
         for changed in ["docs/design.md", "README.md", "core/runner/src/lib.rs",
-                        "core/config/src/lib.rs", "core/Cargo.lock", "connectors/index.toml"]:
+                        "core/config/src/lib.rs", "core/Cargo.lock"]:
             with self.subTest(changed=changed):
                 base = self.base_with("alpha")
                 head = self.repo.commit([changed])
