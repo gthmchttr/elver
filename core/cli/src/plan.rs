@@ -78,12 +78,12 @@ pub fn check(
         let named = pipeline.streams.iter().filter(|s| s.source.name != ALL).count() as u64;
         let streams = match pipeline.streams.len() as u64 - named {
             0 => count(named, "stream"),
-            _ if named == 0 => "every matching stream".into(),
-            _ => format!("{} and every matching one", count(named, "stream")),
+            _ if named == 0 => "all streams".into(),
+            _ => format!("{} and all others that match", count(named, "stream")),
         };
         let file_name = clean(&file.display().to_string());
         let mut out =
-            format!("{}      {file_name} is valid and names {streams}\n", style.good("ok"));
+            format!("{}      {file_name} is valid: {} to {}, {streams}\n", style.good("ok"));
         for ((role, end), reached) in ends.iter().zip(&reached) {
             let side = if *role == Role::Source { "source" } else { "destination" };
             match reached {

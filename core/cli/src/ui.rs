@@ -251,13 +251,16 @@ pub fn table(style: Style, columns: &[Column], rows: &[Vec<Cell>]) -> (String, V
         }
     }
     let line = |cells: &mut dyn Iterator<Item = String>, paint: &dyn Fn(usize, &str) -> String| {
-        let mut out = String::from(" ");
+        let mut out = String::new();
         for (i, (cell, width)) in cells.zip(&widths).enumerate() {
             let cell = fit(&cell, *width);
             let pad = " ".repeat(width.saturating_sub(cell.width()));
             let cell = paint(i, &cell);
-            out +=
-                &if columns[i].number { format!(" {pad}{cell}") } else { format!(" {cell}{pad}") };
+            out += &if columns[i].number {
+                format!("  {pad}{cell}")
+            } else {
+                format!("  {cell}{pad}")
+            };
         }
         out.trim_end().to_owned() + "\n"
     };

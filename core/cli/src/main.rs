@@ -193,12 +193,13 @@ fn main() -> ExitCode {
         | Command::Status { json, .. } => json.json,
         Command::Init { .. } | Command::Preview { .. } => false,
     };
+    let loading = matches!(command, Command::Run { .. });
     let mut connectors = Connectors::new(ui.clone());
     let result = execute(command, &ui, &mut connectors, &cancel);
     connectors.last_words();
     let code = match result {
         Ok(Outcome(code)) => code,
-        Err(refusal) => refuse(&ui, refusal, json, &connectors.scrub, &cancel),
+        Err(refusal) => refuse(&ui, refusal, (json, loading), &connectors.scrub, &cancel),
     };
     if cancel.is_set() {
         // A connector that was still starting is not known to anyone else.
@@ -315,8 +316,15 @@ fn state_path(given: Option<PathBuf>, file: Option<&Path>) -> Result<PathBuf, Ve
     })
 }
 
-/// Shows why a command got nowhere, and returns the exit code.
-fn refuse(ui: &Ui, refusal: Refusal, as_json: bool, scrub: &Scrub, cancel: &Cancel) -> u8 {
+/// Shows why a command got nowhere, and returns the exit code. Only for one that was `loading` is
+/// it news that the destination did not change.
+fn refuse(
+    ui: &Ui,
+    refusal: Refusal,
+    (as_json, loading): (bool, bool),
+    scrub: &Scrub,
+    cancel: &Cancel,
+) -> u8 {
     let failures = match refusal {
         Refusal::File(e) => {
             if as_json {
@@ -350,16 +358,20 @@ fn refuse(ui: &Ui, refusal: Refusal, as_json: bool, scrub: &Scrub, cancel: &Canc
         let problems: Vec<_> = failures.iter().map(failure_json).collect();
         print_json(ui, &json!({"status": status, "problems": problems}));
     } else if code == CANCELLED {
-        ui.say("Cancelled. Nothing was loaded.");
+        ui.say(if loading { "Cancelled. Nothing was loaded." } else { "Cancelled." });
     } else {
-        failures.iter().for_each(|f| ui.say(&failure_text(ui, f)));
+        failures.iter().for_each(|f| ui.say(&failure_text(ui, f, loading)));
     }
     code
 }
 
-fn failure_text(ui: &Ui, f: &Failure) -> String {
-    let style = ui.err();
-    format!("{} {}", style.bad("failed:"), style.wrap(&ui::clean_lines(&f.to_string()), 0))
+fn failure_text(ui: &Ui, f: &Failure, loading: bool) -> String {
+    let (style, mut text) = (ui.err(), f.to_string());
+    if !loading {
+        let stream = f.stream.as_ref().map(|s| format!("{s}: ")).unwrap_or_default();
+        text = format!("{stream}{}\n  next: {}", f.what, f.next);
+    }
+    format!("{} {}", style.bad("failed:"), style.wrap(&ui::clean_lines(&text), 0))
 }
 
 fn failure_json(f: &Failure) -> Value {

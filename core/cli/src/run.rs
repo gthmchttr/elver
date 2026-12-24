@@ -284,7 +284,7 @@ fn failures(ui: &Ui, streams: &[StreamReport]) {
         }
     }
     for f in shown {
-        ui.say(&format!("\n{}", failure_text(ui, f)));
+        ui.say(&format!("\n{}", failure_text(ui, f, true)));
     }
     if !waiting.is_empty() {
         let text =
