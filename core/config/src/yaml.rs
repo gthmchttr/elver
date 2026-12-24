@@ -25,8 +25,6 @@ pub(crate) struct Scalar {
     pub value: Value,
     /// The characters of the value, so `1.10` stays `1.10` where a name is wanted.
     pub text: String,
-    /// Neither quoted nor a block, so it may be a number or a boolean.
-    pub plain: bool,
 }
 
 pub(crate) struct Key {
@@ -146,7 +144,7 @@ impl<'a> Reader<'a, '_> {
                 let text = unmask(&raw);
                 let plain = style == ScalarStyle::Plain;
                 let value = if plain { resolve(&text) } else { Value::String(text.clone()) };
-                (anchor, tag.is_some(), Kind::Scalar(Scalar { value, text, plain }))
+                (anchor, tag.is_some(), Kind::Scalar(Scalar { value, text }))
             }
             Event::SequenceStart(anchor, tag) => {
                 let mut items = vec![];
