@@ -22,8 +22,13 @@ Written for AI agents, and useful to people. Read `core/sdk/src/traits.rs` first
 - `commit` applies data, state and receipts of all targets in one atomic step, and counts staged rows inside it.
 - If the connection drops during `commit`, return `CommitUnknown`. Any other error promises that nothing changed.
 
+- `last_commit` belongs to the pipeline that calls `lock`. Several pipelines may load one target, each with its own position, so store receipts by pipeline and target, and never return another pipeline's.
+- A commit without rows still creates the target, with its columns, and still leaves a receipt. An empty table is a result; a missing one is not.
+
 ## Errors
 The class decides what the runner does, so choose it carefully: `Transient` is retried, `BadData`, `Config` and `Schema` are not. Say what failed and what the user can do about it.
+
+`LaneBroken` comes from the SDK: pass errors of `LaneWriter` on as they are, or the runner may blame the wrong side. If a file or database is held by another process and the system says which one, include it as `(PID 123)`. Elver then recognises its own other end and explains that instead of trying again.
 
 ## Speed
 - Use the system's bulk path (`COPY`, appenders), not row-by-row statements.
@@ -31,5 +36,34 @@ The class decides what the runner does, so choose it carefully: `Transient` is r
 - Register `Cancel::on_cancel` for every blocking native call.
 - Measure time, CPU and peak memory against the system's own loader.
 
+## Stopping
+A connector must not outlive its runner. The SDK cancels as soon as the runner is gone, and ends the process five seconds later if it is still there, whatever it is doing. The next run must cope with that at any moment, as with any crash.
+
+## The conformance suite
+`elver-testkit` decides whether a connector is correct. It starts the real program, speaks the real protocol, and tests every `Feature` that is not declared as a limit, including kills in the middle of loads. It needs three things, in `tests/conformance.rs` of the connector (see `connectors/duckdb` and `connectors/csv`):
+
+1. **A `Harness`** that starts the program and makes sandboxes: an empty database or directory for each check.
+2. **A `Sandbox`** that prepares and changes source tables, reads targets, and creates bad rows and lost positions. Use the system's own library or tools, never the connector's code, or its mistakes stay hidden.
+3. **A test** that runs it:
+
+```rust
+impl Harness for MySystem {
+    fn command(&self) -> Command {
+        Command::new(env!("CARGO_BIN_EXE_elver-connector-mysystem"))
+    }
+    fn sandbox(&self, dir: &Path) -> Result<Box<dyn Sandbox>> { /* ... */ }
+}
+
+#[test]
+fn conformance() {
+    conformance::run(&MySystem, &Options::default()).assert();
+}
+```
+
+- `reads_as` says how the system presents a type it does not have, and `cannot_hold` which values it cannot store at all. If a situation can never arise, return `Staged::Impossible` with the reason. The report lists all of these, so a reviewer sees every exception.
+- A failure prints a seed. Repeat it with `ELVER_CONFORMANCE_SEED=<seed>`; `Options::only` runs single checks.
+- `ELVER_CONFORMANCE_ROUNDS` sets how often each crash test kills the connector: 12 by default, 1,000 before a release.
+- The suite tests what all systems share. Add your own tests for what only yours has: its types, its odd file formats, its locks.
+
 ## Done means
-Every feature not declared as a limit passes the testkit, including crashes at every step, and CI is green.
+Every feature not declared as a limit passes the conformance suite, including crashes at every step, and CI is green.
