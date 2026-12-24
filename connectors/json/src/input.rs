@@ -187,7 +187,7 @@ fn lines(
                     (p.pos < end).then_some(more).or(issue.map(Wrong::Issue))
                 }
                 Err(Broken::Unfinished) => {
-                    Some(Wrong::Syntax("not valid JSON: the line ends in the middle of a value"))
+                    Some(Wrong::Syntax("the line ends in the middle of a value"))
                 }
                 Err(Broken::Wrong(why)) => Some(Wrong::Syntax(why)),
             };
