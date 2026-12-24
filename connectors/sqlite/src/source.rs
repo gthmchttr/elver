@@ -15,7 +15,7 @@ use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Result, Snapshot, Source}
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -329,7 +329,7 @@ impl Source for SqliteSource {
         drop(hook);
         Ok(Box::new(View {
             guard: Mutex::new(Some(guard)),
-            pool: Mutex::new(pool),
+            pool: Mutex::new(pool.into()),
             returned: Condvar::new(),
             relations,
             bounds,
@@ -594,7 +594,8 @@ struct View {
     /// Answers questions during planning.
     guard: Mutex<Option<Connection>>,
     /// Connections that no partition is using.
-    pool: Mutex<Vec<Connection>>,
+    /// Handed out in turn, so that none sits unused.
+    pool: Mutex<VecDeque<Connection>>,
     returned: Condvar,
     relations: Vec<Relation>,
     bounds: Vec<Option<CursorBounds>>,
@@ -613,7 +614,7 @@ impl View {
         let mut pool = self.pool.lock().map_err(poisoned)?;
         loop {
             cancel.check()?;
-            if let Some(connection) = pool.pop() {
+            if let Some(connection) = pool.pop_front() {
                 return Ok(connection);
             }
             let wait = self.returned.wait_timeout(pool, Duration::from_millis(50));
@@ -623,7 +624,7 @@ impl View {
 
     fn put_back(&self, connection: Connection) {
         if let Ok(mut pool) = self.pool.lock() {
-            pool.push(connection);
+            pool.push_back(connection);
             self.returned.notify_one();
         }
     }
