@@ -5,7 +5,6 @@
 use elver_sdk::protocol::ColumnType as T;
 use rusqlite::types::{Value as Sql, ValueRef};
 use std::cmp::Ordering;
-use std::fmt::Write;
 
 const DAY: i64 = 86_400_000_000;
 
@@ -264,17 +263,43 @@ pub fn short_decimal(value: f64, precision: u8, scale: i8) -> Option<i128> {
     (kept && unscaled.unsigned_abs() < 10u128.pow(precision.into())).then_some(unscaled)
 }
 
+// Values are written digit by digit: `write!` was a quarter of the writing thread's work.
+
+/// Appends a number with at least `width` digits.
+fn push_digits(out: &mut String, mut value: u128, width: usize) {
+    let mut digits = [b'0'; 40];
+    let mut at = digits.len();
+    // Dividing 64 bits is much faster than 128.
+    while value > u128::from(u64::MAX) {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    let mut value = value as u64;
+    while value > 0 {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    let at = at.min(digits.len().saturating_sub(width));
+    out.extend(digits[at..].iter().map(|&d| char::from(d)));
+}
+
 pub fn write_decimal(out: &mut String, unscaled: i128, scale: i8) {
-    let sign = if unscaled < 0 { "-" } else { "" };
+    if unscaled < 0 {
+        out.push('-');
+    }
     let magnitude = unscaled.unsigned_abs();
+    let places = usize::from(scale.unsigned_abs());
     if scale <= 0 {
-        let zeros = if unscaled == 0 { 0 } else { usize::from(scale.unsigned_abs()) };
-        let _ = write!(out, "{sign}{magnitude}{}", "0".repeat(zeros));
+        push_digits(out, magnitude, 1);
+        if unscaled != 0 {
+            out.extend(std::iter::repeat_n('0', places));
+        }
         return;
     }
-    let scale = usize::from(scale.unsigned_abs());
-    let _ = write!(out, "{sign}{magnitude:0>width$}", width = scale + 1);
-    out.insert(out.len() - scale, '.');
+    push_digits(out, magnitude, places + 1);
+    out.insert(out.len() - places, '.');
 }
 
 /// Would a column that stores numbers keep exactly this number? It keeps 64-bit integers, and
@@ -370,7 +395,11 @@ pub fn write_date(out: &mut String, days: i64) -> bool {
     if !(0..=9999).contains(&year) {
         return false;
     }
-    let _ = write!(out, "{year:04}-{month:02}-{day:02}");
+    push_digits(out, year as u128, 4);
+    for part in [month, day] {
+        out.push('-');
+        push_digits(out, part as u128, 2);
+    }
     true
 }
 
@@ -406,9 +435,14 @@ pub fn parse_time(text: &str) -> Option<i64> {
 
 pub fn write_time(out: &mut String, micros: i64) {
     let (seconds, fraction) = (micros / 1_000_000, micros % 1_000_000);
-    let _ = write!(out, "{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    push_digits(out, (seconds / 3600) as u128, 2);
+    for part in [seconds / 60 % 60, seconds % 60] {
+        out.push(':');
+        push_digits(out, part as u128, 2);
+    }
     if fraction != 0 {
-        let _ = write!(out, ".{fraction:06}");
+        out.push('.');
+        push_digits(out, fraction as u128, 6);
     }
 }
 
@@ -480,6 +514,19 @@ pub fn micros(value: ValueRef, form: Form) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digits_are_written_as_format_writes_them() {
+        let large = i128::from(u64::MAX);
+        let ends = [0, 1, -1, 9, 10, -100, large - 1, large, large + 1, i128::MAX, i128::MIN + 1];
+        for v in ends.into_iter().chain((0..2000).map(|i| (i - 1000) * 7919)) {
+            for width in [1usize, 2, 4, 20, 39] {
+                let mut out = String::new();
+                push_digits(&mut out, v.unsigned_abs(), width);
+                assert_eq!(out, format!("{:0width$}", v.unsigned_abs()));
+            }
+        }
+    }
 
     #[test]
     fn reals_read_as_the_decimal_their_shortest_text_says() {
