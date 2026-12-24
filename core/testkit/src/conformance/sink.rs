@@ -31,6 +31,7 @@ pub(super) const CASES: &[Case] = &[
     Case { name: "merge refuses null keys", needs: &[Merge, Sink], run: null_keys },
     Case { name: "changes apply by sequence", needs: &[Deletes, Merge, Sink], run: deletes },
     Case { name: "safe schema changes", needs: &[Alter, Sink], run: alter },
+    Case { name: "merge leaves other columns alone", needs: &[Merge, Sink], run: other_columns },
     Case { name: "a load in chunks", needs: &[Chunks, Sink], run: chunks },
     Case { name: "several targets commit together", needs: &[CommitTogether, Sink], run: together },
 ];
@@ -417,6 +418,25 @@ fn deletes(ctx: &Ctx) -> CheckResult {
     drive::load(ctx, "second", &[put(second)])?;
     let expected = [pair(1, "newest"), pair(2, "again")];
     target_holds(ctx, &table, &expected, "after deletes")?;
+    Ok(Done::Checked)
+}
+
+/// Users add columns of their own to a target, and a merge must not erase them.
+fn other_columns(ctx: &Ctx) -> CheckResult {
+    let columns = [("id", T::Int64), ("v", T::Text), ("note", T::Text)];
+    let table = TableDef::new("annotated", &columns, &["id"]);
+    let row = |id, v: &str, note: Cell| vec![Cell::Int(id), Cell::text(v), note];
+    let old = vec![row(1, "a", Cell::text("mine")), row(2, "b", Cell::text("kept"))];
+    drive::load(ctx, "all", &[Put::new(&table, WriteMode::Merge, old)])?;
+    let fewer = TableDef::new("annotated", &columns[..2], &["id"]);
+    let new = vec![pair(1, "changed"), pair(3, "new")];
+    drive::load(ctx, "fewer", &[Put::new(&fewer, WriteMode::Merge, new)])?;
+    let expected = vec![
+        row(1, "changed", Cell::text("mine")),
+        row(2, "b", Cell::text("kept")),
+        row(3, "new", Cell::Null),
+    ];
+    target_holds(ctx, &table, &expected, "after a merge without one of the columns")?;
     Ok(Done::Checked)
 }
 

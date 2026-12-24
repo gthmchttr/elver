@@ -61,6 +61,14 @@ pub enum Change {
     },
 }
 
+/// What a sandbox could do about a situation it was asked to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Staged {
+    Done,
+    /// It can never happen in this system, for this reason. The report shows it.
+    Impossible(String),
+}
+
 /// One isolated database. All access goes around the connector, with the system's own tools.
 pub trait Sandbox: Sync {
     /// Settings for the connector as a source, pointing at this sandbox.
@@ -74,16 +82,11 @@ pub trait Sandbox: Sync {
     /// `None` if there is no such target. It must fail if the target lacks one of the columns or
     /// has others. May be called while the sink is committing.
     fn read_target(&self, table: &TableDef) -> Result<Option<Vec<Row>>>;
-    /// Adds a row the source cannot represent (text in a number column, a torn line). `None` if
-    /// the system can never hold one.
-    fn corrupt(&self, _table: &TableDef) -> Option<Result<()>> {
-        None
-    }
+    /// Adds a row the source cannot represent (text in a number column, a torn line).
+    fn corrupt(&self, table: &TableDef) -> Result<Staged>;
     /// Makes positions handed out before this call unusable: trim the log, expire the token.
-    /// `None` if the system never loses a position.
-    fn lose_position(&self, _table: &TableDef) -> Option<Result<()>> {
-        None
-    }
+    /// Only called if the connector supports `resume`.
+    fn lose_position(&self, table: &TableDef) -> Result<Staged>;
 }
 
 #[derive(Debug, Clone)]
@@ -114,7 +117,7 @@ pub enum Outcome {
     Failed(String),
     /// The connector declares the system cannot do this, for this reason.
     Limit(String),
-    /// The harness cannot set the situation up, so nothing is known about it.
+    /// The situation cannot arise in this system, on the harness's word.
     NotTested(String),
 }
 

@@ -1,7 +1,7 @@
 //! Proof that the suite works: the ledger passes it, and every broken variant of it fails.
 
 use elver_protocol::{Error, Result};
-use elver_testkit::conformance::{self, Change, Harness, Options, Report, Sandbox};
+use elver_testkit::conformance::{self, Change, Harness, Options, Report, Sandbox, Staged};
 use elver_testkit::data::{Cell, Row, TableDef};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -106,12 +106,12 @@ impl Sandbox for Files {
             .map_err(|e| Error::fatal(e.to_string()))?;
         Ok(Some(rows.iter().map(|r| at.iter().map(|&i| r[i].clone()).collect()).collect()))
     }
-    fn corrupt(&self, table: &TableDef) -> Option<Result<()>> {
+    fn corrupt(&self, table: &TableDef) -> Result<Staged> {
         let row = vec![Cell::Int(-1), Cell::text("torn")];
-        Some(self.push(table, &row, false, true))
+        self.push(table, &row, false, true).map(|()| Staged::Done)
     }
-    fn lose_position(&self, _: &TableDef) -> Option<Result<()>> {
-        Some(self.change_log(|log| {
+    fn lose_position(&self, _: &TableDef) -> Result<Staged> {
+        self.change_log(|log| {
             let events = std::mem::replace(&mut log["events"], json!([]));
             for event in events.as_array().unwrap() {
                 let name = event["stream"].as_str().unwrap().to_string();
@@ -127,7 +127,8 @@ impl Sandbox for Files {
             }
             let first = log["first"].as_u64().unwrap() + events.as_array().unwrap().len() as u64;
             log["first"] = first.into();
-        }))
+        })?;
+        Ok(Staged::Done)
     }
 }
 
@@ -195,6 +196,10 @@ fn half_stored_receipts_are_caught() {
 #[test]
 fn a_view_that_moves_is_caught() {
     caught_by("live_view", "one view from open to last read");
+}
+#[test]
+fn erasing_other_columns_is_caught() {
+    caught_by("wipe_columns", "merge leaves other columns alone");
 }
 #[test]
 fn skipping_a_lost_position_is_caught() {

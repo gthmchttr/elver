@@ -2,7 +2,7 @@
 
 use super::drive::{self, read_spec, Conn};
 use super::values::{self, many, pair, pairs, same};
-use super::{ensure, Case, Change, CheckResult, Ctx, Done};
+use super::{ensure, Case, Change, CheckResult, Ctx, Done, Staged};
 use crate::data::{Cell, Row, TableDef};
 use elver_protocol::{ColumnType as T, *};
 use std::collections::BTreeMap;
@@ -328,9 +328,8 @@ fn together(ctx: &Ctx) -> CheckResult {
 
 fn bad_rows(ctx: &Ctx) -> CheckResult {
     let (table, rows) = seed(ctx, &pairs("spoiled"), &many(0..50, "good"))?;
-    match ctx.sandbox.corrupt(&table) {
-        None => return Ok(Done::NotTested("the harness cannot make a bad row".into())),
-        Some(done) => done?,
+    if let Staged::Impossible(why) = ctx.sandbox.corrupt(&table)? {
+        return Ok(Done::NotTested(why));
     }
     let attempt = |max_rejected| -> Result<(Vec<Row>, Rejected)> {
         let source = Conn::source(ctx)?;
@@ -673,9 +672,8 @@ fn acknowledge(ctx: &Ctx) -> CheckResult {
 fn position_lost(ctx: &Ctx) -> CheckResult {
     let mut feed = Feed::start(ctx, "trimmed")?;
     feed.change(ctx, 1)?;
-    match ctx.sandbox.lose_position(&feed.table) {
-        None => return Ok(Done::NotTested("the harness cannot lose a position".into())),
-        Some(done) => done?,
+    if let Staged::Impossible(why) = ctx.sandbox.lose_position(&feed.table)? {
+        return Ok(Done::NotTested(why));
     }
     match feed.read(None) {
         Ok(_) => ensure!(false, "read on from a position that was lost"),

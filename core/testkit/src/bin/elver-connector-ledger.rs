@@ -594,6 +594,15 @@ impl Locked {
             let deleted = extra.first() == Some(&Cell::Bool(true));
             latest.insert(key, (!deleted).then_some(row));
         }
+        // Columns the load does not have keep their values.
+        let loaded = |name: &str| load.schema.fields.iter().any(|f| f.name == name);
+        let names = def.schema.fields.iter().enumerate();
+        let others: Vec<_> = names.filter(|(_, f)| !loaded(&f.name)).map(|(i, _)| i).collect();
+        for old in table.rows.iter().filter(|_| !self.config.faulty("wipe_columns")) {
+            if let Some(Some(new)) = latest.get_mut(&def.key_of(old)) {
+                others.iter().for_each(|&i| new[i] = old[i].clone());
+            }
+        }
         table.rows.retain(|r| !latest.contains_key(&def.key_of(r)));
         table.rows.extend(latest.into_values().flatten());
         Ok(())
