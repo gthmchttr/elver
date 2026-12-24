@@ -44,14 +44,14 @@ trap cleanup EXIT
 cp -R "$template" "$dest"
 rm -rf "$dest/target"
 
-# Rename the package, binary and name() in every file. The lock file carries the package name too,
-# so the renamed project still builds with --locked.
-for file in "$dest/Cargo.toml" "$dest/Cargo.lock" "$dest/README.md" "$dest/src/main.rs"; do
+# Rename the package, binary and name() in every file.
+for file in "$dest/Cargo.toml" "$dest/README.md" "$dest/src/main.rs"; do
   sed -i.bak -e "s/elver-connector-example/elver-connector-$name/g" -e "s/\"example\"/\"$name\"/g" "$file"
   rm -f "$file.bak"
 done
 
-cargo build --locked --manifest-path "$dest/Cargo.toml"
+# Writes the lock file. The template has none, as it would go stale whenever core changes.
+cargo build --manifest-path "$dest/Cargo.toml"
 
 # The index is a list of [[connector]] blocks; appending keeps the comment at the top.
 printf '\n[[connector]]\nname = "%s"\npath = "connectors/%s"\n' "$name" "$name" >> "$index"
