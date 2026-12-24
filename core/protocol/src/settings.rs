@@ -1,0 +1,161 @@
+//! What a connector accepts in its configuration. One description drives validation, defaults,
+//! secret handling and documentation.
+
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SettingKind {
+    Text,
+    Int,
+    Bool,
+    Choice {
+        options: Vec<String>,
+    },
+    List,
+    /// Anything else. The connector must validate it.
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Setting {
+    pub name: String,
+    pub kind: SettingKind,
+    pub required: bool,
+    /// Never logged, and removed from every error message.
+    pub secret: bool,
+    pub default: Option<Value>,
+    pub help: String,
+}
+
+impl Setting {
+    pub fn required(name: &str, kind: SettingKind, help: &str) -> Self {
+        let (name, help) = (name.into(), help.into());
+        Self { name, kind, required: true, secret: false, default: None, help }
+    }
+    pub fn optional(name: &str, kind: SettingKind, help: &str) -> Self {
+        Self { required: false, ..Self::required(name, kind, help) }
+    }
+    pub fn default(mut self, value: impl Into<Value>) -> Self {
+        self.default = Some(value.into());
+        self.required = false;
+        self
+    }
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
+
+    fn accepts(&self, v: &Value) -> bool {
+        match &self.kind {
+            SettingKind::Text => v.is_string(),
+            SettingKind::Int => v.is_i64(),
+            SettingKind::Bool => v.is_boolean(),
+            SettingKind::Choice { options } => {
+                v.as_str().is_some_and(|s| options.iter().any(|o| o == s))
+            }
+            SettingKind::List => v.is_array(),
+            SettingKind::Json => true,
+        }
+    }
+    fn expected(&self) -> String {
+        match &self.kind {
+            SettingKind::Text => "text".into(),
+            SettingKind::Int => "a whole number".into(),
+            SettingKind::Bool => "true or false".into(),
+            SettingKind::Choice { options } => format!("one of: {}", options.join(", ")),
+            SettingKind::List => "a list".into(),
+            SettingKind::Json => "any value".into(),
+        }
+    }
+}
+
+/// Checks `config`, reports every problem at once and fills in defaults. Values are never quoted
+/// in errors, since a secret may have been put under the wrong name.
+pub fn validate(settings: &[Setting], config: Value) -> Result<Value> {
+    let mut config = match config {
+        Value::Null => Map::new(),
+        Value::Object(map) => map,
+        _ => return Err(Error::config("settings must be a mapping of names to values")),
+    };
+    config.retain(|_, v| !v.is_null());
+    let mut problems = vec![];
+    for name in config.keys().filter(|n| settings.iter().all(|s| s.name != **n)) {
+        let near = settings.iter().map(|s| (distance(name, &s.name), &s.name)).min();
+        problems.push(match near.filter(|(d, _)| *d <= 2) {
+            Some((_, near)) => format!("unknown setting {name:?}, did you mean {near:?}?"),
+            None => format!("unknown setting {name:?}"),
+        });
+    }
+    for s in settings {
+        match (config.get(&s.name), &s.default) {
+            (Some(v), _) if !s.accepts(v) => {
+                problems.push(format!("setting {:?} must be {}", s.name, s.expected()));
+            }
+            (None, Some(default)) => drop(config.insert(s.name.clone(), default.clone())),
+            (None, None) if s.required => problems.push(format!("missing setting {:?}", s.name)),
+            _ => {}
+        }
+    }
+    if problems.is_empty() {
+        Ok(Value::Object(config))
+    } else {
+        Err(Error::config(problems.join("; ")))
+    }
+}
+
+/// Edit distance.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let cost = diagonal + usize::from(x != *y);
+            diagonal = row[j + 1];
+            row[j + 1] = cost.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn settings() -> Vec<Setting> {
+        let modes = SettingKind::Choice { options: vec!["on".into(), "off".into()] };
+        vec![
+            Setting::required("host", SettingKind::Text, ""),
+            Setting::required("password", SettingKind::Text, "").secret(),
+            Setting::optional("port", SettingKind::Int, "").default(5432),
+            Setting::optional("tls", modes, ""),
+        ]
+    }
+
+    #[test]
+    fn fills_defaults_and_treats_null_as_absent() {
+        let got = validate(&settings(), json!({"host": "h", "password": "p", "tls": null}));
+        assert_eq!(got.unwrap(), json!({"host": "h", "password": "p", "port": 5432}));
+    }
+
+    #[test]
+    fn reports_every_problem_without_leaking_values() {
+        let bad = json!({"pasword": "hunter2", "port": "hunter3", "tls": "maybe"});
+        let e = validate(&settings(), bad).unwrap_err().message;
+        for part in [
+            r#"unknown setting "pasword", did you mean "password"?"#,
+            r#"missing setting "host""#,
+            r#"missing setting "password""#,
+            r#""port" must be a whole number"#,
+            r#""tls" must be one of: on, off"#,
+        ] {
+            assert!(e.contains(part), "{part} not in {e}");
+        }
+        assert!(!e.contains("hunter"), "{e}");
+    }
+}

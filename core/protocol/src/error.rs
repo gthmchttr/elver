@@ -10,6 +10,9 @@ pub enum ErrorClass {
     BadData,
     Config,
     Schema,
+    /// The source can no longer continue from the given position: a log was trimmed, a token
+    /// expired, a table was truncated. Only a full reload helps.
+    PositionLost,
     Fatal,
     Cancelled,
     /// A commit may or may not have been applied. Look the run up; never blindly retry.

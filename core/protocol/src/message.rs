@@ -1,4 +1,4 @@
-use crate::{Error, Schema};
+use crate::{lane_schema, Error, Result, Schema, SchemaChange, Setting};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -10,9 +10,10 @@ pub struct Version {
 }
 
 impl Version {
-    /// The version both sides can speak, if any.
+    /// The version both sides can speak, if any: majors must match and the lower minor is used.
+    /// Before 1.0 every minor may break the contract, so there it must match too.
     pub fn negotiate(self, other: Self) -> Option<Self> {
-        (self.major == other.major)
+        (self.major == other.major && (self.major > 0 || self.minor == other.minor))
             .then(|| Self { major: self.major, minor: self.minor.min(other.minor) })
     }
 }
@@ -26,7 +27,7 @@ pub struct RequestEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseEnvelope {
     pub id: u64,
-    pub result: Result<Response, Error>,
+    pub result: Result<Response>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,26 +43,39 @@ pub enum Request {
     Check,
     Discover,
 
-    /// Source: fix a consistent snapshot and report cursor bounds seen inside it.
-    OpenRead {
-        stream: StreamId,
-        cursor: Option<String>,
+    /// Source: fix one consistent view of all these streams. Later requests name a stream by its
+    /// index in this list.
+    OpenRead(OpenSpec),
+    /// Source: split one stream into partitions, within the open view.
+    PlanRead {
+        stream: u32,
+        spec: ReadSpec,
     },
-    /// Source: split the window into partitions, within the open snapshot.
-    PlanRead(ReadSpec),
     /// Source: stream one partition into a lane. Answers when the lane is finished.
     ReadPartition {
+        stream: u32,
         partition: Partition,
         lane: LaneSpec,
     },
+    /// Source: where the next read continues. Refused until every planned partition was read.
+    FinishRead,
+    /// Source: everything up to `position` is committed in the destination and may be released.
+    /// Needs no open read. May arrive twice, or late, after a crash.
+    Acknowledge {
+        position: Value,
+    },
 
-    /// Sink: take the target lock. State is only ever returned while holding it.
+    /// Sink: lock all these targets, which will commit together. State is only ever returned while
+    /// holding the lock. Later requests name a target by its index in this list.
     LockTarget {
         pipeline: String,
-        stream: StreamId,
+        streams: Vec<StreamId>,
         run_id: String,
     },
-    Prepare(LoadSpec),
+    /// Sink: one entry per locked target. May be repeated between chunks if a schema changes.
+    Prepare {
+        streams: Vec<StreamLoad>,
+    },
     /// Sink: start listening. Must be answered before the source is told to connect.
     BindLane {
         lane: LaneSpec,
@@ -71,13 +85,15 @@ pub enum Request {
         lane: LaneSpec,
         slot: Slot,
     },
-    /// Sink: make staged rows, state and receipt visible in one atomic step.
+    /// Sink: make staged rows, state and receipts of all targets visible in one atomic step.
     Commit(CommitSpec),
     /// Sink: was this chunk committed? Resolves `commit_unknown`. Requires the lock.
     LookupCommit {
         run_id: String,
         chunk: u32,
     },
+    /// Rows moved so far. Answered at once, even while lanes are busy.
+    Progress,
     Abort,
 
     /// Stops all work as soon as possible. Abort, LookupCommit and Shutdown still work.
@@ -90,14 +106,31 @@ pub enum Request {
 pub enum Response {
     Ok,
     Hello(ConnectorInfo),
-    Streams { streams: Vec<StreamInfo> },
+    Streams {
+        streams: Vec<StreamInfo>,
+    },
     ReadOpened(ReadOpened),
-    ReadPlan { schema: Schema, partitions: Vec<Partition> },
-    Read { rows: u64 },
-    Locked(TargetStatus),
+    ReadPlan(StreamPlan),
+    Read {
+        rows: u64,
+        rejected: Rejected,
+    },
+    ReadFinished(ReadEnd),
+    Locked {
+        streams: Vec<TargetStatus>,
+    },
     Written(WriteReceipt),
-    Committed(CommitReceipt),
-    Lookup { receipt: Option<CommitReceipt> },
+    /// One receipt per target.
+    Committed {
+        receipts: Vec<CommitReceipt>,
+    },
+    /// Either every target has a receipt for the chunk, or it was never committed.
+    Lookup {
+        receipts: Option<Vec<CommitReceipt>>,
+    },
+    Progress {
+        rows: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,23 +145,105 @@ pub struct ConnectorInfo {
     pub name: String,
     pub version: String,
     pub protocol: Version,
-    pub source: Option<SourceCaps>,
-    pub sink: Option<SinkCaps>,
+    pub capabilities: Capabilities,
+}
+
+/// Everything a connector may be asked to do. All of it is expected: a connector that lacks one
+/// must say so with a [`Limit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feature {
+    /// Being a source at all.
+    Source,
+    /// Reading a stream's current rows, as opposed to only what changed.
+    ReadTable,
+    /// Reporting bounds for, and filtering by, a cursor column.
+    Cursor,
+    /// Continuing from a position only it understands: a log offset, page token or file list.
+    Resume,
+    /// Reading several streams from one consistent view.
+    ReadTogether,
+    /// Being a sink at all.
+    Sink,
+    Append,
+    Replace,
+    Merge,
+    /// Applying deletes when merging.
+    Deletes,
+    /// Applying every [`SchemaChange`] to an existing target.
+    Alter,
+    /// Committing one load as several atomic chunks.
+    Chunks,
+    /// Committing several targets in one atomic step.
+    CommitTogether,
+}
+
+impl Feature {
+    pub const ALL: [Self; 13] = [
+        Self::Source,
+        Self::ReadTable,
+        Self::Cursor,
+        Self::Resume,
+        Self::ReadTogether,
+        Self::Sink,
+        Self::Append,
+        Self::Replace,
+        Self::Merge,
+        Self::Deletes,
+        Self::Alter,
+        Self::Chunks,
+        Self::CommitTogether,
+    ];
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Source => "be used as a source",
+            Self::ReadTable => "read whole tables",
+            Self::Cursor => "read incrementally by cursor",
+            Self::Resume => "continue from a saved position",
+            Self::ReadTogether => "read several streams from one consistent view",
+            Self::Sink => "be used as a sink",
+            Self::Append => "append",
+            Self::Replace => "replace",
+            Self::Merge => "merge",
+            Self::Deletes => "apply deletes",
+            Self::Alter => "alter an existing target",
+            Self::Chunks => "commit a load in chunks",
+            Self::CommitTogether => "commit several targets together",
+        }
+    }
+}
+
+/// Something the underlying system cannot do. "Not implemented yet" is not a reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    pub feature: Feature,
+    /// Shown to users, completing "cannot merge: ...".
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SourceCaps {
-    pub incremental: bool,
+pub struct Capabilities {
+    pub source_settings: Vec<Setting>,
+    pub sink_settings: Vec<Setting>,
     /// `None` means no limit.
     pub max_readers: Option<u32>,
+    pub max_writers: Option<u32>,
+    pub limits: Vec<Limit>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SinkCaps {
-    pub modes: Vec<WriteMode>,
-    pub max_writers: Option<u32>,
-    /// Can commit one load as several atomic chunks.
-    pub chunked: bool,
+impl Capabilities {
+    pub fn limit(mut self, feature: Feature, reason: &str) -> Self {
+        self.limits.push(Limit { feature, reason: reason.into() });
+        self
+    }
+
+    pub fn require(&self, feature: Feature) -> Result<()> {
+        match self.limits.iter().find(|l| l.feature == feature) {
+            None => Ok(()),
+            Some(l) => Err(Error::config(format!("cannot {}: {}", feature.describe(), l.reason))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -162,8 +277,69 @@ pub enum CursorValue {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenSpec {
+    pub streams: Vec<StreamOpen>,
+    pub mode: ReadMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamOpen {
+    pub stream: StreamId,
+    /// Column to report bounds for. Only for [`ReadMode::Table`].
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ReadMode {
+    /// Rows as they are now, optionally narrowed to a cursor window.
+    Table,
+    /// Whatever is new since `position`, or everything if there is none yet. Never waits for more
+    /// to arrive; [`ReadEnd::more`] says whether to read again straight away.
+    Resume {
+        position: Option<Value>,
+        /// Stop near this many rows, so an endless log is loaded in bounded commits.
+        max_rows: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadOpened {
-    pub cursor: Option<CursorBounds>,
+    /// One entry per stream.
+    pub cursors: Vec<Option<CursorBounds>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamPlan {
+    pub schema: Schema,
+    /// Rows are upserts and deletes, and the lane carries [`crate::DELETED`] and
+    /// [`crate::SEQUENCE`]. Upserts are always complete rows. An update that changes the key is a
+    /// delete plus an upsert.
+    pub changes: bool,
+    /// Identifies a row. Required for changes.
+    pub key: Vec<String>,
+    pub partitions: Vec<Partition>,
+}
+
+impl StreamPlan {
+    pub fn lane_schema(&self) -> Result<Schema> {
+        lane_schema(&self.schema, &self.key, self.changes)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReadEnd {
+    /// Set for [`ReadMode::Resume`] only. Stored with the data it follows.
+    pub position: Option<Value>,
+    pub more: bool,
+}
+
+/// Rows the source could not represent and was allowed to skip.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejected {
+    pub count: u64,
+    /// Where and why, for the first few.
+    pub samples: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +371,8 @@ pub struct ReadSpec {
     pub columns: Option<Vec<String>>,
     pub window: Option<Window>,
     pub target_partitions: u32,
+    /// Bad rows each partition may skip. Zero fails on the first one.
+    pub max_rejected: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,16 +405,52 @@ pub struct TargetStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LoadSpec {
+pub struct StreamLoad {
     pub schema: Schema,
     pub mode: WriteMode,
+    /// Needed for merge and for changes.
     pub key: Vec<String>,
+    /// Rows are changes, see [`StreamPlan::changes`]. Merge applies them; append keeps them all as
+    /// a history, including the two extra columns.
+    pub changes: bool,
+    /// What an existing target needs first. Computed by the runner with [`Schema::changes_for`].
+    pub alter: Vec<SchemaChange>,
     /// Among rows sharing a key, the highest value here wins, then the latest position.
     pub dedup_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl StreamLoad {
+    pub fn lane_schema(&self) -> Result<Schema> {
+        lane_schema(&self.schema, &self.key, self.changes)
+    }
+
+    /// Refuses what makes no sense or what the sink cannot do, before any data moves.
+    pub fn check(&self, sink: &Capabilities) -> Result<()> {
+        sink.require(match self.mode {
+            WriteMode::Append => Feature::Append,
+            WriteMode::Replace => Feature::Replace,
+            WriteMode::Merge => Feature::Merge,
+        })?;
+        if self.mode == WriteMode::Merge && self.key.is_empty() {
+            return Err(Error::config("merge needs a key"));
+        }
+        if self.mode == WriteMode::Merge && self.changes {
+            sink.require(Feature::Deletes)?;
+        }
+        if self.mode == WriteMode::Replace && self.changes {
+            let why = "changes can be merged or appended, not used to replace a table";
+            return Err(Error::config(why));
+        }
+        if !self.alter.is_empty() {
+            sink.require(Feature::Alter)?;
+        }
+        self.lane_schema().map(drop)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Slot {
+    pub stream: u32,
     pub partition: u32,
     pub chunk: u32,
 }
@@ -252,10 +466,30 @@ pub struct CommitSpec {
     pub chunk: u32,
     /// The final chunk. Replace becomes visible only now.
     pub last: bool,
+    /// One entry per target.
+    pub streams: Vec<StreamCommit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamCommit {
     /// The sink must refuse to commit if its staged row count differs.
     pub staged_rows: u64,
     /// Opaque runner state, stored with the data.
     pub state: Value,
+}
+
+impl CommitSpec {
+    /// The receipts a correct sink stores and returns.
+    pub fn receipts(&self, run_id: &str) -> Vec<CommitReceipt> {
+        let receipt = |s: &StreamCommit| CommitReceipt {
+            run_id: run_id.into(),
+            chunk: self.chunk,
+            last: self.last,
+            rows: s.staged_rows,
+            state: s.state.clone(),
+        };
+        self.streams.iter().map(receipt).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,6 +510,7 @@ mod tests {
         let v = |major, minor| Version { major, minor };
         assert_eq!(v(1, 4).negotiate(v(1, 2)), Some(v(1, 2)));
         assert_eq!(v(1, 0).negotiate(v(2, 0)), None);
+        assert_eq!(v(0, 1).negotiate(v(0, 2)), None, "0.x minors are breaking");
     }
 
     /// Older peers must tolerate fields added in a later minor version.
@@ -296,5 +531,29 @@ mod tests {
             let s = serde_json::to_string(&v).unwrap();
             assert_eq!(serde_json::from_str::<CursorValue>(&s).unwrap(), v);
         }
+    }
+
+    #[test]
+    fn everything_is_supported_unless_limited_with_a_reason() {
+        let csv = Capabilities::default().limit(Feature::Merge, "files have no keys");
+        for f in Feature::ALL {
+            assert_eq!(csv.require(f).is_ok(), f != Feature::Merge);
+        }
+        let load = |mode, changes, key: &[&str]| StreamLoad {
+            schema: Schema {
+                fields: vec![crate::Field::new("id", crate::ColumnType::Int64, false)],
+            },
+            mode,
+            key: key.iter().map(|k| k.to_string()).collect(),
+            changes,
+            alter: vec![],
+            dedup_cursor: None,
+        };
+        let e = load(WriteMode::Merge, false, &["id"]).check(&csv).unwrap_err();
+        assert_eq!(e.message, "cannot merge: files have no keys");
+        let all = Capabilities::default();
+        assert!(load(WriteMode::Merge, true, &["id"]).check(&all).is_ok());
+        assert!(load(WriteMode::Merge, false, &[]).check(&all).is_err());
+        assert!(load(WriteMode::Replace, true, &["id"]).check(&all).is_err());
     }
 }

@@ -3,7 +3,28 @@
 ## Goal
 Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. First connectors: CSV, JSON, Postgres, SQLite, DuckDB, each as source and sink.
 
-**Out of scope for v1:** scheduling, DAGs, a UI, transforms, change data capture, object storage, Windows.
+**Out of scope for v1:** scheduling, DAGs, a UI, transforms, object storage, Windows.
+
+## Who it is for
+People **use** Elver; connectors will mostly be **built by AI**. So:
+
+1. **Using it must be easy.** When a choice trades connector effort against user effort, the connector does the work.
+2. **Building a connector may be hard,** but the interface gives full control and the testkit is the judge.
+3. **One connector per system,** both source and sink, in one program.
+4. **Every connector supports everything** its system allows. Whatever is missing is declared as a limit with a reason, which users see: `cannot merge: files have no keys`. "Not implemented yet" is not a reason.
+
+## Using it (planned, the runner is not built)
+```yaml
+# orders.yaml
+from: { postgres: { url: ${PG_URL} } }
+to:   { duckdb: { path: warehouse.db } }
+streams: [public.orders, public.customers]
+```
+- That file is enough. Elver picks the sync mode from what both sides support and the table's key, and `elver plan` says what it chose and why. Every choice can be overridden, per stream.
+- `elver init` asks for the two systems, tests both, lists streams and writes the file. `elver check`, `plan`, `preview` (a few rows, nothing written), `run` and `status` do what they say.
+- Connectors are downloaded on first use and their versions are pinned in a lock file.
+- Settings are checked before anything runs, all problems at once, with suggestions for typos. Secrets come from the environment and never appear in messages.
+- Every error says what failed, whether the destination changed, and what to do next.
 
 ## Shape
 The runner (`elver`) starts one source and one sink program. It controls both over stdin/stdout and holds state. Data goes directly from source to sink over Unix sockets, as Arrow IPC streams.
@@ -61,27 +82,33 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - Merge always deduplicates in core. DuckDB silently keeps the *first* duplicate in a batch; Postgres raises an error.
 
 ## Connector notes
+- **CSV and JSON:** many files and globs, gzip and zstd. Resume keeps the list of files already loaded.
 - **CSV:** own tokenizer, because `""` and an empty field must differ. Parallel splitting by quote parity, verified at each boundary.
 - **Postgres (15–19, direct connection):** binary `COPY`. Append is one direct `COPY` in the committing transaction. Replace loads a logged table and swaps it by rename, unless views, grants or foreign keys depend on the target (a rename leaves views reading the old table); then truncate and insert. Merge uses unlogged staging, whose count is checked inside the commit because it is emptied by a server crash.
+- **Postgres change capture:** logical replication with `pgoutput`; the slot advances on acknowledge. Needs `wal_level=logical`.
 - **SQLite:** one writer, one transaction.
+- **SQLite and DuckDB** keep no change log, so resuming is a declared limit there; use a cursor.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run.
 
-## Scenarios the interface cannot express yet
-To settle before protocol 1.0, because each one changes the contract:
+## Beyond plain tables
+- **Change data capture.** A change lane has two extra columns: `_elver_deleted` and `_elver_seq`. The sequence orders changes across lanes, so reading stays parallel. Merge applies changes; append keeps them as a history.
+- **Positions.** `Resume` continues from an opaque value only the source understands: a log offset, page token or list of files already loaded. It is stored with the data it follows. The SDK withholds it until every planned partition was read.
+- **Acknowledge.** After a commit the source is told what it may release. If a crash prevents that, the next run repeats it from the committed state.
+- **Position lost.** If a log was trimmed or a token expired, the source must say so. Skipping silently is the worst outcome.
+- **Groups.** Several streams can be read from one consistent view and committed together. If only some targets hold a receipt, that is reported as an error.
+- **Bad rows.** Rejecting fails the run unless the user allowed a number; then the count and the first reasons are reported.
+- **Schema changes.** The runner computes safe ones (add, widen, allow null) and refuses the rest.
+- **Commit outcome.** A panic or a wrong receipt during a commit counts as *unknown*, never as failed, because a retry could load the data twice.
 
-1. **Change data capture:** rows carry no insert/update/delete marker, and merge cannot delete.
-2. **Opaque positions:** a cursor must be a typed value with a known maximum. Log positions and API page tokens are neither.
-3. **Commit acknowledgement:** a source is never told that its data was committed, so it cannot safely release a replication slot or queue message.
-4. **Several tables in one snapshot:** each stream opens its own, so related tables can be from different moments.
-5. **Settings description:** a connector cannot tell the runner which settings it accepts.
+**Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), endless streaming (use repeated bounded reads), and nested types other than JSON text.
 
 ## Plan
 | Phase | Work |
 |---|---|
-| 0 | Protocol, SDK contracts, fake connector, CI (**done**) |
-| 1 | SDK helpers · runner and SQLite state · full testkit |
+| 0 | Protocol 0.2, SDK contracts, two test connectors, CI (**done**) |
+| 1 | SDK helpers · runner and SQLite state · conformance suite that tests every feature a connector does not declare as a limit |
 | 2 | CSV · DuckDB |
-| 3 | Postgres · SQLite · JSON |
+| 3 | Postgres, including change capture · SQLite · JSON |
 | 4 | Large profile everywhere · benchmarks · crash soak · docs |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.2M CSV → SQLite on a 4-core machine; process overhead under 5%.

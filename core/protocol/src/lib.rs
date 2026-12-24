@@ -7,11 +7,13 @@ pub mod client;
 pub mod error;
 pub mod lane;
 pub mod message;
+pub mod settings;
 pub mod types;
 
 pub use error::{Error, ErrorClass, Result};
 pub use message::*;
-pub use types::{ColumnType, Field, Schema};
+pub use settings::{Setting, SettingKind};
+pub use types::{lane_schema, ColumnType, Field, Schema, SchemaChange, DELETED, SEQUENCE};
 
-/// Version spoken by this crate. Majors must match; the lower minor is used.
-pub const PROTOCOL: Version = Version { major: 0, minor: 1 };
+/// Version spoken by this crate. See [`Version::negotiate`].
+pub const PROTOCOL: Version = Version { major: 0, minor: 2 };

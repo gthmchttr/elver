@@ -1,12 +1,14 @@
-use crate::protocol::{Request, RequestEnvelope, Response, ResponseEnvelope, Role, *};
+use crate::protocol::{settings, *};
 use crate::{convert, lane, Cancel, Connector, LaneWriter, Sink, Snapshot, Source, Target};
 use arrow::datatypes::SchemaRef;
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixListener;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -19,16 +21,21 @@ pub fn serve(connector: impl Connector + 'static) -> ExitCode {
     // A separate thread, so Cancel gets through while a request is being handled.
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            match serde_json::from_str::<RequestEnvelope>(&line) {
-                Ok(RequestEnvelope { id, request: Request::Cancel }) => {
+            // The parse error is not repeated: it could quote a secret.
+            let Some(id) = request_id(&line) else {
+                eprintln!("unreadable request, stopping");
+                break;
+            };
+            match serde_json::from_str::<RequestEnvelope>(&line).map(|e| e.request) {
+                Ok(Request::Cancel) => {
                     for_stdin.cancel();
                     reply(id, Ok(Response::Ok));
                 }
-                Ok(request) => drop(tx.send(request)),
-                Err(e) => {
-                    eprintln!("unreadable request, stopping: {e}");
-                    break;
+                Ok(Request::Progress) => {
+                    reply(id, Ok(Response::Progress { rows: lane::MOVED.load(Relaxed) }));
                 }
+                Ok(request) => drop(tx.send(RequestEnvelope { id, request })),
+                Err(_) => reply(id, Err(Error::fatal("connector does not understand the request"))),
             }
         }
         // The runner is gone: stop, rather than keep loading as an orphan.
@@ -51,7 +58,27 @@ pub fn serve(connector: impl Connector + 'static) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn request_id(line: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(line).ok()?.get("id")?.as_u64()
+}
+
+/// Values that must never leave the process in an error message.
+static SECRETS: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+fn remember_secrets(settings: &[Setting], config: &Value) {
+    let secret = settings.iter().filter(|s| s.secret).filter_map(|s| config[&s.name].as_str());
+    SECRETS.lock().unwrap().extend(secret.filter(|s| !s.is_empty()).map(String::from));
+}
+
+fn redact(mut message: String) -> String {
+    for secret in SECRETS.lock().unwrap().iter() {
+        message = message.replace(secret, "***");
+    }
+    message
+}
+
 fn reply(id: u64, result: Result<Response>) {
+    let result = result.map_err(|e| Error { message: redact(e.message), ..e });
     let mut line = serde_json::to_vec(&ResponseEnvelope { id, result }).expect("serializable");
     line.push(b'\n');
     let mut out = std::io::stdout().lock();
@@ -68,29 +95,81 @@ fn contain<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
+/// What the SDK saw being read. A position may only move once all of it has been.
+#[derive(Default)]
+struct Outstanding(HashSet<(u32, u32)>);
+
 struct Reading {
     snapshot: Arc<dyn Snapshot>,
-    schema: Option<SchemaRef>,
+    resume: bool,
+    /// Lane schema and rejection limit of each stream, once planned.
+    plans: Vec<Option<(SchemaRef, u64)>>,
+    outstanding: Arc<Mutex<Outstanding>>,
 }
 
 /// What the SDK itself saw being staged. A commit must agree with it.
 #[derive(Default)]
 struct Ledger {
     active: usize,
-    failed: bool,
-    rows: HashMap<u32, u64>,
+    /// Why nothing may be committed any more.
+    failed: Option<&'static str>,
+    slots: HashSet<Slot>,
+    /// By chunk and stream.
+    rows: HashMap<(u32, u32), u64>,
+    committed: HashSet<u32>,
+}
+
+impl Ledger {
+    fn begin(&mut self, slot: Slot) -> Result<()> {
+        if self.committed.contains(&slot.chunk) || !self.slots.insert(slot) {
+            return Err(out_of_order(&format!("{slot:?} was already written")));
+        }
+        self.active += 1;
+        Ok(())
+    }
+
+    fn end(&mut self, slot: Slot, staged: &Result<u64>) {
+        self.active -= 1;
+        match staged {
+            Ok(rows) => *self.rows.entry((slot.chunk, slot.stream)).or_default() += rows,
+            Err(_) => self.failed = Some("a lane failed"),
+        }
+    }
+
+    fn allows(&self, spec: &CommitSpec) -> Result<()> {
+        let refuse = |why: String| Err(Error::fatal(format!("refusing to commit: {why}")));
+        if let Some(why) = self.failed {
+            return refuse(why.into());
+        }
+        if self.active > 0 {
+            return refuse("a lane is still running".into());
+        }
+        if self.committed.contains(&spec.chunk) {
+            return refuse(format!("chunk {} is already committed", spec.chunk));
+        }
+        for (i, s) in (0..).zip(&spec.streams) {
+            let staged = self.rows.get(&(spec.chunk, i)).copied().unwrap_or(0);
+            if staged != s.staged_rows {
+                let expected = s.staged_rows;
+                return refuse(format!("stream {i}: {expected} rows expected, {staged} staged"));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Writing {
     target: Arc<dyn Target>,
     run_id: String,
-    schema: Option<SchemaRef>,
+    streams: usize,
+    schemas: Vec<SchemaRef>,
     bound: HashMap<PathBuf, UnixListener>,
     ledger: Arc<Mutex<Ledger>>,
 }
 
 struct Session<'a> {
     connector: &'a dyn Connector,
+    capabilities: Capabilities,
     cancel: Cancel,
     source: Option<Box<dyn Source>>,
     sink: Option<Box<dyn Sink>>,
@@ -107,6 +186,7 @@ impl<'a> Session<'a> {
     fn new(connector: &'a dyn Connector, cancel: Cancel) -> Self {
         Self {
             connector,
+            capabilities: connector.capabilities(),
             cancel,
             source: None,
             sink: None,
@@ -142,10 +222,17 @@ impl<'a> Session<'a> {
                 protocol: PROTOCOL
                     .negotiate(protocol)
                     .ok_or_else(|| Error::config("incompatible protocol version"))?,
-                source: self.connector.source_caps(),
-                sink: self.connector.sink_caps(),
+                capabilities: self.capabilities.clone(),
             }),
             Request::Configure { role, config } => {
+                let caps = &self.capabilities;
+                let (feature, accepted) = match role {
+                    Role::Source => (Feature::Source, &caps.source_settings),
+                    Role::Sink => (Feature::Sink, &caps.sink_settings),
+                };
+                caps.require(feature)?;
+                remember_secrets(accepted, &config);
+                let config = settings::validate(accepted, config)?;
                 match role {
                     Role::Source => self.source = Some(self.connector.source(config)?),
                     Role::Sink => self.sink = Some(self.connector.sink(config)?),
@@ -163,46 +250,131 @@ impl<'a> Session<'a> {
             }
             Request::Discover => Response::Streams { streams: self.source()?.discover(&cancel)? },
 
-            Request::OpenRead { stream, cursor } => {
-                self.reading = None; // release the old snapshot first
-                let snapshot = self.source()?.open(&stream, cursor.as_deref(), &cancel)?;
-                let bounds = snapshot.bounds();
-                self.reading = Some(Reading { snapshot: snapshot.into(), schema: None });
-                Response::ReadOpened(ReadOpened { cursor: bounds })
+            Request::OpenRead(spec) => {
+                self.reading = None; // release the old view first
+                let resume = matches!(spec.mode, ReadMode::Resume { .. });
+                let cursor = spec.streams.iter().any(|s| s.cursor.is_some());
+                let caps = &self.capabilities;
+                caps.require(if resume { Feature::Resume } else { Feature::ReadTable })?;
+                if cursor {
+                    caps.require(Feature::Cursor)?;
+                }
+                if spec.streams.len() > 1 {
+                    caps.require(Feature::ReadTogether)?;
+                }
+                if spec.streams.is_empty() || (resume && cursor) {
+                    return Err(out_of_order("a read needs streams, and a cursor or a position"));
+                }
+                let snapshot = self.source()?.open(&spec, &cancel)?;
+                let cursors = (0..spec.streams.len()).map(|i| snapshot.bounds(i)).collect();
+                self.reading = Some(Reading {
+                    snapshot: snapshot.into(),
+                    resume,
+                    plans: vec![None; spec.streams.len()],
+                    outstanding: Arc::default(),
+                });
+                Response::ReadOpened(ReadOpened { cursors })
             }
-            Request::PlanRead(spec) => {
+            Request::PlanRead { stream, spec } => {
                 let reading = self.reading()?;
-                let (schema, partitions) = reading.snapshot.plan(&spec)?;
-                reading.schema = Some(convert::to_arrow(&schema));
-                Response::ReadPlan { schema, partitions }
+                let i = stream as usize;
+                if !matches!(reading.plans.get(i), Some(None)) {
+                    return Err(out_of_order("stream is unknown or already planned"));
+                }
+                let plan = reading.snapshot.plan(i, &spec)?;
+                if plan.changes && !reading.resume {
+                    return Err(Error::fatal("only a resumed read may produce changes"));
+                }
+                let schema = convert::to_arrow(&plan.lane_schema()?);
+                let mut outstanding = reading.outstanding.lock().unwrap();
+                for p in &plan.partitions {
+                    if !outstanding.0.insert((stream, p.index)) {
+                        return Err(Error::fatal(format!("partition {} planned twice", p.index)));
+                    }
+                }
+                reading.plans[i] = Some((schema, spec.max_rejected));
+                Response::ReadPlan(plan)
             }
-            Request::ReadPartition { partition, lane } => {
+            Request::ReadPartition { stream, partition, lane } => {
                 let reading = self.reading()?;
-                let schema =
-                    reading.schema.clone().ok_or_else(|| out_of_order("read before plan"))?;
+                let plan = reading.plans.get(stream as usize).cloned().flatten();
+                let (schema, max) = plan.ok_or_else(|| out_of_order("read before plan"))?;
                 let snapshot = reading.snapshot.clone();
-                self.spawn(id, move || read_lane(&*snapshot, &partition, &lane, schema, &cancel));
+                let outstanding = reading.outstanding.clone();
+                self.spawn(id, move || {
+                    let connection = lane::connect(&lane)?;
+                    let _guard = lane::interrupt_on_cancel(&connection, &cancel)?;
+                    let result = (|| {
+                        let mut out =
+                            LaneWriter::start(connection, &lane.token, schema.clone(), max)?;
+                        snapshot.read(stream as usize, &partition, schema, &mut out, &cancel)?;
+                        cancel.check()?;
+                        out.finish()
+                    })();
+                    if result.is_err() && cancel.is_set() {
+                        return Err(Error::cancelled());
+                    }
+                    let (rows, rejected) = result?;
+                    outstanding.lock().unwrap().0.remove(&(stream, partition.index));
+                    Ok(Response::Read { rows, rejected })
+                });
                 return Ok(None);
             }
+            Request::FinishRead => {
+                let reading = self.reading()?;
+                let unread = reading.outstanding.lock().unwrap().0.len();
+                if unread > 0 || reading.plans.iter().any(Option::is_none) {
+                    return Err(out_of_order(&format!("{unread} partitions were not read")));
+                }
+                let end = reading.snapshot.finish()?;
+                if end.position.is_some() != reading.resume || (end.more && !reading.resume) {
+                    return Err(Error::fatal("a resumed read, and no other, returns a position"));
+                }
+                Response::ReadFinished(end)
+            }
+            Request::Acknowledge { position } => {
+                self.capabilities.require(Feature::Resume)?;
+                self.source()?.acknowledge(&position, &cancel)?;
+                Response::Ok
+            }
 
-            Request::LockTarget { pipeline, stream, run_id } => {
-                self.writing = None; // release the old lock first
-                let target = self.sink()?.lock(&pipeline, &stream, &run_id, &cancel)?;
-                let status = target.status()?;
+            Request::LockTarget { pipeline, streams, run_id } => {
+                self.writing = None; // release the old locks first
+                self.capabilities.require(Feature::Sink)?;
+                if streams.len() > 1 {
+                    self.capabilities.require(Feature::CommitTogether)?;
+                }
+                if streams.is_empty()
+                    || streams.iter().collect::<HashSet<_>>().len() < streams.len()
+                {
+                    return Err(out_of_order("targets must be given, and only once each"));
+                }
+                let target = self.sink()?.lock(&pipeline, &streams, &run_id, &cancel)?;
+                let status = one_each(target.status()?, streams.len())?;
                 self.writing = Some(Writing {
                     target: target.into(),
                     run_id,
-                    schema: None,
+                    streams: streams.len(),
+                    schemas: vec![],
                     bound: HashMap::new(),
                     ledger: Arc::default(),
                 });
-                Response::Locked(status)
+                Response::Locked { streams: status }
             }
-            Request::Prepare(spec) => {
-                let schema = convert::to_arrow(&spec.schema);
+            Request::Prepare { streams } => {
+                let caps = self.capabilities.clone();
                 let writing = self.writing()?;
-                writing.target.prepare(&spec, schema.clone())?;
-                writing.schema = Some(schema);
+                let streams = one_each(streams, writing.streams)?;
+                if writing.ledger.lock().unwrap().active > 0 {
+                    return Err(out_of_order("prepare while lanes are running"));
+                }
+                let mut schemas = vec![];
+                for s in &streams {
+                    s.check(&caps)?;
+                    schemas.push(convert::to_arrow(&s.lane_schema()?));
+                }
+                writing.target.prepare(&streams, &schemas)?;
+                writing.schemas = schemas;
                 Response::Ok
             }
             Request::BindLane { lane } => {
@@ -212,52 +384,72 @@ impl<'a> Session<'a> {
             }
             Request::WriteLane { lane, slot } => {
                 let w = self.writing()?;
-                let schema =
-                    w.schema.clone().ok_or_else(|| out_of_order("write before prepare"))?;
+                let schema = w
+                    .schemas
+                    .get(slot.stream as usize)
+                    .cloned()
+                    .ok_or_else(|| out_of_order("write before prepare"))?;
                 let listener =
                     w.bound.remove(&lane.path).ok_or_else(|| out_of_order("lane is not bound"))?;
                 let (target, ledger) = (w.target.clone(), w.ledger.clone());
-                ledger.lock().unwrap().active += 1;
+                ledger.lock().unwrap().begin(slot)?;
                 self.spawn(id, move || {
                     let done =
                         contain(|| write_lane(&*target, listener, &lane, slot, &schema, &cancel));
-                    let mut l = ledger.lock().unwrap();
-                    l.active -= 1;
-                    match &done {
-                        Ok(rows) => *l.rows.entry(slot.chunk).or_default() += rows,
-                        Err(_) => l.failed = true,
-                    }
+                    ledger.lock().unwrap().end(slot, &done);
                     done.map(|rows| Response::Written(WriteReceipt { slot, rows }))
                 });
                 return Ok(None);
             }
             Request::Commit(spec) => {
-                let w = self.writing()?;
-                {
-                    let l = w.ledger.lock().unwrap();
-                    let staged = l.rows.get(&spec.chunk).copied().unwrap_or(0);
-                    if l.active > 0 || l.failed {
-                        return Err(Error::fatal(
-                            "refusing to commit: a lane failed or is running",
-                        ));
-                    }
-                    if staged != spec.staged_rows {
-                        let why = format!("{} rows expected, {staged} staged", spec.staged_rows);
-                        return Err(Error::fatal(format!("refusing to commit: {why}")));
-                    }
+                if spec.chunk > 0 || !spec.last {
+                    self.capabilities.require(Feature::Chunks)?;
                 }
-                let receipt = w.target.commit(&spec)?;
-                debug_assert_eq!(receipt.run_id, w.run_id);
-                Response::Committed(receipt)
+                let w = self.writing()?;
+                if spec.streams.len() != w.streams {
+                    return Err(out_of_order("a commit must cover every locked target"));
+                }
+                w.ledger.lock().unwrap().allows(&spec)?;
+                let result = contain(|| Ok(w.target.commit(&spec)));
+                // A panic or a wrong receipt says nothing about what became visible, so neither may
+                // be reported as a plain failure: a retry could then load the data twice.
+                let result = result.unwrap_or_else(|panic| {
+                    Err(Error::new(ErrorClass::CommitUnknown, panic.message))
+                });
+                let result = result.and_then(|receipts| {
+                    if receipts == spec.receipts(&w.run_id) {
+                        return Ok(Response::Committed { receipts });
+                    }
+                    let why = "connector returned a receipt that does not match the commit";
+                    Err(Error::new(ErrorClass::CommitUnknown, why))
+                });
+                let mut ledger = w.ledger.lock().unwrap();
+                match &result {
+                    Ok(_) => drop(ledger.committed.insert(spec.chunk)),
+                    Err(e) if e.class == ErrorClass::CommitUnknown => {
+                        ledger.failed = Some("an earlier commit has an unknown outcome");
+                    }
+                    Err(_) => {}
+                }
+                result?
             }
             Request::LookupCommit { run_id, chunk } => {
-                Response::Lookup { receipt: self.writing()?.target.lookup(&run_id, chunk)? }
+                let w = self.writing()?;
+                let found = one_each(w.target.lookup(&run_id, chunk)?, w.streams)?;
+                let all: Option<Vec<_>> = found.iter().cloned().collect();
+                if all.is_none() && found.iter().any(Option::is_some) {
+                    let why = format!("chunk {chunk} of run {run_id} is only partly committed");
+                    return Err(Error::fatal(why));
+                }
+                Response::Lookup { receipts: all }
             }
             Request::Abort => {
                 self.stop();
                 Response::Ok
             }
-            Request::Cancel | Request::Shutdown => unreachable!("handled by serve"),
+            Request::Cancel | Request::Progress | Request::Shutdown => {
+                unreachable!("handled by serve")
+            }
         }))
     }
 
@@ -280,25 +472,15 @@ impl<'a> Session<'a> {
     }
 }
 
-fn read_lane(
-    snapshot: &dyn Snapshot,
-    partition: &Partition,
-    spec: &LaneSpec,
-    schema: SchemaRef,
-    cancel: &Cancel,
-) -> Result<Response> {
-    let stream = lane::connect(spec)?;
-    let _guard = lane::interrupt_on_cancel(&stream, cancel)?;
-    let result = (|| {
-        let mut out = LaneWriter::start(stream, &spec.token, schema.clone())?;
-        snapshot.read(partition, schema, &mut out, cancel)?;
-        cancel.check()?;
-        out.finish()
-    })();
-    match result {
-        Err(_) if cancel.is_set() => Err(Error::cancelled()),
-        other => other.map(|rows| Response::Read { rows }),
+/// Connectors and the runner answer in lists that must line up.
+fn one_each<T>(list: Vec<T>, streams: usize) -> Result<Vec<T>> {
+    if list.len() == streams {
+        return Ok(list);
     }
+    Err(Error::fatal(format!(
+        "expected one entry for each of {streams} streams, got {}",
+        list.len()
+    )))
 }
 
 fn write_lane(

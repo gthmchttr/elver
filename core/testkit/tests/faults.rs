@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 const ROWS: i64 = 100_000;
 const LIMIT: Duration = Duration::from_secs(20);
 
-fn stream() -> StreamId {
-    StreamId { namespace: None, name: "numbers".into() }
+fn stream() -> [StreamId; 1] {
+    [StreamId { namespace: None, name: "numbers".into() }]
 }
 
 fn start(role: Role, config: Value) -> Client {
@@ -33,8 +33,18 @@ fn load(
     run_id: &str,
     mode: WriteMode,
 ) -> Result<CommitReceipt> {
-    let (stream, state) = (stream(), json!({"by": run_id}));
-    Load { source: src, sink: dst, stream, run_id, mode, partitions: 4, state, lanes: dir }.run()
+    let load = Load {
+        source: src,
+        sink: dst,
+        streams: &stream(),
+        run_id,
+        mode,
+        resume: None,
+        partitions: 4,
+        max_rejected: 0,
+        lanes: dir,
+    };
+    load.run().map(|mut done| done.receipts.remove(0))
 }
 
 /// (rows, sum of ids), read straight from the file rather than through the connector.
@@ -57,8 +67,8 @@ fn append_adds_and_replace_replaces() {
         let receipt = load(d, &source(None), &sink(d, None), run, mode).unwrap();
         assert_eq!((receipt.rows as i64, contents(d)), (ROWS, loads(expected)), "run {run}");
     }
-    let last = lock(&sink(d, None), &stream(), "d").unwrap().last_commit.unwrap();
-    assert_eq!((last.run_id.as_str(), last.state), ("c", json!({"by": "c"})));
+    let last = lock(&sink(d, None), &stream(), "d").unwrap().remove(0).last_commit.unwrap();
+    assert_eq!((last.run_id.as_str(), &last.state["by"]), ("c", &json!("c")));
 }
 
 /// Runs with `fault`, checks nothing changed, then checks a plain rerun succeeds.
@@ -113,7 +123,12 @@ fn sink_losing_a_row_is_caught() {
 
 #[test]
 fn lost_commit_is_resolved_by_its_receipt() {
-    for (fault, landed) in [("exit_before_commit", false), ("exit_after_commit", true)] {
+    for (fault, landed) in [
+        ("exit_before_commit", false),
+        ("exit_after_commit", true),
+        ("panic_after_commit", true),
+        ("wrong_receipt", true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let dst = sink(d, Some(fault));
