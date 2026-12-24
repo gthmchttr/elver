@@ -45,7 +45,8 @@ impl Settings {
             }
             Ok(config)
         };
-        build().map_err(|e| failed(e).context("memory_limit or threads"))
+        // Only the two settings come from the user; the rest cannot fail.
+        build().map_err(|e| Error::config(format!("memory_limit must be a size such as 4GB: {e}")))
     }
 }
 

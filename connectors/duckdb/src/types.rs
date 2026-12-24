@@ -99,7 +99,6 @@ pub fn of(duck: &str, comment: Option<&str>) -> Option<Read> {
         "TIMESTAMP WITH TIME ZONE" => plain(T::Timestamp { utc: true }),
         // Nanoseconds, offsets and calendar intervals are exact only as text.
         "TIMESTAMP_NS"
-        | "TIMESTAMP WITH TIME ZONE_NS"
         | "TIMESTAMPTZ_NS"
         | "TIME_NS"
         | "TIME WITH TIME ZONE"

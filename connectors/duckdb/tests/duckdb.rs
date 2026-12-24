@@ -528,6 +528,27 @@ fn a_schema_may_be_named_like_the_file() {
 }
 
 #[test]
+fn settings_reach_duckdb_and_bad_ones_are_named() {
+    let files = Files::new();
+    let path = files.db("s.db", "CREATE TABLE t (id INTEGER)");
+    let check = |settings: serde_json::Value| {
+        let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-duckdb"));
+        let client = Client::spawn(command, LIMIT).unwrap();
+        client.call(Request::Configure { role: Role::Source, config: settings })?;
+        client.call(Request::Check)
+    };
+    check(json!({ "path": path, "memory_limit": "256MB", "threads": 1 })).unwrap();
+    for bad in [json!({ "memory_limit": "lots" }), json!({ "threads": 0 }), json!({ "path": "" })] {
+        let mut settings = json!({ "path": path });
+        for (name, value) in bad.as_object().unwrap() {
+            settings[name] = value.clone();
+        }
+        let e = check(settings).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{bad}: {e}");
+    }
+}
+
+#[test]
 fn check_creates_nothing() {
     let files = Files::new();
     let path = files.dir.path().join("new.db");
