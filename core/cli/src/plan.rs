@@ -263,6 +263,7 @@ fn plan_json(pipeline: &Pipeline, plan: &Plan) -> Value {
             "source": label(&s.source), "target": label(&s.target), "read": read,
             "write": s.write, "key": s.key, "columns": s.schema.fields,
             "max_rejected": s.max_rejected, "estimated_rows": s.est_rows, "alter": s.alter,
+            "newest_may_wait": s.choices.iter().any(|c| c.what == "newest"),
             "choices": choices.collect::<Vec<_>>(),
         })
     };

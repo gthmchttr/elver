@@ -35,15 +35,44 @@ fn append_by_cursor_adds_only_what_is_new_even_without_the_local_database() {
 
 #[test]
 fn append_holds_back_ties_until_a_newer_value_appears() {
-    let d = dir();
-    let p = table(d.path(), Some(cursor("at")), append());
     let row = |id, at| (id, Some(at), format!("v{id}"));
     let all = [row(1, 5), row(2, 7), row(3, 7), row(4, 8)];
-    for (have, expect) in [(2, 1), (3, 1), (4, 3)] {
-        let t = json!({"t": {"rows": all[..have], "unique": false}});
-        write(d.path(), "source.json", &t);
-        good(d.path(), &p);
-        assert_eq!(target(d.path()), all[..expect]);
+    for profile in [Profile::Small, Profile::Large] {
+        let d = dir();
+        let mut p = table(d.path(), Some(cursor("at")), append());
+        p.options.profile = profile;
+        // The last run finds nothing new, but still says that a row waits.
+        for (have, expect, waits) in [(2, 1, 7), (3, 1, 7), (4, 3, 8), (4, 3, 8)] {
+            let t = json!({"t": {"rows": all[..have], "unique": false}});
+            write(d.path(), "source.json", &t);
+            let report = good(d.path(), &p);
+            assert_eq!(target(d.path()), all[..expect]);
+            let waiting = report.streams[0].waiting.as_ref().unwrap();
+            let expect = ("at", CursorValue::Int(waits), true);
+            assert_eq!((&*waiting.column, waiting.value.clone(), waiting.certain), expect);
+        }
+        // Nothing is left out once the source rules out ties, or if rows are merged.
+        write(d.path(), "source.json", &json!({"t": {"rows": all, "unique": true}}));
+        assert!(good(d.path(), &p).streams[0].waiting.is_none());
+        assert_eq!(target(d.path()), all);
+        let d2 = dir();
+        write(d2.path(), "source.json", &json!({"t": {"rows": all, "unique": false}}));
+        let mut merge = table(d2.path(), Some(cursor("at")), None);
+        merge.options.profile = profile;
+        assert!(good(d2.path(), &merge).streams[0].waiting.is_none());
+        assert_eq!(target(d2.path()), all);
+    }
+}
+
+#[test]
+fn an_append_of_nothing_but_ties_says_so_every_time() {
+    let d = dir();
+    let row = |id| (id, Some(7), "v".to_string());
+    write(d.path(), "source.json", &json!({"t": {"rows": [row(1), row(2)], "unique": false}}));
+    for _ in 0..3 {
+        let report = good(d.path(), &table(d.path(), Some(cursor("at")), append()));
+        let s = &report.streams[0];
+        assert_eq!((s.rows, s.waiting.as_ref().map(|w| w.certain)), (0, Some(true)));
     }
 }
 
@@ -52,7 +81,8 @@ fn append_refuses_rows_without_a_cursor_value() {
     let d = dir();
     set_source(d.path(), &[(1, Some(1), "a".into()), (2, None, "b".into())]);
     let f = bad(d.path(), &table(d.path(), Some(cursor("at")), append()));
-    assert_eq!(f.class, ErrorClass::BadData);
+    assert_eq!(f.class, ErrorClass::Config);
+    assert!(f.to_string().contains("merge by key"), "{f}");
     assert!(target(d.path()).is_empty());
 }
 

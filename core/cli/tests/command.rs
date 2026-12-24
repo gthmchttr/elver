@@ -526,6 +526,45 @@ fn machines_get_one_document() {
 }
 
 #[test]
+fn rows_that_an_append_leaves_for_later_are_never_silent() {
+    let p = Place::new(0);
+    let source = |unique: bool| {
+        let rows = json!([[1, 5, "a"], [2, 7, "b"], [3, 7, "c"]]);
+        p.write("a/source.json", &json!({"t": {"rows": rows, "unique": unique}}).to_string());
+    };
+    source(false);
+    p.pipeline(0, "streams:\n  - t: { read: { cursor: at }, write: append }");
+    let plan = p.elver(&["plan", "p.yaml"]).code(0);
+    has(&plan.out, &["may wait", "newest value", "`write: merge` with a key"]);
+    let json = p.elver(&["plan", "p.yaml", "--json"]).code(0).json();
+    assert_eq!(json["units"][0]["streams"][0]["newest_may_wait"], true);
+
+    let waits = "rows with the newest at, 7, are not loaded yet";
+    let first = p.elver(&["run", "p.yaml"]).code(0);
+    has(&first.out, &[waits, "`write: merge` with a key"]);
+    has(&first.err, &["1 row", waits]);
+    let second = p.elver(&["run", "p.yaml"]).code(0);
+    has(&second.out, &["nothing new", waits]);
+    assert!(!second.out.contains("up to date"), "{}", second.out);
+    let json = p.elver(&["run", "p.yaml", "--json"]).code(0).json();
+    let waiting = json!({"column": "at", "value": "7", "certain": true});
+    assert_eq!(json["streams"][0]["waiting"], waiting);
+    has(&p.elver(&["status", "p.yaml"]).code(0).out, &["everything before at 7"]);
+    let status = p.elver(&["status", "p.yaml", "--json"]).code(0).out;
+    has(&status, &["\"inclusive\": false"]);
+
+    source(true);
+    let all = p.elver(&["run", "p.yaml"]).code(0);
+    assert!(p.loaded() == 3 && !all.out.contains("not loaded yet"), "{}", all.out);
+    has(&p.elver(&["run", "p.yaml"]).code(0).out, &["up to date"]);
+    has(&p.elver(&["status", "p.yaml"]).code(0).out, &["up to at 7"]);
+
+    p.pipeline(0, "streams:\n  - t: { read: { cursor: at }, write: merge }");
+    let merge = p.elver(&["plan", "p.yaml"]).code(0);
+    assert!(!merge.out.contains("may wait"), "{}", merge.out);
+}
+
+#[test]
 fn preview_finds_streams_and_reports_trouble() {
     let p = Place::new(3);
     has(&p.elver(&["preview", "p.yaml"]).code(0).out, &["All 3 rows in t."]);

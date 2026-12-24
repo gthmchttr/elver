@@ -4,7 +4,7 @@ use crate::connectors::{failure, Scrub};
 use crate::ui::*;
 use crate::{print_json, shell_word, Outcome};
 use elver_config::Pipeline;
-use elver_protocol::{CursorValue, Error};
+use elver_protocol::Error;
 use elver_runner::{Changed, CommitRecord, Failure, RunRecord, Store, StreamRecord};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -207,6 +207,10 @@ fn reached(state: &str) -> String {
     match reached["read"].as_str() {
         Some("full") => "the whole table".into(),
         Some("cursor") => match bound(&reached["loaded"]) {
+            // Rows with that value itself wait for a newer one.
+            Some(value) if reached["loaded"]["inclusive"] == false => {
+                format!("everything before {} {value}", name("column"))
+            }
             Some(value) => format!("up to {} {value}", name("column")),
             None => "no rows yet".into(),
         },
@@ -220,18 +224,20 @@ fn reached(state: &str) -> String {
 }
 
 fn bound(loaded: &Value) -> Option<String> {
-    Some(match serde_json::from_value(loaded["value"].clone()).ok()? {
-        CursorValue::Int(n) => n.to_string(),
-        CursorValue::Decimal(n) => n,
-        CursorValue::Date(days) => date(days.into()),
-        CursorValue::TimestampMicros { micros, utc } => {
-            let fraction = micros.rem_euclid(1_000_000);
-            let fraction = if fraction > 0 { format!(".{fraction:06}") } else { String::new() };
-            let zone = if utc { " UTC" } else { "" };
-            format!("{}{fraction}{zone}", moment(micros.div_euclid(1_000_000)))
+    serde_json::from_value(loaded["value"].clone()).ok().map(|v| cursor_value(&v))
+}
+
+/// The same for machines, who also want to know whether rows with that very value are loaded.
+fn up_to(state: &str) -> Value {
+    let state: Value = serde_json::from_str(state).unwrap_or_default();
+    let reached = &state["reached"];
+    match bound(&reached["loaded"]) {
+        Some(value) if reached["read"] == "cursor" => {
+            json!({"column": reached["column"], "value": value,
+                   "inclusive": reached["loaded"]["inclusive"]})
         }
-        CursorValue::Text(text) => format!("{text:?}"),
-    })
+        _ => Value::Null,
+    }
 }
 
 fn history_json(h: &History, scrub: &Scrub) -> Value {
@@ -259,7 +265,8 @@ fn history_json(h: &History, scrub: &Scrub) -> Value {
         })
     };
     let commits = h.commits.iter().map(|c| {
-        json!({"target": c.target, "loaded_at": at(c.at), "holds": reached(&c.state), "run_id": c.run_id})
+        json!({"target": c.target, "loaded_at": at(c.at), "holds": reached(&c.state),
+               "up_to": up_to(&c.state), "run_id": c.run_id})
     });
     json!({
         "pipeline": h.name, "streams": commits.collect::<Vec<_>>(),
@@ -285,6 +292,8 @@ mod tests {
         let time = json!({"micros": 1_500_000, "utc": true});
         assert_eq!(value("timestamp_micros", time), "up to at 1970-01-01 00:00:01.500000 UTC");
         assert_eq!(cursor(Value::Null), "no rows yet");
+        let before = json!({"value": {"type": "int", "value": 5}, "inclusive": false});
+        assert_eq!(cursor(before), "everything before at 5");
         assert_eq!(reached(r#"{"reached":{"read":"full"}}"#), "the whole table");
         assert_eq!(reached("nonsense"), "unknown");
     }

@@ -1,6 +1,7 @@
 //! What people see. Results go to stdout. Everything about how it is going goes to stderr, where
 //! one line at the bottom of a terminal may be redrawn.
 
+use elver_protocol::CursorValue;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -329,6 +330,22 @@ pub fn clock(time: Duration) -> String {
     match s / 3600 {
         0 => format!("{}:{:02}", s / 60, s % 60),
         h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+    }
+}
+
+/// The value of a cursor.
+pub fn cursor_value(value: &CursorValue) -> String {
+    match value {
+        CursorValue::Int(n) => n.to_string(),
+        CursorValue::Decimal(n) => n.clone(),
+        CursorValue::Date(days) => date((*days).into()),
+        CursorValue::TimestampMicros { micros, utc } => {
+            let fraction = micros.rem_euclid(1_000_000);
+            let fraction = if fraction > 0 { format!(".{fraction:06}") } else { String::new() };
+            let zone = if *utc { " UTC" } else { "" };
+            format!("{}{fraction}{zone}", moment(micros.div_euclid(1_000_000)))
+        }
+        CursorValue::Text(text) => format!("{text:?}"),
     }
 }
 

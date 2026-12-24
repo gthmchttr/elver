@@ -32,6 +32,17 @@ streams:
 To take many streams, write `streams: all` (or `"*"`, **with** the quotes), or `public.*` for one
 schema. Options work there too (`- "*": { write: append }`), except `as`.
 
+A cursor is a column that only grows, such as an increasing id or the time of the last change. Each
+run reads the rows above the highest value loaded so far.
+- **Append waits before the newest value.** Unless the source keeps the column unique, more rows with
+  that value may still arrive, so all rows with it are loaded once a higher value appears. `run`
+  names the value when rows wait. To load them at once, use a cursor whose values are unique, or
+  `write: merge` with a key.
+- **Rows that arrive late, with a lower value than what is loaded, are missed.** Merge finds them if
+  the cursor is a time and they are at most 5 minutes late. If that is not enough, read `full`.
+- **Rows without a value** are read again on every run by merge. Append refuses them, as it could
+  not tell which are already loaded.
+
 A table's schema can be left out if only one table in the source has that name: `orders` finds
 `public.orders`. It is then loaded into the destination's default schema.
 
