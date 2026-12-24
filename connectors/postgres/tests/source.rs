@@ -280,7 +280,6 @@ fn settings_of_the_server_change_nothing() {
          ALTER DATABASE {name} SET intervalstyle = 'iso_8601'; \
          ALTER DATABASE {name} SET bytea_output = 'escape'; \
          ALTER DATABASE {name} SET extra_float_digits = -10; \
-         ALTER DATABASE {name} SET standard_conforming_strings = off; \
          ALTER DATABASE {name} SET search_path = 'evil, pg_catalog'; \
          ALTER DATABASE {name} SET statement_timeout = '1ms'; \
          ALTER DATABASE {name} SET default_transaction_isolation = 'serializable'; \
@@ -290,6 +289,11 @@ fn settings_of_the_server_change_nothing() {
          CREATE TABLE public.s (a timestamptz, b interval, c float8[], d int[], \"e\\\" text); \
          INSERT INTO public.s VALUES ('2024-01-02 03:04:05+00', '1 day', '{{0.1}}', '{{1}}', '\\')"
     ));
+    // From version 19 on, it can only be on.
+    let version: u32 = db.value("SHOW server_version_num").unwrap().parse().unwrap();
+    if version < 190_000 {
+        db.run(&format!("ALTER DATABASE {name} SET standard_conforming_strings = off"));
+    }
     let source = connector(Role::Source, &db.settings());
     open(&source, &["public.s"], None, ReadMode::Table).unwrap();
     let plan = plan(&source, 0, spec(1)).unwrap();
@@ -426,6 +430,9 @@ fn errors_say_what_to_do_and_keep_the_password() {
         (config("database", "nope".into()), ErrorClass::Config, "does not exist"),
         (config("sslmode", "require".into()), ErrorClass::Config, "does not offer TLS"),
     ] {
+        if words.contains("TLS") && db.value("SHOW ssl").as_deref() == Some("on") {
+            continue;
+        }
         let checked = try_connector(Role::Source, &config).and_then(|c| c.call(Request::Check));
         let e = checked.unwrap_err();
         assert_eq!(e.class, class, "{e}");
