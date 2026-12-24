@@ -362,6 +362,12 @@ pub fn ago(seconds: i64) -> String {
     format!("{} ago", count(n as u64, unit))
 }
 
+/// Something went wrong, but it goes on.
+pub fn warn(ui: &Ui, line: &str) {
+    let style = ui.err();
+    ui.say(&format!("{} {}", style.warn("warning:"), style.wrap(&clean(line), 0)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

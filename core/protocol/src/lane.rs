@@ -7,7 +7,7 @@
 //! Integers are little-endian. The trailer is what makes a lane complete: a source that crashes
 //! closes its socket too, and that must never look like the end of the data.
 
-use crate::{Error, LaneSpec, Result};
+use crate::{Error, ErrorClass, LaneSpec, Result};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -25,6 +25,11 @@ impl LaneSpec {
     }
 }
 
+/// For whatever a socket reports, on either side.
+pub fn broken(why: impl std::fmt::Display) -> Error {
+    Error::new(ErrorClass::LaneBroken, format!("lane broke: {why}"))
+}
+
 pub fn write_header(w: &mut impl Write, token: &str) -> io::Result<()> {
     w.write_all(HEADER)?;
     w.write_all(&(token.len() as u32).to_le_bytes())?;
@@ -34,14 +39,14 @@ pub fn write_header(w: &mut impl Write, token: &str) -> io::Result<()> {
 pub fn read_header(r: &mut impl Read, expected: &str) -> Result<()> {
     let bad = || Error::fatal("lane rejected: peer did not present the expected token");
     let (mut magic, mut len) = ([0u8; 4], [0u8; 4]);
-    r.read_exact(&mut magic)?;
-    r.read_exact(&mut len)?;
+    r.read_exact(&mut magic).map_err(broken)?;
+    r.read_exact(&mut len).map_err(broken)?;
     let len = u32::from_le_bytes(len) as usize;
     if &magic != HEADER || len > MAX_TOKEN {
         return Err(bad());
     }
     let mut token = vec![0; len];
-    r.read_exact(&mut token)?;
+    r.read_exact(&mut token).map_err(broken)?;
     if token == expected.as_bytes() {
         Ok(())
     } else {
@@ -57,14 +62,13 @@ pub fn write_trailer(w: &mut impl Write, rows: u64) -> io::Result<()> {
 /// Confirms the source finished on purpose and that every row it sent arrived.
 pub fn read_trailer(r: &mut impl Read, received: u64) -> Result<()> {
     let mut buf = [0u8; 12];
-    r.read_exact(&mut buf)
-        .map_err(|_| Error::fatal(format!("lane ended early after {received} rows")))?;
+    r.read_exact(&mut buf).map_err(|_| broken(format!("it ended early after {received} rows")))?;
     let sent = u64::from_le_bytes(buf[4..].try_into().expect("8 bytes"));
     if &buf[..4] != TRAILER {
-        return Err(Error::fatal("lane is corrupt: missing trailer"));
+        return Err(broken("missing trailer"));
     }
     if sent != received {
-        return Err(Error::fatal(format!("lane lost rows: {sent} sent, {received} received")));
+        return Err(broken(format!("lost rows: {sent} sent, {received} received")));
     }
     Ok(())
 }

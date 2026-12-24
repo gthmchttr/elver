@@ -369,6 +369,46 @@ fn a_second_ctrl_c_leaves_no_connector_behind_even_if_it_is_stuck() {
 }
 
 #[test]
+fn a_killed_run_is_shown_as_such() {
+    let p = Place::new(9);
+    p.fault("b", "commit_hang_before");
+    let mut child = p.start(&["run", "p.yaml"]);
+    wait_for(|| {
+        std::fs::read_to_string(p.path("b/fault-commit_hang_before")).is_ok_and(|n| n == "0")
+    });
+    has(&p.elver(&["status"]).code(0).out, &["running"]);
+    has(&p.elver(&["status", "p.yaml"]).code(0).out, &["p: running"]);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    has(&p.elver(&["status", "p.yaml"]).code(0).out, &["p: interrupted"]);
+    let said = p.elver(&["status", "--json"]).code(0).json();
+    assert_eq!(said["pipelines"][0]["runs"][0]["status"], "interrupted");
+    wait_for(|| p.left().is_empty());
+}
+
+#[test]
+fn trying_to_connect_again_is_said() {
+    let p = Place::new(9);
+    for command in ["plan", "run"] {
+        p.fault("a", "check");
+        let said = p.elver(&[command, "p.yaml"]).code(0);
+        let why = "warning: source table: injected check. Trying again in 1.0 s";
+        has(&said.err, &[why]);
+    }
+}
+
+#[test]
+fn one_database_on_both_ends_is_explained_if_it_opens_only_once() {
+    let p = Place::new(9);
+    p.write("a/exclusive-check", "");
+    p.write("p.yaml", "from: { table: { dir: a } }\nto: { table: { dir: a } }\nstreams: [t]\n");
+    let why = "source and destination are the same table database";
+    has(&p.elver(&["check", "p.yaml"]).code(2).out, &[why]);
+    has(&p.elver(&["plan", "p.yaml"]).code(2).err, &[why]);
+    p.nothing_left();
+}
+
+#[test]
 fn one_ctrl_c_is_enough_for_a_stuck_connector_in_every_command() {
     let p = Place::new(9);
     p.fault("a", "read_freeze");

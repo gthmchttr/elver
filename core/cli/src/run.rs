@@ -1,7 +1,7 @@
 //! `elver run`: progress while it loads, and what came of it.
 
 use crate::connectors::{Connectors, Scrub};
-use crate::plan::connecting;
+use crate::plan::{connecting, retrying};
 use crate::ui::*;
 use crate::{failure_json, failure_text, label, print_json, Outcome, CANCELLED, FAILED};
 use elver_config::{Pipeline, Read};
@@ -74,8 +74,7 @@ impl Follower {
     }
     fn warn(&mut self, line: String) {
         let line = clean(&self.scrub.apply(&line));
-        let style = self.ui.err();
-        self.ui.say(&format!("{} {}", style.warn("warning:"), style.wrap(&line, 0)));
+        warn(&self.ui, &line);
         self.warnings.push(line);
     }
 
@@ -95,6 +94,7 @@ impl Follower {
                 self.mark = Instant::now();
                 self.plain(format!("planned {}", count(now.of as u64, "stream")));
             }
+            Event::Reconnecting { error, wait } => self.warn(retrying(&error, wait)),
             Event::Started { stream, from } => {
                 now.stream = clean(&stream);
                 now.expected = self.units.get(now.done).and_then(|u| u.1);
@@ -116,7 +116,7 @@ impl Follower {
             Event::Retrying { stream, error, wait } => {
                 now.moved = 0;
                 now.trouble = Some("trying again".into());
-                self.warn(format!("{stream}: {error}. Trying again in {}", duration(wait)));
+                self.warn(format!("{stream}: {}", retrying(&error, wait)));
             }
             Event::Warning { stream, message } => self.warn(format!("{stream}: {message}")),
             Event::Finished(report) => {

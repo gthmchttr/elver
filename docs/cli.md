@@ -27,7 +27,8 @@ elver status orders.yaml    # past runs, and how far each stream is loaded
 
 ## Stopping
 Ctrl-C and SIGTERM stop a run in good order, within about two seconds. A second one quits at once.
-No connector is left running, and the next run carries on correctly either way.
+No connector is left running, and the next run carries on correctly either way. If `elver` itself is
+killed, its connectors stop by themselves within five seconds.
 
 ## Exit codes
 | Code | Meaning |
@@ -41,6 +42,11 @@ No connector is left running, and the next run carries on correctly either way.
 Results go to stdout; progress, warnings, failures and what connectors log go to stderr. On a
 terminal, progress is one line that is redrawn. Elsewhere it is plain lines. `NO_COLOR` turns color
 off.
+
+If a system cannot be reached, a warning says why and when Elver tries again.
+
+`status` shows a run as `running`, `succeeded`, `failed`, `cancelled`, or `interrupted` if it was
+killed.
 
 `--json` writes one document to stdout and no progress. `check`, `plan` and `run` have a `status`
 (`succeeded`, `failed` or `cancelled`). A failure has `what`, `class`, `destination_changed` (`no`,
@@ -59,4 +65,4 @@ the directory `ELVER_CONNECTORS` names, then in `PATH`. The first one found is u
 Relative paths in a pipeline file start at the directory the file is in, wherever you run `elver`.
 The history is there too, in `.elver/state.db`; `--state` names another place. It is only a record:
 deleting it never makes a load wrong. While a pipeline runs, a second run of it is
-refused.
+refused. It remembers the last 200 runs of each pipeline, and how far each stream is loaded.

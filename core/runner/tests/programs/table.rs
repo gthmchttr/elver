@@ -50,6 +50,22 @@ impl Dir {
         }
         true
     }
+    /// Like a database that only one process may open, if there is a file of this name.
+    fn open_alone(&self, name: &str) -> Result<()> {
+        let path = self.dir.join(name);
+        let Ok(file) = File::open(&path) else { return Ok(()) };
+        if std::fs::read_to_string(&path)? == std::process::id().to_string() {
+            return Ok(()); // It is this one.
+        }
+        if file.try_lock().is_err() {
+            let holder = std::fs::read_to_string(path)?;
+            let why = format!("another process has it open (PID {holder})");
+            return Err(Error::new(ErrorClass::Transient, why));
+        }
+        std::fs::write(path, std::process::id().to_string())?;
+        std::mem::forget(file); // Until this process ends.
+        Ok(())
+    }
     fn transient(&self, name: &str) -> Result<()> {
         if self.fault(name) {
             return Err(Error::new(ErrorClass::Transient, format!("injected {name}")));
@@ -144,7 +160,8 @@ struct View {
 
 impl Source for Dir {
     fn check(&self, _: &Cancel) -> Result<()> {
-        self.transient("check")
+        self.transient("check")?;
+        self.open_alone("exclusive-check")
     }
     fn discover(&self, _: &Cancel) -> Result<Vec<StreamInfo>> {
         let tables: Tables = load(&self.dir.join("source.json"))?;
@@ -159,6 +176,7 @@ impl Source for Dir {
     }
     fn open(&self, spec: &OpenSpec, _: &Cancel) -> Result<Box<dyn Snapshot>> {
         self.transient("open")?;
+        self.open_alone("exclusive-use")?;
         let mut all: Tables = load(&self.dir.join("source.json"))?;
         let mut take = |s: &StreamOpen| {
             all.remove(&s.stream.name).ok_or_else(|| Error::config("no such table"))
@@ -261,7 +279,8 @@ impl Snapshot for View {
 struct TargetTable {
     schema: Option<protocol::Schema>,
     rows: Vec<Row>,
-    receipts: Vec<CommitReceipt>,
+    /// Each with its pipeline.
+    receipts: Vec<(String, CommitReceipt)>,
     /// The chunks of an unfinished replace, and its run.
     pending: Option<(String, Vec<Row>)>,
 }
@@ -270,6 +289,7 @@ type Staged = Arc<Mutex<HashMap<(u32, u32), Vec<Row>>>>; // by chunk and stream
 
 struct Locked {
     dir: Dir,
+    pipeline: String,
     names: Vec<String>,
     run_id: String,
     loads: Mutex<Vec<StreamLoad>>,
@@ -279,15 +299,16 @@ struct Locked {
 
 impl elver_sdk::Sink for Dir {
     fn check(&self, _: &Cancel) -> Result<()> {
-        Ok(())
+        self.open_alone("exclusive-check")
     }
     fn lock(
         &self,
-        _: &str,
+        pipeline: &str,
         streams: &[StreamId],
         run_id: &str,
         _: &Cancel,
     ) -> Result<Box<dyn Target>> {
+        self.open_alone("exclusive-use")?;
         let lock = File::create(self.dir.join("target.lock"))?;
         lock.try_lock().map_err(|e| Error::new(ErrorClass::Transient, format!("locked: {e}")))?;
         let path = self.dir.join("target.json");
@@ -301,6 +322,7 @@ impl elver_sdk::Sink for Dir {
         store(&path, &all)?;
         Ok(Box::new(Locked {
             dir: self.clone(),
+            pipeline: pipeline.into(),
             names: streams.iter().map(|s| s.name.clone()).collect(),
             run_id: run_id.into(),
             loads: Mutex::default(),
@@ -322,13 +344,19 @@ impl Locked {
 
 impl Target for Locked {
     fn status(&self) -> Result<Vec<TargetStatus>> {
-        self.each(|mut t| TargetStatus { schema: t.schema, last_commit: t.receipts.pop() })
+        self.each(|t| {
+            let mut ours = t.receipts.into_iter().filter(|r| r.0 == self.pipeline);
+            TargetStatus { schema: t.schema, last_commit: ours.next_back().map(|r| r.1) }
+        })
     }
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
         if self.dir.fault("lookup") {
             return Err(Error::fatal("injected lookup failure"));
         }
-        self.each(|t| t.receipts.into_iter().find(|r| r.run_id == run_id && r.chunk == chunk))
+        let wanted = |p: &str, r: &CommitReceipt| {
+            p == self.pipeline && r.run_id == run_id && r.chunk == chunk
+        };
+        self.each(|t| t.receipts.into_iter().find(|(p, r)| wanted(p, r)).map(|r| r.1))
     }
     fn prepare(&self, streams: &[StreamLoad], _: &[SchemaRef]) -> Result<()> {
         *self.loads.lock().unwrap() = streams.to_vec();
@@ -377,7 +405,7 @@ impl Target for Locked {
                     }
                 }
             }
-            table.receipts.push(receipts[i].clone());
+            table.receipts.push((self.pipeline.clone(), receipts[i].clone()));
         }
         if self.dir.fault("commit_exit_before") {
             std::process::abort();
@@ -413,7 +441,7 @@ impl StageWriter for Writer {
             std::process::abort();
         }
         if self.dir.fault("write_error") {
-            return Err(Error::fatal("injected write_error"));
+            return Err(Error::fatal("injected write_error, not a lane: Broken pipe"));
         }
         let column = |name| self.columns.iter().position(|c| c == name).map(|i| b.column(i));
         let (id, at, v) = (column("id").unwrap(), column("at"), column("v"));

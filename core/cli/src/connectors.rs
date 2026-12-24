@@ -2,25 +2,19 @@
 
 use crate::ui::{clean, Ui};
 use elver_config::Endpoint;
-use elver_protocol::client::{Client, InFlight};
 use elver_protocol::*;
-use elver_runner::{Cancel, Changed, Failure};
-use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+use elver_runner::{Cancel, Changed, Failure, Patience};
 use std::io::{BufRead, BufReader};
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PREFIX: &str = "elver-connector-";
 /// Names a directory with connectors.
 pub const VARIABLE: &str = "ELVER_CONNECTORS";
-const POLL: Duration = Duration::from_millis(20);
-const HELLO: Duration = Duration::from_secs(20);
-const GRACE: Duration = Duration::from_millis(700);
 
 #[derive(Clone)]
 pub struct Connectors {
@@ -117,8 +111,7 @@ impl Connectors {
         let program = self.find(name).ok_or_else(|| Error::config(self.missing(name).what))?;
         let mut command = Command::new(program);
         let (log, theirs) = std::io::pipe()?;
-        // Its own group, so Ctrl-C in a terminal reaches only this program.
-        command.current_dir(&self.home).stderr(theirs).process_group(0);
+        command.current_dir(&self.home).stderr(theirs);
         let (ui, scrub, name) = (self.ui.clone(), self.scrub.clone(), name.to_owned());
         let running = self.logs.clone();
         std::thread::spawn(move || {
@@ -188,36 +181,27 @@ impl Scrub {
     }
 }
 
-/// Waits for an answer in small steps, so a cancel gets through.
-fn wait<T>(cancel: &Cancel, mut poll: impl FnMut(Duration) -> Option<T>) -> Result<T> {
-    loop {
-        if let Some(got) = poll(POLL) {
-            return Ok(got);
-        }
-        if cancel.is_set() {
-            return Err(Error::cancelled());
-        }
-    }
-}
-
 /// One running connector. Dropping it kills the process.
 pub struct Connector {
-    /// As shown in messages: `source postgres`.
-    name: String,
-    client: Client,
-    cancel: Cancel,
+    inner: elver_runner::Connector,
+    patience: Patience,
+}
+
+impl Deref for Connector {
+    type Target = elver_runner::Connector;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Connector {
     /// Starts a connector without telling it what to be.
     pub fn start(connectors: &Connectors, side: &str, name: &str, cancel: &Cancel) -> Result<Self> {
         let command = connectors.command(name)?;
+        let patience = Patience::UntilCancelled(cancel.clone());
         let name = format!("{side} {name}");
-        // Starting cannot be interrupted, so it happens on the side.
-        let (tx, rx) = channel();
-        std::thread::spawn(move || drop(tx.send(Client::spawn(command, HELLO))));
-        let client = wait(cancel, |t| rx.recv_timeout(t).ok())?.map_err(|e| e.context(&name))?;
-        Ok(Self { name, client, cancel: cancel.clone() })
+        let inner = elver_runner::Connector::start(name, command, cancel, &patience)?;
+        Ok(Self { inner, patience })
     }
 
     pub fn configured(
@@ -232,63 +216,13 @@ impl Connector {
         Ok(connector)
     }
 
-    pub fn info(&self) -> &ConnectorInfo {
-        &self.client.info
-    }
-    pub fn send(&self, request: Request) -> Result<InFlight> {
-        self.client.send(request).map_err(|e| self.blame(e))
-    }
     pub fn call(&self, request: Request) -> Result<Response> {
-        let reply = self.send(request)?;
-        wait(&self.cancel, |t| reply.wait_timeout(t))?.map_err(|e| self.blame(e))
-    }
-    pub fn blame(&self, e: Error) -> Error {
-        e.context(&self.name)
-    }
-    pub fn unexpected<T>(&self) -> Result<T> {
-        Err(self.blame(Error::fatal("gave an answer that does not fit the question")))
+        self.inner.call(request, &self.patience)
     }
 
     /// Stops whatever it is doing.
     pub fn stop(self) {
-        let _ = self.client.send(Request::Cancel);
-        self.client.shutdown(GRACE);
+        let _ = self.inner.send(Request::Cancel);
+        self.inner.close();
     }
-}
-
-/// Kills every process this one started that is still there. Connectors stop by themselves once
-/// this program is gone, except for one that is stuck.
-pub fn kill_all() {
-    for pid in children() {
-        // Each leads a group of its own, unless it has only just been started.
-        let _ = kill_process_group(pid, Signal::KILL);
-        let _ = kill_process(pid, Signal::KILL);
-    }
-}
-
-/// The runner does not say which processes it started, so the system has to.
-fn children() -> Vec<Pid> {
-    let me = std::process::id().to_string();
-    let pairs: Vec<(String, String)> = match std::fs::read_dir("/proc") {
-        Ok(all) if Path::new("/proc/self/stat").exists() => {
-            let parent = |pid: &str| {
-                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                // The name before the last bracket may hold anything.
-                Some(stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.to_owned())
-            };
-            let pids = all.flatten().filter_map(|e| e.file_name().into_string().ok());
-            pids.filter_map(|pid| Some((pid.clone(), parent(&pid)?))).collect()
-        }
-        _ => {
-            let list = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output();
-            let list = list.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-            let pair = |line: &str| {
-                let mut words = line.split_whitespace().map(String::from);
-                Some((words.next()?, words.next()?))
-            };
-            list.unwrap_or_default().lines().filter_map(pair).collect()
-        }
-    };
-    let ours = pairs.into_iter().filter(|(_, parent)| *parent == me);
-    ours.filter_map(|(pid, _)| Pid::from_raw(pid.parse().ok()?)).collect()
 }

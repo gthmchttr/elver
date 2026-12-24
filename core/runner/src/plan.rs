@@ -4,6 +4,7 @@
 use crate::failure::Failure;
 use crate::Tuning;
 use elver_config::{Pipeline, Profile, Read, Stream};
+use elver_protocol::settings::distance;
 use elver_protocol::*;
 use std::collections::HashMap;
 use std::fmt;
@@ -172,6 +173,33 @@ fn with_namespace(s: &Stream, found: &[StreamInfo]) -> Stream {
     s
 }
 
+/// What to write in place of a stream that does not exist.
+fn instead(wanted: &StreamId, found: &[StreamInfo]) -> String {
+    let edits = |id: &StreamId| {
+        let (a, b) = (id.name.to_lowercase(), wanted.name.to_lowercase());
+        // The right name in the wrong namespace is always worth mentioning.
+        if a == b || wanted.namespace.is_none() {
+            return distance(&a, &b);
+        }
+        distance(&label(id).to_lowercase(), &label(wanted).to_lowercase())
+    };
+    let quoted = |id: &StreamId| format!("{:?}", label(id));
+    let mut near: Vec<_> = found.iter().map(|f| (edits(&f.id), &f.id)).collect();
+    // Two edits turn any two-letter name into any other.
+    near.retain(|(n, id)| *n <= 2 && *n < id.name.chars().count());
+    near.sort_by_key(|(n, _)| *n);
+    if !near.is_empty() {
+        let near: Vec<_> = near.iter().take(3).map(|(_, id)| quoted(id)).collect();
+        return format!("did you mean {}?", near.join(" or "));
+    }
+    let some: Vec<_> = found.iter().take(5).map(|f| quoted(&f.id)).collect();
+    match found.len() - some.len() {
+        _ if some.is_empty() => "check that this user may read it: the source shows none".into(),
+        0 => format!("choose one that it has: {}", some.join(", ")),
+        more => format!("choose one that it has: {} or one of {more} more", some.join(", ")),
+    }
+}
+
 /// Replaces `*` by what the source holds and finds every other stream in it.
 fn expand<'a>(
     wanted: &[Stream],
@@ -189,17 +217,8 @@ fn expand<'a>(
             match found.iter().find(|f| f.id == s.source) {
                 Some(info) => out.push((s.clone(), info)),
                 None => {
-                    let near = found.iter().filter(|f| {
-                        f.id.name.eq_ignore_ascii_case(&s.source.name)
-                            || label(&f.id) == label(&s.source)
-                    });
-                    let near: Vec<_> =
-                        near.take(3).map(|f| format!("{:?}", label(&f.id))).collect();
-                    let next = match near.is_empty() {
-                        false => format!("did you mean {}?", near.join(" or ")),
-                        true => "check its name, and that this user may read it".into(),
-                    };
-                    problem(format!("the source has no stream {:?}", label(&s.source)), &next);
+                    let what = format!("the source has no stream {:?}", label(&s.source));
+                    problem(what, &instead(&s.source, found));
                 }
             }
             continue;
@@ -776,6 +795,12 @@ mod tests {
         let (out, problems) = expand(&[wanted(id(None, "twice"))]);
         assert!(out.is_empty());
         assert_eq!(problems[0].next, "did you mean \"a.twice\" or \"b.twice\"?");
+        let next = |id| expand(&[wanted(id)]).1.remove(0).next;
+        assert_eq!(next(id(None, "ordrs")), "did you mean \"main.orders\"?");
+        assert_eq!(next(id(Some("mian"), "orders")), "did you mean \"main.orders\"?");
+        assert_eq!(next(id(Some("main"), "Ordres")), "did you mean \"main.orders\"?");
+        let next = next(id(None, "customers"));
+        assert!(next.starts_with("choose one that it has: \"main.orders\", "), "{next}");
 
         // Its own settings win over those of a star, which must not load it a second time.
         let own = Stream { write: Some(WriteMode::Append), ..wanted(id(None, "orders")) };

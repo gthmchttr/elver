@@ -54,6 +54,10 @@ options:
   together: true   # read all streams from one moment and commit them at once
 ```
 
+A pipeline finds its place by its name. If you rename the file or change `name`, `elver plan` says
+that the target was last loaded under the old name; keep `name: <old name>` to continue where it
+stopped. A pipeline that appends refuses to load until you do.
+
 ## Variables
 `${PG_URL}` is replaced by the environment variable, and `${PG_HOST:-localhost}` falls back to
 `localhost` if it is unset or empty. Write `$$` for a `$`. A variable that is not set, with no

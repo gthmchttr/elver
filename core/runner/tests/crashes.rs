@@ -78,3 +78,48 @@ fn append_survives_random_kills() {
 fn merge_survives_random_kills() {
     soak("merge", true);
 }
+
+/// Also those that hear nothing any more.
+#[test]
+fn no_connector_or_lane_directory_outlives_a_killed_runner() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let start = || {
+        let mut run = Command::new(programs().join("examples/run-pipeline"));
+        run.args([dir.to_str().unwrap(), "t", "at", "append"]).env("TMPDIR", dir);
+        run.stderr(std::process::Stdio::null()).spawn().unwrap()
+    };
+    let lanes = || {
+        let names = dir.read_dir().unwrap().flatten().map(|e| e.file_name());
+        names.filter(|n| n.to_string_lossy().starts_with("elver-")).count()
+    };
+    // The lock is held for exactly as long as the sink process lives.
+    let held = || {
+        let lock = std::fs::File::open(dir.join("target.lock"));
+        lock.is_ok_and(|lock| lock.try_lock().is_err())
+    };
+    // One that listens is gone in a moment. This load would take a second.
+    set_source(dir, &rows(0..600));
+    let mut run = start();
+    wait_for(|| lanes() == 1 && held());
+    run.kill().unwrap();
+    run.wait().unwrap();
+    let killed = Instant::now();
+    wait_for(|| !held());
+    assert!(killed.elapsed() < Duration::from_secs(2), "{:?}", killed.elapsed());
+
+    let _ = std::fs::remove_file(dir.join("target.json"));
+    set_source(dir, &rows(0..5));
+    fault(dir, "commit_hang_before", 1);
+    let mut run = start();
+    wait_for(|| std::fs::read(dir.join("fault-commit_hang_before")).unwrap() == b"0");
+    run.kill().unwrap();
+    run.wait().unwrap();
+    assert!(held() && lanes() == 1);
+    let killed = Instant::now();
+    wait_for(|| !held());
+    assert!(killed.elapsed() < Duration::from_secs(8), "{:?}", killed.elapsed());
+
+    assert!(start().wait().unwrap().success());
+    assert_eq!((target(dir), lanes()), (rows(0..5), 0));
+}

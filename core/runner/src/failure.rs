@@ -73,7 +73,9 @@ pub(crate) fn advice(class: ErrorClass) -> &'static str {
             "the source no longer has everything since the last run, so reload the table: read it \
              in full with `replace`, or drop the target and run again"
         }
-        ErrorClass::Fatal => "look at the message and the connector's log, then run again",
+        ErrorClass::Fatal | ErrorClass::LaneBroken => {
+            "look at the message and the connector's log, then run again"
+        }
         ErrorClass::Cancelled => "run again to carry on",
         ErrorClass::CommitUnknown => "run again: the destination's own record is read first",
         ErrorClass::Disconnected => {

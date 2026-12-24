@@ -6,6 +6,7 @@
 
 pub mod cursor;
 mod failure;
+mod lanes;
 mod load;
 mod memory;
 mod plan;
@@ -13,15 +14,16 @@ mod process;
 mod store;
 
 pub use failure::{Changed, Failure};
+pub use lanes::LaneDir;
 pub use plan::{Choice, Plan, StreamPlan, Unit, ALL};
-pub use process::Cancel;
+pub use process::{Cancel, Connector, Patience};
 pub use store::{CommitRecord, RunRecord, Store, StreamRecord};
 
 use elver_config::Pipeline;
 use elver_protocol::*;
 use load::{Run, Tally};
 use plan::{choice, label};
-use process::{Connector, Pair, Patience};
+use process::Pair;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -83,6 +85,11 @@ pub enum Event {
         chunk: u32,
         rows: u64,
     },
+    /// A connector could not start, or not reach its system, and nothing is planned yet.
+    Reconnecting {
+        error: String,
+        wait: Duration,
+    },
     Retrying {
         stream: String,
         error: String,
@@ -134,9 +141,14 @@ impl Runner {
     }
 
     /// Decides everything a run would do, without moving data. Returns all problems at once.
-    pub fn plan(&self, pipeline: &Pipeline, cancel: &Cancel) -> Result<Plan, Vec<Failure>> {
+    pub fn plan(
+        &self,
+        pipeline: &Pipeline,
+        cancel: &Cancel,
+        events: &mut dyn FnMut(Event),
+    ) -> Result<Plan, Vec<Failure>> {
         let store = Store::open(&self.state).map_err(whole)?;
-        let (plan, pair) = self.prepare(pipeline, &store, cancel)?;
+        let (plan, pair) = self.prepare(pipeline, &store, cancel, events)?;
         pair.close();
         Ok(plan)
     }
@@ -150,17 +162,19 @@ impl Runner {
         cancel: &Cancel,
         events: &mut dyn FnMut(Event),
     ) -> Result<Report, Vec<Failure>> {
-        let store = Store::open(&self.state).map_err(whole)?;
+        let mut store = Store::open(&self.state).map_err(whole)?;
         let _lock = store.lock(&pipeline.name).map_err(|e| {
             let next = "wait for the other run to end, or stop it";
             whole(e).into_iter().map(|f| f.next(next)).collect::<Vec<_>>()
         })?;
         let id = new_id().map_err(whole)?;
         store.start_run(&id, &pipeline.name).map_err(whole)?;
-        let lanes = tempfile::Builder::new().prefix("elver-").tempdir();
-        let ready = lanes
-            .map_err(|e| whole(Error::from(e).context("creating a directory for lanes")))
-            .and_then(|lanes| Ok((lanes, self.prepare(pipeline, &store, cancel)?)));
+        if let Err(e) = store.prune(&pipeline.name) {
+            events(Event::Warning { stream: pipeline.name.clone(), message: e.message });
+        }
+        let ready = LaneDir::new()
+            .map_err(whole)
+            .and_then(|lanes| Ok((lanes, self.prepare(pipeline, &store, cancel, events)?)));
         let (lanes, (plan, pair)) = match ready {
             Ok(ready) => ready,
             Err(problems) => {
@@ -213,6 +227,7 @@ impl Runner {
         pipeline: &Pipeline,
         store: &Store,
         cancel: &Cancel,
+        events: &mut dyn FnMut(Event),
     ) -> Result<(Plan, Pair), Vec<Failure>> {
         let mut tries = 0;
         loop {
@@ -224,10 +239,12 @@ impl Runner {
                 |f: &Failure| matches!(f.class, ErrorClass::Transient | ErrorClass::Disconnected);
             let wait = self.tuning.backoff.saturating_mul(1 << tries.min(6));
             tries += 1;
-            if !problems.iter().all(passing)
-                || tries > self.tuning.retries
-                || cancel.sleep(wait).is_err()
-            {
+            if !problems.iter().all(passing) || tries > self.tuning.retries || cancel.is_set() {
+                return Err(problems);
+            }
+            let errors: Vec<_> = problems.iter().map(|f| f.what.as_str()).collect();
+            events(Event::Reconnecting { error: errors.join("; "), wait });
+            if cancel.sleep(wait).is_err() {
                 return Err(problems);
             }
         }
@@ -241,7 +258,7 @@ impl Runner {
     ) -> Result<(Plan, Pair), Vec<Failure>> {
         let patience = Patience::UntilCancelled(cancel.clone());
         let start = |role, endpoint| {
-            let connector = Connector::start(self, role, endpoint, &patience)?;
+            let connector = Connector::configured(self, role, endpoint, &patience)?;
             connector.call(Request::Check, &patience)?;
             Ok(connector)
         };
@@ -253,9 +270,10 @@ impl Runner {
         });
         let pair = match (source, sink) {
             (Ok(source), Ok(sink)) => Pair { source, sink },
-            (a, b) => {
-                let problems = [a.err(), b.err()].into_iter().flatten();
-                return Err(problems.map(|e| Failure::early(None, e)).collect());
+            (Ok(source), Err(e)) => return Err(whole(source.in_the_way(e))),
+            (Err(e), Ok(sink)) => return Err(whole(sink.in_the_way(e))),
+            (Err(a), Err(b)) => {
+                return Err([a, b].map(|e| Failure::early(None, e)).into());
             }
         };
         let found = match pair.source.call(Request::Discover, &patience).map_err(whole)? {
@@ -292,10 +310,14 @@ fn look_at_targets(
     let part = unit.divide_by.is_some();
     let part = part.then(|| load::unfinished_session(store, &pipeline.name, unit)).flatten();
     let session = part.map_or_else(|| Ok(format!("plan-{}", new_id()?)), Ok::<_, Error>)?;
-    let targets = match pair.sink.call(load::lock_request(&pipeline.name, unit, &session), patience)
-    {
-        Ok(Response::Locked { streams }) if streams.len() == unit.streams.len() => streams,
-        Ok(other) => return pair.sink.unexpected(&other),
+    let ask = |request| pair.sink.call(request, patience);
+    let locked = load::former_names(store, pipeline, unit, ask)
+        .and_then(|former| Ok((former, ask(load::lock_request(&pipeline.name, unit, &session))?)));
+    let (former, targets) = match locked {
+        Ok((former, Response::Locked { streams })) if streams.len() == unit.streams.len() => {
+            (former, streams)
+        }
+        Ok((_, other)) => return pair.sink.unexpected(&other),
         Err(e) if e.class == ErrorClass::Transient => {
             let why = format!("not known yet, because the target is busy: {}", e.message);
             unit.streams.iter_mut().for_each(|s| s.choices.push(choice("start", "unknown", &why)));
@@ -303,9 +325,14 @@ fn look_at_targets(
         }
         Err(e) => return Err(e),
     };
-    let mut starts = load::starts(store, pipeline, unit, &targets)?;
+    let mut starts = load::starts(store, pipeline, unit, &targets, &former)?;
     let part = load::unfinished(pipeline, unit, &session, &targets);
-    for ((s, start), target) in unit.streams.iter_mut().zip(&mut starts).zip(&targets) {
+    let alters =
+        unit.streams.iter().zip(&targets).map(|(s, target)| {
+            load::alter(&s.schema, target).map_err(|e| load::of_target(unit, s, e))
+        });
+    let alters = alters.collect::<Result<Vec<_>>>()?;
+    for ((s, start), alter) in unit.streams.iter_mut().zip(&mut starts).zip(alters) {
         if part.is_some() {
             start.why = load::CONTINUED.into();
         }
@@ -315,7 +342,6 @@ fn look_at_targets(
             "from the beginning"
         };
         s.choices.push(choice("start", from, &start.why));
-        let alter = load::alter(&s.schema, target).map_err(|e| e.context(label(&s.target)))?;
         if !alter.is_empty() {
             pair.sink.capabilities().require(Feature::Alter).map_err(|e| pair.sink.blame(e))?;
         }

@@ -6,9 +6,11 @@ use elver_protocol::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: i64 = 1;
+/// How many runs of each pipeline are remembered.
+const RUNS: u32 = 200;
 const SCHEMA: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY,
@@ -72,6 +74,7 @@ impl Drop for PipelineLock {
 pub struct RunRecord {
     pub id: String,
     pub pipeline: String,
+    /// `running`, `succeeded`, `failed`, `cancelled`, or `interrupted` if it was killed.
     pub status: String,
     /// Milliseconds since 1970.
     pub started_at: i64,
@@ -161,22 +164,80 @@ impl Store {
         Ok(Self { db, dir: dir.into() })
     }
 
-    pub(crate) fn lock(&self, pipeline: &str) -> Result<PipelineLock> {
+    fn lock_path(&self, pipeline: &str) -> PathBuf {
         let safe = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
         let name: String = pipeline
             .chars()
             .map(|c| if safe(c) { c.to_string() } else { format!("%{:x}.", c as u32) })
             .collect();
-        let path = self.dir.join(format!("{name}.lock"));
+        self.dir.join(format!("{name}.lock"))
+    }
+
+    pub(crate) fn lock(&self, pipeline: &str) -> Result<PipelineLock> {
+        let path = self.lock_path(pipeline);
         let context = |e: std::io::Error| Error::from(e).context(format!("locking {path:?}"));
         let file = File::create(&path).map_err(context)?;
-        match file.try_lock() {
-            Ok(()) => Ok(PipelineLock(file)),
-            Err(TryLockError::WouldBlock) => {
-                Err(Error::config(format!("pipeline {pipeline:?} is already running")))
+        let until = Instant::now() + Duration::from_millis(200);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(PipelineLock(file)),
+                // Someone may only be looking whether it runs, which takes no time.
+                Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let why = format!("pipeline {pipeline:?} is already running");
+                    return Err(Error::config(why));
+                }
+                Err(TryLockError::Error(e)) => return Err(context(e)),
             }
-            Err(TryLockError::Error(e)) => Err(context(e)),
         }
+    }
+
+    fn is_running(&self, pipeline: &str) -> bool {
+        // Shared, so that several may look at once.
+        let held = |f: File| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock));
+        File::open(self.lock_path(pipeline)).is_ok_and(held)
+    }
+
+    /// Every pipeline that ever ran, the latest first.
+    pub fn pipelines(&self) -> Result<Vec<String>> {
+        let run = || {
+            let mut q = self.db.prepare(
+                "SELECT pipeline FROM runs GROUP BY pipeline ORDER BY max(started_at) DESC",
+            )?;
+            let names = q.query_map([], |r| r.get(0))?;
+            names.collect::<rusqlite::Result<_>>()
+        };
+        run().map_err(failed("reading runs"))
+    }
+
+    /// Forgets old runs and their commits, but nothing that a later run or [`Self::latest_commits`]
+    /// asks for: commits without a known outcome, and the newest of each target. Needs the
+    /// pipeline's lock.
+    pub(crate) fn prune(&mut self, pipeline: &str) -> Result<()> {
+        let old = "(SELECT id FROM runs WHERE pipeline = ?1 \
+                   ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET ?2)";
+        // By the order they were written in, since clocks may jump.
+        let newest = "(SELECT max(rowid) FROM commits WHERE pipeline = ?1 AND \
+                      status = 'committed' GROUP BY target)";
+        let mut run = || {
+            let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM commits WHERE pipeline = ?1 AND status != 'pending' \
+                     AND run_id IN {old} AND rowid NOT IN {newest}"
+                ),
+                params![pipeline, RUNS],
+            )?;
+            tx.execute(
+                &format!("DELETE FROM streams WHERE run_id IN {old}"),
+                params![pipeline, RUNS],
+            )?;
+            tx.execute(&format!("DELETE FROM runs WHERE id IN {old}"), params![pipeline, RUNS])?;
+            tx.commit()
+        };
+        run().map_err(failed("forgetting old runs"))
     }
 
     /// Needs the pipeline's lock, which proves that no earlier run is still going.
@@ -293,8 +354,36 @@ impl Store {
         found.map(|f| f.is_some()).map_err(failed("reading commits"))
     }
 
+    /// Other pipelines that loaded a target of this name, the latest first. It need not be in the
+    /// same destination.
+    pub(crate) fn other_loaders(&self, pipeline: &str, target: &str) -> Result<Vec<String>> {
+        let run = || {
+            let mut q = self.db.prepare(
+                "SELECT pipeline FROM commits WHERE target = ? AND pipeline != ? AND \
+                 status = 'committed' GROUP BY pipeline ORDER BY max(rowid) DESC",
+            )?;
+            let names = q.query_map([target, pipeline], |r| r.get(0))?;
+            names.collect::<rusqlite::Result<_>>()
+        };
+        run().map_err(failed("reading commits"))
+    }
+
     /// The newest runs of a pipeline, latest first.
     pub fn runs(&self, pipeline: &str, limit: u32) -> Result<Vec<RunRecord>> {
+        let runs = self.recorded(pipeline, limit)?;
+        if runs.iter().all(|r| r.status != "running") || self.is_running(pipeline) {
+            return Ok(runs);
+        }
+        // Read again, because it may have ended in between. It would have said so before letting go
+        // of the lock, so now whatever still claims to run was killed.
+        let mut runs = self.recorded(pipeline, limit)?;
+        for run in runs.iter_mut().filter(|r| r.status == "running") {
+            run.status = "interrupted".into();
+        }
+        Ok(runs)
+    }
+
+    fn recorded(&self, pipeline: &str, limit: u32) -> Result<Vec<RunRecord>> {
         let run = || {
             let mut q = self.db.prepare(
                 "SELECT id, pipeline, status, started_at, finished_at, error FROM runs
@@ -408,6 +497,79 @@ mod tests {
         store.lock("a b").unwrap();
         drop(held);
         store.lock("a/b").unwrap();
+    }
+
+    #[test]
+    fn a_run_that_was_killed_is_told_from_one_that_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let status = || store.runs("p", 9).unwrap()[0].status.clone();
+        let held = store.lock("p").unwrap();
+        store.start_run("1", "p").unwrap();
+        assert_eq!(status(), "running");
+        drop(held); // As the system does for a killed process.
+        assert_eq!(status(), "interrupted");
+        store.finish_run("1", "succeeded", None).unwrap();
+        assert_eq!(status(), "succeeded");
+
+        // Looking all the time does not get in the way of a new run.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let store = Store::open(&dir.path().join("state.db")).unwrap();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    store.is_running("p");
+                }
+            });
+            let locked: Vec<_> = (0..100).map(|_| store.lock("p").map(drop)).collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(locked.iter().all(Result::is_ok));
+        });
+        store.start_run("2", "q").unwrap();
+        assert_eq!(store.pipelines().unwrap(), ["q", "p"]);
+    }
+
+    #[test]
+    fn old_runs_are_forgotten_but_nothing_that_is_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+        let mut commit = |pipeline: &str, run: &str, target: &str, last, done| {
+            let targets = vec![(target.to_string(), 1, "{}".into())];
+            let c = NewCommit { session: run, chunk: 0, last, pipeline, run_id: run, targets };
+            store.begin_commit(&c).unwrap();
+            if let Some(done) = done {
+                store.settle(run, 0, done).unwrap();
+            }
+        };
+        commit("p", "old", "often", true, Some(true));
+        commit("p", "older", "once", true, Some(true));
+        commit("p", "part", "unfinished", false, Some(true));
+        commit("p", "doubt", "lost", true, None);
+        commit("p", "after", "lost", true, Some(true));
+        commit("p", "undone", "often", true, Some(false));
+        commit("q", "other", "often", true, Some(true));
+        (0..RUNS).for_each(|n| commit("p", &format!("r{n}"), "often", true, Some(true)));
+        for (run, pipeline) in
+            ["old", "older", "part", "doubt", "after", "undone"].map(|r| (r, "p"))
+        {
+            store.start_run(run, pipeline).unwrap();
+        }
+        store.start_run("other", "q").unwrap();
+        (0..RUNS).for_each(|n| store.start_run(&format!("r{n}"), "p").unwrap());
+        // All within a millisecond or not: the order they were written in decides.
+        store.db.execute("UPDATE runs SET started_at = 1", []).unwrap();
+        store.prune("p").unwrap();
+
+        let runs = store.runs("p", 9999).unwrap();
+        assert_eq!((runs.len(), runs.last().unwrap().id.as_str()), (RUNS as usize, "r0"));
+        assert_eq!(store.runs("q", 9).unwrap().len(), 1);
+        assert_eq!(store.latest_commits("p").unwrap().len(), 4);
+        assert!(store.loaded_before("p", "once").unwrap());
+        assert_eq!(store.unfinished("p", "unfinished").unwrap().as_deref(), Some("part"));
+        assert_eq!(store.pending("p").unwrap()[0].0, "doubt");
+        let all: u32 =
+            store.db.query_row("SELECT count(*) FROM commits", [], |r| r.get(0)).unwrap();
+        assert_eq!(all, RUNS + 5);
     }
 
     #[test]

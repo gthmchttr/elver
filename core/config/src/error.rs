@@ -73,23 +73,7 @@ pub(crate) fn shown(name: &str) -> String {
 
 /// The known name the user most likely meant.
 pub(crate) fn nearest<'a>(name: &str, known: &[&'a str]) -> Option<&'a str> {
-    let near = known.iter().map(|k| (distance(name, k), *k)).min();
+    let near = known.iter().map(|k| (elver_protocol::settings::distance(name, k), *k)).min();
     // Two edits turn any two-letter word into any other.
     near.filter(|(d, k)| *d <= 2 && *d < k.len()).map(|(_, k)| k)
-}
-
-/// Edit distance. Same as in `elver_protocol::settings`, which keeps it private.
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, x) in a.chars().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = i + 1;
-        for (j, y) in b.iter().enumerate() {
-            let cost = diagonal + usize::from(x != *y);
-            diagonal = row[j + 1];
-            row[j + 1] = cost.min(diagonal + 1).min(row[j] + 1);
-        }
-    }
-    row[b.len()]
 }

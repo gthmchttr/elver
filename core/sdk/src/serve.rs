@@ -12,6 +12,10 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// How long a connector may take to stop once its runner is gone.
+const ORPHANED: Duration = Duration::from_secs(5);
 
 /// Speaks the protocol on stdin/stdout until the runner says stop or goes away.
 pub fn serve(connector: impl Connector + 'static) -> ExitCode {
@@ -40,6 +44,11 @@ pub fn serve(connector: impl Connector + 'static) -> ExitCode {
         }
         // The runner is gone: stop, rather than keep loading as an orphan.
         for_stdin.cancel();
+        drop(tx); // Ends the loop below, so whatever does listen is gone in a moment.
+                  // Some calls into a driver hear no cancel. The next run needs the target, and nobody would
+                  // learn how this ended except from its receipt. Not `exit`, which may wait for that call.
+        std::thread::sleep(ORPHANED);
+        std::process::abort();
     });
 
     let mut session = Session::new(&connector, cancel);

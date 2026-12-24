@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. First connectors: CSV, JSON, Postgres, SQLite, DuckDB, each as source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV and DuckDB have a connector, each as source and sink; Postgres, SQLite and JSON are next.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, object storage, Windows.
 
@@ -13,7 +13,7 @@ People **use** Elver; connectors will mostly be **built by AI**. So:
 3. **One connector per system,** both source and sink, in one program.
 4. **Every connector supports everything** its system allows. Whatever is missing is declared as a limit with a reason, which users see: `cannot merge: files have no keys`. "Not implemented yet" is not a reason.
 
-## Using it (planned, the runner is not built)
+## Using it
 ```yaml
 # orders.yaml
 from: { postgres: { url: ${PG_URL} } }
@@ -21,8 +21,8 @@ to:   { duckdb: { path: warehouse.db } }
 streams: [public.orders, public.customers]
 ```
 - That file is enough. Elver picks the sync mode from what both sides support and the table's key, and `elver plan` says what it chose and why. Every choice can be overridden, per stream.
-- `elver init` asks for the two systems, tests both, lists streams and writes the file. `elver check`, `plan`, `preview` (a few rows, nothing written), `run` and `status` do what they say.
-- Connectors are downloaded on first use and their versions are pinned in a lock file.
+- `elver init` writes a commented file with every setting of the two connectors. `elver check`, `plan`, `preview` (a few rows, nothing written), `run` and `status` do what they say. See [cli.md](cli.md) and [pipeline-file.md](pipeline-file.md).
+- Connectors are found next to `elver`, in the directory `ELVER_CONNECTORS` names, or in `PATH`.
 - Settings are checked before anything runs, all problems at once, with suggestions for typos. Secrets come from the environment and never appear in messages.
 - Every error says what failed, whether the destination changed, and what to do next.
 
@@ -52,10 +52,18 @@ Nothing becomes visible, and no cursor advances, until one atomic commit in the 
 
 - **Crash is not end-of-data.** Each lane ends with an explicit trailer holding the row count.
 - **Unknown commit.** If the sink dies while committing, retake the lock and look up the receipt. Never retry blindly.
-- **Orphans.** A connector stops when its runner disappears.
+- **Orphans.** No connector outlives its runner. The runner kills whatever does not stop when asked. If the runner itself is killed, connectors notice that their input has closed and stop; one that is stuck ends itself after five seconds.
+- **Retries.** Only passing failures and lost connectors are retried, with fresh processes: up to five times in a row, waiting one second at first and twice as long each time. A commit in between starts the count again.
+- **Who is to blame.** A failure on one side breaks the lane for the other, which reports it as `lane_broken`. The runner looks for the error behind it.
 
 ## State
-SQLite by default: cursors, run history, chunk progress. It cannot commit together with the destination, so the destination keeps a small `_etl_commits` receipt table, and files keep receipts in a manifest. The receipt decides after a crash. Turning receipts off is allowed, but a crash can then duplicate appended rows.
+The destination holds the truth: how far each stream is loaded is stored in the same commit as the rows. Databases keep it in a small table, `_etl_commits`, and files in a hidden directory next to them.
+
+A local SQLite database records runs, commits and errors. It cannot commit together with the destination, so it only serves for `elver status` and as a hint; losing it never makes a load wrong. One exception costs time: an unfinished large replace then starts again.
+
+- **One run per pipeline.** A second one is refused. The system lets go of the lock if a run is killed, which also tells `status` that it is not running any more.
+- **Bounded.** The last 200 runs of each pipeline are kept. The newest commit of every target and commits without a known outcome are never dropped.
+- **A pipeline is its name.** The destination keeps a separate position for each pipeline name. A renamed pipeline is not guessed at: if the local database knows another name that loaded the same stream into the target, and the destination confirms it, `plan` says to set `name: <old name>`, and appending is refused. If the local database is lost as well, the rename cannot be noticed, and an append starts from the beginning.
 
 ## Guarantees
 A rerun after a crash neither duplicates nor loses rows in the selected window.
@@ -71,9 +79,9 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 **Append with a non-unique cursor** holds back rows tied on the newest value until a newer value appears.
 
 ## Load profiles
-- `small`: one commit per table; restart on failure.
-- `large`: atomic chunks; continue after the last finished one. Needs an indexed key or cursor. Replace still appears all at once, at the end. A resumed full refresh mixes two points in time, so restarting instead is an option.
-- `auto`: picks `large` from about 10 GB, to be tuned by benchmarks.
+- `small`: one commit per table; starts again on failure.
+- `large`: atomic chunks; continue after the last finished one. Needs a cursor, a key of one column whose values can be divided, or a source that resumes. Replace still appears all at once, at the end. Its chunks are read one after another, so a large replace mixes several points in time.
+- `auto`: `large` for a cursor from about 10 GB and for every source that resumes; one commit for a full read, which is then one moment in time.
 
 ## Data rules
 - A bad row fails the run. Quarantine is opt-in, with limits.
@@ -82,13 +90,14 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - Merge always deduplicates in core. DuckDB silently keeps the *first* duplicate in a batch; Postgres raises an error.
 
 ## Connector notes
-- **CSV and JSON:** many files and globs, gzip and zstd. Resume keeps the list of files already loaded.
+For Postgres, SQLite and JSON these are the intended design.
+- **CSV:** many files and globs, gzip and zstd. Resume keeps the list of files already loaded.
 - **CSV:** own tokenizer, because `""` and an empty field must differ. Parallel splitting by quote parity, verified at each boundary.
 - **Postgres (15–19, direct connection):** binary `COPY`. Append is one direct `COPY` in the committing transaction. Replace loads a logged table and swaps it by rename, unless views, grants or foreign keys depend on the target (a rename leaves views reading the old table); then truncate and insert. Merge uses unlogged staging, whose count is checked inside the commit because it is emptied by a server crash.
 - **Postgres change capture:** logical replication with `pgoutput`; the slot advances on acknowledge. Needs `wal_level=logical`.
 - **SQLite:** one writer, one transaction.
 - **SQLite and DuckDB** keep no change log, so resuming is a declared limit there; use a cursor.
-- **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run.
+- **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.
 
 ## Beyond plain tables
 - **Change data capture.** A change lane has two extra columns: `_elver_deleted` and `_elver_seq`. The sequence orders changes across lanes, so reading stays parallel. Merge applies changes; append keeps them as a history.
@@ -105,13 +114,9 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 ## Versions
 Everything is 0.0.1 and nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides when it becomes 0.1, after every connector has been tested on real data.
 
-## Plan
-| Phase | Work |
+## State of the work
+| Exists | Next |
 |---|---|
-| 0 | Protocol, SDK contracts, two test connectors, CI (**done**) |
-| 1 | SDK helpers · runner and SQLite state · conformance suite that tests every feature a connector does not declare as a limit |
-| 2 | CSV · DuckDB |
-| 3 | Postgres, including change capture · SQLite · JSON |
-| 4 | Large profile everywhere · benchmarks · crash soak · docs |
+| Protocol, SDK with a shared SQL sink, conformance suite, runner, `elver` command, CSV, DuckDB | Postgres with change capture, SQLite, JSON; benchmarks; installing connectors |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.2M CSV → SQLite on a 4-core machine; process overhead under 5%.
