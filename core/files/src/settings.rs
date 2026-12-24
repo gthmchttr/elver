@@ -31,9 +31,14 @@ struct RawFind {
     path: String,
     stream: Option<String>,
     types: Option<Value>,
+    #[serde(default = "yes")]
     infer_types: bool,
     sample_rows: i64,
     key: Option<Value>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Find {
@@ -48,10 +53,11 @@ impl Find {
         ]
     }
 
-    pub fn typing() -> Vec<Setting> {
+    /// `optional`: inference can be turned off, and everything read as text.
+    pub fn typing(optional: bool) -> Vec<Setting> {
         use SettingKind::*;
         let on = |name, kind, help| Setting::optional(name, kind, help);
-        vec![
+        let mut out = vec![
             on(
                 "types",
                 Json,
@@ -62,7 +68,9 @@ impl Find {
             on("sample_rows", Int, "rows of each stream looked at for that; 0 for all")
                 .default(10_000),
             on("key", Json, "columns that identify a row, or the same for each stream"),
-        ]
+        ];
+        out.retain(|s| optional || s.name != "infer_types");
+        out
     }
 
     pub fn new(config: &Value) -> Result<Self> {

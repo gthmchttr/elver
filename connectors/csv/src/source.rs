@@ -41,7 +41,7 @@ pub struct CsvRow<'a> {
 
 impl source::Row for CsvRow<'_> {
     #[inline]
-    fn wrong(&self) -> Option<String> {
+    fn wrong(&self, _: bool) -> Option<String> {
         let found = self.row.fields.len();
         if self.row.torn {
             Some("text after a closing quote".into())

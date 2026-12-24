@@ -65,8 +65,9 @@ pub trait Format: Clone + Send + Sync + 'static {
 
 /// A row, valid only while its buffer is.
 pub trait Row {
-    /// The row is broken as such, whatever its columns are.
-    fn wrong(&self) -> Option<String>;
+    /// Why the row is broken as such, whatever the values of its columns are. With `all`, whatever
+    /// the row contains is wanted, so a column that the stream does not have is wrong too.
+    fn wrong(&self, all: bool) -> Option<String>;
     /// Where it is in the file, like `line 7`.
     fn place(&self, part: &Part) -> Result<String>;
     /// Appends a value to its column, or nothing at all if it does not fit.
@@ -476,6 +477,8 @@ struct Piece(usize, u64, u64);
 struct Descriptor {
     pieces: Vec<Piece>,
     columns: Vec<usize>,
+    /// No columns were chosen.
+    all: bool,
     window: Option<Window>,
 }
 
@@ -597,7 +600,7 @@ impl<F: Format> View<F> {
         let find = |pieces: &[Piece]| -> Result<(Option<CursorValue>, bool)> {
             let (mut max, mut nulls, mut scratch) = (None, false, vec![]);
             work.rows(pieces, |file, _, row| {
-                if row.wrong().is_some() {
+                if row.wrong(false).is_some() {
                     return Ok(()); // rejected when it is read
                 }
                 match key(file, row, column, reader, &mut scratch) {
@@ -654,10 +657,11 @@ impl<F: Format> Snapshot for View<F> {
             let column = self.column(stream, &window.cursor)?;
             Filter::new(window, column, &s.readers[column])?;
         }
+        let all = spec.columns.is_none();
         let partitions =
             (0..).zip(self.pieces(stream, spec.target_partitions)?).map(|(index, p)| {
                 let window = spec.window.clone();
-                let descriptor = json!(Descriptor { pieces: p, columns: columns.clone(), window });
+                let descriptor = json!(Descriptor { pieces: p, columns: columns.clone(), all, window });
                 Partition { index, descriptor }
             });
         let fields: Vec<_> = columns.iter().map(|c| s.schema.fields[*c].clone()).collect();
@@ -679,7 +683,7 @@ impl<F: Format> Snapshot for View<F> {
         out: &mut LaneWriter,
         cancel: &Cancel,
     ) -> Result<()> {
-        let Descriptor { pieces, columns, window } =
+        let Descriptor { pieces, columns, all, window } =
             serde_json::from_value(partition.descriptor.clone())
                 .map_err(|_| Error::fatal("not a partition of this connector"))?;
         let work = Work { cancel, ..self.work(stream) };
@@ -694,7 +698,7 @@ impl<F: Format> Snapshot for View<F> {
         let mut scratch = vec![];
         let mut built = out.rows();
         work.rows(&pieces, |file, part, row| {
-            if let Some(wrong) = row.wrong() {
+            if let Some(wrong) = row.wrong(all) {
                 return built.reject_row(format!("{}: {wrong}", work.at(file, part, row)?));
             }
             if let Some(filter) = &filter {

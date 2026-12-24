@@ -22,7 +22,7 @@ pub fn source_settings() -> Vec<Setting> {
         on("null", Json, "what stands for null: a text, or a list of them").default(""),
         on("quoted_null", Bool, "treat it as null inside quotes too").default(false),
     ];
-    [Find::which("data/orders-*.csv"), own.into(), Find::typing()].concat()
+    [Find::which("data/orders-*.csv"), own.into(), Find::typing(true)].concat()
 }
 
 pub fn sink_settings() -> Vec<Setting> {

@@ -1,0 +1,35 @@
+# An independent project: it is not part of core/'s workspace, and has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "elver-connector-json"
+description = "Reads and writes JSON files: an object on each line, or one list of objects"
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+elver-files = { path = "../../core/files" }
+elver-sdk = { path = "../../core/sdk" }
+memchr = "2.8.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+
+# The tests parse a lot, and these are slow at it without. The other dependencies stay quick to build.
+[profile.dev.package.elver-connector-json]
+opt-level = 1
+[profile.dev.package.elver-files]
+opt-level = 1
+
+[dev-dependencies]
+chrono = "0.4.46"
+elver-testkit = { path = "../../core/testkit" }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "3.27.0"
+zstd = "0.14.6"

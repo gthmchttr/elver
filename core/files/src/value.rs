@@ -311,28 +311,44 @@ pub fn float(b: &[u8], strict: bool) -> Result<f64, Bad> {
     if let Some(value) = special_float(b, strict) {
         return Ok(value);
     }
+    if !strict {
+        return Ok(long_float(b)?.0);
+    }
+    // Codes like 1E5, labels like 5. and numbers with leading zeros are left as text.
+    let number = Number::parse(b).ok_or(NOT_NUMBER)?;
+    let point = b.contains(&b'.');
+    let sign = b.iter().skip(1).any(|c| matches!(c, b'+' | b'-'));
+    let ordinary = !number.whole.is_empty()
+        && (number.whole.len() == 1 || number.whole[0] != b'0')
+        && point != number.part.is_empty()
+        && (number.exponent == 0 || point || sign)
+        && b[0] != b'+';
+    if !ordinary {
+        return Err("a number written in an unusual way");
+    }
+    exact_float(b)
+}
+
+fn long_float(b: &[u8]) -> Result<(f64, Number<'_>), Bad> {
     let number = Number::parse(b).ok_or(NOT_NUMBER)?;
     let value: f64 = std::str::from_utf8(b).ok().and_then(|t| t.parse().ok()).ok_or(NOT_NUMBER)?;
     if value.is_infinite() {
         return Err("too large for double");
     }
-    if strict {
-        // Codes like 1E5, labels like 5. and numbers with leading zeros are left as text.
-        let point = b.contains(&b'.');
-        let sign = b.iter().skip(1).any(|c| matches!(c, b'+' | b'-'));
-        let ordinary = !number.whole.is_empty()
-            && (number.whole.len() == 1 || number.whole[0] != b'0')
-            && point != number.part.is_empty()
-            && (number.exponent == 0 || point || sign)
-            && b[0] != b'+';
-        if !ordinary {
-            return Err("a number written in an unusual way");
-        }
-        // An identifier may happen to be a power of two, which a double holds exactly.
-        let too_long = !point && number.exponent == 0 && integer(b, true).is_err();
-        if too_long || !exact(&number, value) {
-            return Err("more digits than double can hold");
-        }
+    Ok((value, number))
+}
+
+/// A number that a double can hold with all the digits it has here.
+#[inline]
+pub fn exact_float(b: &[u8]) -> Result<f64, Bad> {
+    if let Some(value) = short_float(b, false) {
+        return Ok(value);
+    }
+    let (value, number) = long_float(b)?;
+    // An identifier may happen to be a power of two, which a double holds exactly.
+    let whole = b.iter().all(|c| c.is_ascii_digit() || *c == b'-');
+    if (whole && integer(b, false).is_err()) || !exact(&number, value) {
+        return Err("more digits than double can hold");
     }
     Ok(value)
 }
@@ -350,7 +366,8 @@ fn float32(b: &[u8]) -> Result<f32, Bad> {
     Ok(value)
 }
 
-fn special_float(b: &[u8], strict: bool) -> Option<f64> {
+/// NaN and the infinities. `strict` wants them written one way.
+pub fn special_float(b: &[u8], strict: bool) -> Option<f64> {
     let named = match b {
         b"NaN" => Some(f64::NAN),
         b"inf" | b"Infinity" => Some(f64::INFINITY),
@@ -613,6 +630,11 @@ impl Default for TextGuess {
 }
 
 impl TextGuess {
+    /// Only dates and times will do, as numbers were not written as text by accident.
+    pub fn dates() -> Self {
+        Self { fits: DATE | NAIVE | ZONED, ..Self::default() }
+    }
+
     /// What fits the values of both.
     pub fn join(&mut self, other: &Self) {
         self.fits &= other.fits;
