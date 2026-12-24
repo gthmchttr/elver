@@ -48,6 +48,16 @@ impl Setting {
         self
     }
 
+    /// Environment variables are always text, so numbers and booleans may arrive that way.
+    fn parse_text(&self, v: &Value) -> Option<Value> {
+        let text = v.as_str()?;
+        match self.kind {
+            SettingKind::Int => text.parse::<i64>().ok().map(Value::from),
+            SettingKind::Bool => text.parse::<bool>().ok().map(Value::from),
+            _ => None,
+        }
+    }
+
     fn accepts(&self, v: &Value) -> bool {
         match &self.kind {
             SettingKind::Text => v.is_string(),
@@ -82,6 +92,17 @@ pub fn validate(settings: &[Setting], config: Value) -> Result<Value> {
     };
     config.retain(|_, v| !v.is_null());
     let mut problems = vec![];
+    for s in settings {
+        let Some(v) = config.get_mut(&s.name) else { continue };
+        if let Some(typed) = s.parse_text(v) {
+            *v = typed;
+        }
+        if !s.accepts(v) {
+            let quote = s.kind == SettingKind::Text && (v.is_number() || v.is_boolean());
+            let hint = if quote { ", so put it in quotes" } else { "" };
+            problems.push(format!("setting {:?} must be {}{hint}", s.name, s.expected()));
+        }
+    }
     for name in config.keys().filter(|n| settings.iter().all(|s| s.name != **n)) {
         let near = settings.iter().map(|s| (distance(name, &s.name), &s.name)).min();
         problems.push(match near.filter(|(d, _)| *d <= 2) {
@@ -91,9 +112,6 @@ pub fn validate(settings: &[Setting], config: Value) -> Result<Value> {
     }
     for s in settings {
         match (config.get(&s.name), &s.default) {
-            (Some(v), _) if !s.accepts(v) => {
-                problems.push(format!("setting {:?} must be {}", s.name, s.expected()));
-            }
             (None, Some(default)) => drop(config.insert(s.name.clone(), default.clone())),
             (None, None) if s.required => problems.push(format!("missing setting {:?}", s.name)),
             _ => {}
@@ -141,6 +159,14 @@ mod tests {
     fn fills_defaults_and_treats_null_as_absent() {
         let got = validate(&settings(), json!({"host": "h", "password": "p", "tls": null}));
         assert_eq!(got.unwrap(), json!({"host": "h", "password": "p", "port": 5432}));
+    }
+
+    #[test]
+    fn text_becomes_the_declared_type_and_never_the_other_way() {
+        let got = validate(&settings(), json!({"host": "h", "password": "0123", "port": "99"}));
+        assert_eq!(got.unwrap(), json!({"host": "h", "password": "0123", "port": 99}));
+        let e = validate(&settings(), json!({"host": "h", "password": 123})).unwrap_err();
+        assert_eq!(e.message, r#"setting "password" must be text, so put it in quotes"#);
     }
 
     #[test]
