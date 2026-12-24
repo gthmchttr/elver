@@ -4,3 +4,7 @@
 # [[connector]]
 # name = "postgres"
 # path = "connectors/postgres"
+
+[[connector]]
+name = "duckdb"
+path = "connectors/duckdb"

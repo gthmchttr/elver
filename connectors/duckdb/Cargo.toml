@@ -1,0 +1,33 @@
+# An independent project: it is not part of core/'s workspace, and has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "elver-connector-duckdb"
+description = "Elver source and sink for DuckDB 2.x database files"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+# The crate version names the DuckDB version: 1.20001.x is DuckDB 2.0.1. Its library is not built
+# from source; build.rs links the official one.
+duckdb = { version = "=1.20001.0", default-features = false, features = ["appender-arrow"] }
+elver-sdk = { path = "../../core/sdk" }
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+elver-testkit = { path = "../../core/testkit" }
+
+[profile.release]
+# Panics are caught and reported as errors; never switch this to "abort".
+panic = "unwind"
+lto = "thin"
+strip = true
