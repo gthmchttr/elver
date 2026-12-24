@@ -4,8 +4,6 @@
 //! anywhere else a quote is an ordinary character. A delimiter ends a field; LF or CRLF ends a row.
 //! `split.rs` relies on the same rules, so change them together.
 
-use wide::u8x16;
-
 /// The characters with a meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dialect {
@@ -173,15 +171,21 @@ fn specials(buf: &[u8], at: usize, d: Dialect) -> u64 {
     find(&block, wanted) & ((1 << rest.len()) - 1)
 }
 
-/// Sixteen bytes at a time.
+/// Eight bytes at a time in an ordinary integer.
 #[inline(always)]
 fn find(block: &[u8; BLOCK], wanted: [u8; 3]) -> u64 {
-    let [a, b, c] = wanted.map(u8x16::splat);
+    const LOW: u64 = 0x7F7F_7F7F_7F7F_7F7F;
     let mut bits = 0;
-    for (i, part) in block.as_chunks::<16>().0.iter().enumerate() {
-        let x = u8x16::new(*part);
-        let hit = x.simd_eq(a) | x.simd_eq(b) | x.simd_eq(c);
-        bits |= u64::from(hit.to_bitmask()) << (16 * i);
+    for (i, part) in block.as_chunks::<8>().0.iter().enumerate() {
+        let x = u64::from_le_bytes(*part);
+        let mut hit = 0;
+        for w in wanted {
+            let y = x ^ u64::from_ne_bytes([w; 8]);
+            // The top bit of each byte, set exactly where the byte of `y` is zero.
+            hit |= !(((y & LOW) + LOW) | y | LOW);
+        }
+        // Gathers the eight top bits into one byte.
+        bits |= ((hit >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i);
     }
     bits
 }
