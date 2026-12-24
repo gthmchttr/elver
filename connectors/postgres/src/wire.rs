@@ -415,7 +415,7 @@ impl Connection {
                         }
                         kind => {
                             let name = match kind {
-                                7 | 8 | 9 => "Kerberos or SSPI",
+                                7..=9 => "Kerberos or SSPI",
                                 _ => "a method Elver does not know",
                             };
                             return Err(Error::config(format!(

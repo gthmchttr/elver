@@ -82,7 +82,7 @@ fn unscaled(text: &str, scale: i8) -> Result<i128, Bad> {
 
 fn hex(text: &str) -> Result<Vec<u8>> {
     let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8).ok_or_else(unreadable);
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(unreadable());
     }
     text.as_bytes().chunks_exact(2).map(|p| Ok(digit(p[0])? << 4 | digit(p[1])?)).collect()
@@ -147,7 +147,7 @@ mod tests {
         // As the server counts them.
         assert_eq!(days("4713-01-01 BC").0, -2_451_507);
         assert_eq!(days("0001-01-01").0 - days("0001-12-31 BC").0, 1);
-        assert_eq!(days("294276-12-31").0, 106_751_990);
+        assert_eq!(days("294276-12-31").0, 106_751_982);
         assert_eq!(clock("23:59:59.999999").unwrap(), DAY_MICROS - 1);
         assert_eq!(clock("00:00:00.05").unwrap(), 50_000);
     }

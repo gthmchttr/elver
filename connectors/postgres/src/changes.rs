@@ -434,7 +434,7 @@ impl<'a> Log<'a> {
     /// Does `past` show the last change of every row that lacks a value? Always true if none does.
     pub fn is_covered(&self, past: Option<&Past>) -> bool {
         let Some(past) = past else { return self.incomplete.is_empty() };
-        self.incomplete.values().all(|i| past.shows(i.transaction))
+        self.incomplete.values().all(|i| past.seen.shows(i.transaction))
     }
 
     /// Fails if some change was logged while the table looked different in a way that the table, as
@@ -494,12 +494,33 @@ fn report(stream: &mut Connection, answer: bool) -> Result<Instant> {
     Ok(Instant::now())
 }
 
+/// Which transactions one moment shows.
+struct Seen {
+    /// Those below this number had ended, except those in `running`.
+    limit: u64,
+    running: HashSet<u64>,
+}
+
+impl Seen {
+    /// Reads what Postgres writes as `10:20:10,14,15`.
+    fn new(snapshot: &str) -> Option<Self> {
+        let mut parts = snapshot.split(':').skip(1);
+        let limit = parts.next()?.parse().ok()?;
+        let running = parts.next()?.split(',').filter_map(|n| n.parse().ok()).collect();
+        Some(Self { limit, running })
+    }
+
+    /// The log has only the lower half of a transaction's number.
+    fn shows(&self, transaction: u32) -> bool {
+        let behind = (self.limit as u32).wrapping_sub(transaction) as i32;
+        behind > 0 && !self.running.contains(&(self.limit - behind as u64))
+    }
+}
+
 /// The tables as they were at one moment after the changes that lack values.
 pub struct Past {
     db: Connection,
-    /// Transactions below this number had ended, except those in `running`.
-    limit: u64,
-    running: HashSet<u64>,
+    seen: Seen,
     /// Everything that this moment shows was committed before.
     pub until: Lsn,
 }
@@ -510,19 +531,8 @@ impl Past {
         db.batch("SET search_path = ''; BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
         let snapshot = crate::cdc::one(&mut db, "SELECT pg_current_snapshot()::text")?;
         let until = end_of_log(&mut db)?;
-        // As in 10:20:10,14,15.
-        let snapshot = snapshot.ok_or_else(garbled)?;
-        let mut parts = snapshot.split(':').skip(1);
-        let limit = parts.next().and_then(|n| n.parse().ok()).ok_or_else(garbled)?;
-        let running = parts.next().unwrap_or_default().split(',');
-        let running = running.filter_map(|n| n.parse().ok()).collect();
-        Ok(Self { db, limit, running, until })
-    }
-
-    /// The log has only the lower half of a transaction's number.
-    fn shows(&self, transaction: u32) -> bool {
-        let behind = (self.limit as u32).wrapping_sub(transaction) as i32;
-        behind > 0 && !self.running.contains(&(self.limit - behind as u64))
+        let seen = snapshot.as_deref().and_then(Seen::new).ok_or_else(garbled)?;
+        Ok(Self { db, seen, until })
     }
 }
 
@@ -822,5 +832,22 @@ pub fn end_change(extra: &mut [Builder], is_deleted: bool, number: i64) {
     if let [Builder::Bool(deleted), Builder::Int64(sequence)] = extra {
         deleted.append_value(is_deleted);
         sequence.append_value(number);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_transactions_that_had_ended_are_shown() {
+        let seen = Seen::new("10:20:10,14").unwrap();
+        assert!(seen.shows(9) && seen.shows(11) && seen.shows(19));
+        assert!(!seen.shows(10) && !seen.shows(14) && !seen.shows(20) && !seen.shows(21));
+        assert!(Seen::new("5:5:").unwrap().shows(4));
+        // Just after the lower half started again.
+        let seen = Seen::new("4294967290:4294967300:4294967291,4294967298").unwrap();
+        assert!(seen.shows(u32::MAX) && seen.shows(1) && seen.shows(3));
+        assert!(!seen.shows(4_294_967_291) && !seen.shows(2) && !seen.shows(4));
     }
 }

@@ -251,7 +251,8 @@ fn key(db: &mut Connection, relation: &Relation) -> Result<Vec<String>> {
             "i" => columns(6),
             _ => vec![],
         };
-        (wanted.sort(), logged.sort());
+        wanted.sort();
+        logged.sort();
         if logged.is_empty() {
             return refuse(format!(
                 "updates and deletes of {part} do not say which row they are about; give it a \

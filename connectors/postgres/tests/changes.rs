@@ -11,6 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 use support::*;
 
+/// Stops the writers of a test, also when it fails.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
 /// Keeps a copy of a table, up to date with its changes alone.
 struct Follower {
     config: Value,
@@ -76,10 +85,6 @@ impl Follower {
             assert_eq!(copy, now, "{what}");
         }
         assert_eq!(copy.len(), now.len(), "{what}");
-    }
-
-    fn slot(&self) -> String {
-        self.position.as_ref().unwrap()["slot"].as_str().unwrap().into()
     }
 }
 
@@ -561,6 +566,45 @@ fn transactions_stay_whole() {
     copy.check("after all");
 }
 
+/// What is committed while reading begins is either copied or a change, never both or neither.
+#[test]
+fn changes_begin_exactly_where_the_copy_ends() {
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (0)");
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for writer in 0..2 {
+            let (db, stop) = (&db, &stop);
+            scope.spawn(move || {
+                let mut client = db.client();
+                client.batch_execute("SET synchronous_commit = off").unwrap();
+                for i in (1..).take_while(|_| !stop.load(Relaxed)) {
+                    let id = i * 2 + writer;
+                    client.batch_execute(&format!("INSERT INTO t VALUES ({id})")).unwrap();
+                }
+            });
+        }
+        let _stop = Stop(&stop);
+        for round in 0..8 {
+            let mut copy = Follower::new(&db, "t");
+            let copied = copy.read(None).unwrap().len();
+            let changed = copy.read(None).unwrap().len();
+            assert_eq!(copied + changed, copy.rows.len(), "{round}: rows came twice");
+            let last = |odd: i64| {
+                let ids = copy.rows.keys().filter_map(|k| match k[0] {
+                    Cell::Int(n) if n % 2 == odd => Some(n),
+                    _ => None,
+                });
+                (ids.clone().count(), ids.max().unwrap())
+            };
+            // 0, 2, 4 and so on, and 3, 5, 7 and so on.
+            let ((even, last_even), (odd, last_odd)) = (last(0), last(1));
+            assert_eq!(last_even, (even as i64 - 1) * 2, "{round}: rows are missing");
+            assert_eq!(last_odd, odd as i64 * 2 + 1, "{round}: rows are missing");
+        }
+    });
+}
+
 fn load(source: &Client, sink: &Client, tables: &[&str], run: &str, lanes: &Lanes) -> Result<bool> {
     let streams: Vec<_> = tables.iter().map(|t| stream(t)).collect();
     let load = Load {
@@ -636,6 +680,7 @@ fn a_pipeline_killed_at_random_ends_with_the_same_tables() {
                 }
             });
         }
+        let _stop = Stop(&stop);
         let lanes = Lanes::new();
         for round in 0..rounds {
             let source = connector(Role::Source, &from.settings());
@@ -682,7 +727,6 @@ fn a_pipeline_killed_at_random_ends_with_the_same_tables() {
                 done.store(true, Relaxed);
             });
         }
-        stop.store(true, Relaxed);
     });
     let source = connector(Role::Source, &from.settings());
     let sink = connector(Role::Sink, &to.settings());
