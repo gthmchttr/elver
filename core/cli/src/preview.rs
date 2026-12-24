@@ -311,3 +311,49 @@ fn show(style: Style, info: &StreamInfo, rows: Rows, hint: bool, found: &[Stream
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{ArrayRef, FixedSizeBinaryArray, Int64Array};
+    use arrow::ipc::writer::StreamWriter;
+    use std::io::Write as _;
+
+    /// What a source sends that stops without saying that it is done, or does.
+    fn sent(limit: usize, trailer: Option<u64>) -> Result<(Vec<Vec<Cell>>, bool)> {
+        let id: ArrayRef = Arc::new(FixedSizeBinaryArray::from(vec![&[7u8; 16], &[8; 16]]));
+        let n: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None]));
+        let batch = RecordBatch::try_from_iter_with_nullable([("id", id, false), ("n", n, true)]);
+        let batch = batch.unwrap();
+        let (mut from, to) = UnixStream::pair().unwrap();
+        lane::write_header(&mut from, "t").unwrap();
+        let mut out = StreamWriter::try_new(&mut from, &batch.schema()).unwrap();
+        out.write(&batch).unwrap();
+        if trailer.is_some() {
+            out.finish().unwrap();
+        }
+        drop(out);
+        if let Some(rows) = trailer {
+            lane::write_trailer(&mut from, rows).unwrap();
+        }
+        from.flush().unwrap();
+        drop(from);
+        let fields = vec![
+            Field::new("id", ColumnType::Uuid, false),
+            Field::new("n", ColumnType::Int64, true),
+        ];
+        lane_rows(to, "t", limit, &Schema { fields })
+    }
+
+    #[test]
+    fn a_lane_that_broke_off_is_not_taken_for_all_rows() {
+        let (rows, all) = sent(5, Some(2)).unwrap();
+        assert!(all && rows.len() == 2);
+        assert_eq!(rows[0][0].as_deref(), Some("07070707-0707-0707-0707-070707070707"));
+        assert_eq!((rows[0][1].as_deref(), &rows[1][1]), (Some("1"), &None));
+        assert!(sent(5, None).is_err());
+        assert!(sent(5, Some(3)).is_err());
+        // Whoever has seen enough does not wait for the end.
+        assert!(!sent(1, None).unwrap().1);
+    }
+}
