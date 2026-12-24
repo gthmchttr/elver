@@ -167,19 +167,24 @@ fn receive(
     schema: &Schema,
     cancel: &Cancel,
 ) -> Result<(Vec<Vec<Cell>>, bool)> {
+    // A short lane can be done before anyone has looked at it.
+    let mut answer = None;
     let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
             Err(e) => return Err(e.into()),
         }
+        // The source connected before it answered, so by now that would have been seen.
+        if answer.is_some() {
+            return source.unexpected();
+        }
         if cancel.is_set() {
             return Err(Error::cancelled());
         }
         match reply.wait_timeout(POLL) {
             Some(Err(e)) => return Err(source.blame(e)),
-            Some(Ok(_)) => return source.unexpected(),
-            None => {}
+            done => answer = done,
         }
     };
     // Some platforms let accepted sockets inherit this from the listener.
@@ -201,7 +206,7 @@ fn receive(
     match got {
         Ok((rows, false)) => Ok((rows, false)),
         // The source has the last word on whether that was everything, and on what went wrong.
-        got => match (reply.wait_timeout(REASON), got) {
+        got => match (answer.or_else(|| reply.wait_timeout(REASON)), got) {
             (Some(Err(e)), _) => Err(source.blame(e)),
             (Some(Ok(_)), Ok(got)) => Ok(got),
             (_, Err(e)) => Err(source.blame(e)),
@@ -221,7 +226,7 @@ fn lane_rows(
     lane::read_header(&mut input, token)?;
     let mut reader = StreamReader::try_new(input, None).map_err(broken)?;
     let (mut cells, mut rows) = (vec![], 0);
-    while let Some(batch) = reader.next() {
+    for batch in reader.by_ref() {
         let batch = batch.map_err(broken)?;
         rows += batch.num_rows() as u64;
         let take = batch.num_rows().min(limit - cells.len());
@@ -293,7 +298,8 @@ fn show(style: Style, info: &StreamInfo, rows: Rows, hint: bool, found: &[Stream
         }
         _ => format!("{} of more", count(shown, "row")),
     };
-    writeln!(out, "\n{how_many} in {}. Nothing was written.", clean(&label(&info.id))).unwrap();
+    let note = format!("{how_many} in {}. Nothing was written.", clean(&label(&info.id)));
+    writeln!(out, "\n{}", style.wrap(&note, 0)).unwrap();
     if hint && found.len() > 1 {
         let others = found.iter().filter(|f| f.id != info.id).map(|f| clean(&label(&f.id)));
         let mut others: Vec<_> = others.collect();

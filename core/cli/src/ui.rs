@@ -66,7 +66,7 @@ impl Style {
             }
             let mut at = indent;
             for (i, word) in line.split_whitespace().enumerate() {
-                let w = word.width();
+                let w = visible(word);
                 if i > 0 && at + 1 + w > limit {
                     out += &format!("\n{:indent$}", "");
                     at = indent;
@@ -80,6 +80,13 @@ impl Style {
         }
         out
     }
+}
+
+/// The width of text that may hold our own colors.
+fn visible(text: &str) -> usize {
+    let mut parts = text.split("\x1b[");
+    let first = parts.next().unwrap_or_default().width();
+    first + parts.map(|p| p.split_once('m').map_or(0, |(_, rest)| rest.width())).sum::<usize>()
 }
 
 pub struct Ui {
@@ -280,7 +287,7 @@ pub fn number(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, d) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(d);
@@ -385,6 +392,8 @@ mod tests {
         assert_eq!(fit("日本語", 6), "日本語");
         assert_eq!(fit("日本語", 5), "日本…");
         assert_eq!(wide(12).wrap("one two three\n  four", 2), "one two\n  three\n    four");
+        let color = Style { color: true, width: Some(7) };
+        assert_eq!(color.wrap(&format!("{} two", color.bold("one")), 0), "\x1b[1mone\x1b[0m two");
     }
 
     #[test]
@@ -394,7 +403,7 @@ mod tests {
         let rows = [vec![Some(long.clone()), Some("1234567890".into()), None]];
         let (all, hidden) = table(PLAIN, &columns, &rows);
         assert!(all.contains(&long) && all.contains("null") && hidden.is_empty());
-        for (width, expect) in [(40, 0), (32, 1), (26, 1), (12, 2)] {
+        for (width, expect) in [(40, 0), (32, 0), (31, 1), (26, 1), (12, 2)] {
             let (text, hidden) = table(wide(width), &columns, &rows);
             assert_eq!(hidden.len(), expect, "{width}: {text}");
             assert!(text.contains("1234567890") || hidden.contains(&"rows".into()), "{text}");

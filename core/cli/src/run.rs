@@ -231,7 +231,8 @@ fn summary(
         _ => format!("{}: {good} of {of} loaded", style.bad("Failed")),
     };
     let speed = if rows > 0 { format!(", {} rows/s", rate(rows, time)) } else { String::new() };
-    let mut out = format!("{what}. {} in {}{speed}\n\n", count(rows, "row"), duration(time));
+    let head = format!("{what}. {} in {}{speed}", count(rows, "row"), duration(time));
+    let mut out = style.wrap(&head, 0) + "\n\n";
     let columns = [
         text_column("stream"),
         text_column("result"),

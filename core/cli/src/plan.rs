@@ -82,32 +82,21 @@ pub fn check(
             _ => format!("{} and all others that match", count(named, "stream")),
         };
         let file_name = clean(&file.display().to_string());
-        let mut out =
-            format!("{}      {file_name} is valid: {} to {}, {streams}\n", style.good("ok"));
+        let (from, to) = (&pipeline.source.connector, &pipeline.sink.connector);
+        let ok = |text: &str| format!("{}      {}\n", style.good("ok"), style.wrap(text, 8));
+        let mut out = ok(&format!("{file_name} is valid: {from} to {to}, {streams}"));
         for ((role, end), reached) in ends.iter().zip(&reached) {
             let side = if *role == Role::Source { "source" } else { "destination" };
             match reached {
                 Ok(version) => {
-                    let version = clean(version);
-                    writeln!(
-                        out,
-                        "{}      {side} {} can be reached (connector {version})",
-                        style.good("ok"),
-                        end.connector
-                    )
+                    let (name, version) = (&end.connector, clean(version));
+                    out += &ok(&format!("{side} {name} can be reached (connector {version})"));
                 }
                 Err(f) => {
-                    let what = crate::ui::clean_lines(&f.what);
-                    let what = style.wrap(&what, 8);
-                    writeln!(
-                        out,
-                        "{}  {what}\n        next: {}",
-                        style.bad("failed"),
-                        style.wrap(&f.next, 8)
-                    )
+                    let text = crate::ui::clean_lines(&f.what) + "\nnext: " + &f.next;
+                    out += &format!("{}  {}\n", style.bad("failed"), style.wrap(&text, 8));
                 }
             }
-            .unwrap();
         }
         if code == 0 {
             writeln!(out, "\nNext: elver plan {}", shell_word(file)).unwrap();
@@ -148,14 +137,15 @@ pub fn plan(
 
 fn plan_text(style: Style, pipeline: &Pipeline, plan: &Plan) -> String {
     let streams: usize = plan.units.iter().map(|u| u.streams.len()).sum();
-    let mut out = format!(
-        "{}: {} from {} to {}, {} at a time\n",
+    let head = format!(
+        "{}: {} from {} to {}, {} at a time",
         style.bold(&clean(&plan.pipeline)),
         count(streams as u64, "stream"),
         pipeline.source.connector,
         pipeline.sink.connector,
         count(plan.lanes.into(), "lane"),
     );
+    let mut out = style.wrap(&head, 0) + "\n";
     // Streams that follow each other and are treated alike share one explanation.
     let mut alike: Vec<(Vec<&StreamPlan>, bool)> = vec![];
     for unit in &plan.units {
