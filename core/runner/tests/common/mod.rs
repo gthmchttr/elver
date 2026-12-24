@@ -14,8 +14,9 @@ pub fn programs() -> &'static Path {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let exe = std::env::current_exe().unwrap();
-        // target/<profile>/{deps,examples}/<this>
-        let dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
+        // Somewhere below target/<profile>/, depending on cargo's version.
+        let profile = |d: &&Path| d.ends_with("debug") || d.ends_with("release");
+        let dir = exe.ancestors().find(profile).expect("run by cargo").to_path_buf();
         if let Some(cargo) = std::env::var_os("CARGO") {
             let mut build = Command::new(cargo);
             build.args(["build", "--locked", "--quiet", "--workspace", "--bins", "--examples"]);
