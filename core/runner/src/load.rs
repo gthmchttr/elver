@@ -58,6 +58,8 @@ pub(crate) struct Tally {
     resolved: Option<String>,
     /// The session of an unfinished replace, which only the same name can continue.
     part: Option<String>,
+    /// How often such a load began at the beginning.
+    begun: u32,
     /// The local database has been asked for one.
     asked: bool,
     /// The sink would not continue a replace it said it had begun.
@@ -187,6 +189,12 @@ impl Run<'_> {
         self.settle_old(unit, tally)?;
         let part = unfinished(self.pipeline, unit, &session, &targets);
         if part.is_none() && unit.divide_by.is_some() {
+            // Commits that are lost again are no progress, so they must not allow retries forever.
+            tally.begun += 1;
+            if tally.begun > self.runner.tuning.retries + 1 {
+                let why = "the parts of this replace were lost too often to go on";
+                return Err(pair_sink(self.pair.as_ref()).blame(Error::fatal(why)));
+            }
             // Whatever an earlier session collected is not part of this load.
             tally.rows.fill(0);
             tally.rejected.fill(Rejected::default());

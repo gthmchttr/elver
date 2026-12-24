@@ -63,7 +63,7 @@ pub fn unfinished(
     session: &str,
     target: &TargetStatus,
 ) -> Option<(CommitReceipt, Option<Bound>, Schema)> {
-    let last = target.last_commit.as_ref().filter(|c| c.run_id == session && !c.last)?;
+    let last = target.last_commit.as_ref().filter(|c| c.run_id == session)?;
     let saved: Saved = serde_json::from_value(last.state.clone()).ok()?;
     let Reached::Part { key, loaded, schema } = saved.reached.clone() else { return None };
     let ours = Saved::new(pipeline, connector, stream, saved.reached.clone());

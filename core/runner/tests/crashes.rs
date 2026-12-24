@@ -20,10 +20,20 @@ fn soak(write: &str, updates: bool) {
     let start = || {
         let mut run = Command::new(&program);
         run.args([dir.to_str().unwrap(), "t", "at", write]).env_remove("CARGO");
+        // A killed runner cannot remove its lane directory.
+        run.env("TMPDIR", dir);
         run.stderr(std::process::Stdio::null()).spawn().unwrap()
     };
     let (mut random, mut all, mut clock) = (Random(7), Vec::<Row>::new(), 0);
-    let (mut killed, mut finished) = (0, 0);
+    let finish = || {
+        let (until, began) = (Instant::now() + Duration::from_secs(20), Instant::now());
+        // The connectors of a killed run may need a moment to notice and let go of the target.
+        while !start().wait().unwrap().success() {
+            assert!(Instant::now() < until, "cannot finish");
+        }
+        began.elapsed()
+    };
+    let (mut killed, mut takes) = (0, Duration::from_millis(100));
     for round in 0..60 {
         for _ in 0..random.below(40) {
             clock += 1;
@@ -35,12 +45,14 @@ fn soak(write: &str, updates: bool) {
             }
         }
         set_source(dir, &all);
-        let mut run = start();
-        std::thread::sleep(Duration::from_millis(random.below(120)));
-        match run.try_wait().unwrap() {
-            Some(_) => finished += 1,
-            None => killed += 1,
+        if round % 6 == 5 {
+            takes = finish();
+            assert_eq!(target(dir), all, "round {round}");
+            continue;
         }
+        let mut run = start();
+        std::thread::sleep(takes.mul_f64(random.below(100) as f64 / 100.0));
+        killed += u32::from(run.try_wait().unwrap().is_none());
         let _ = run.kill();
         run.wait().unwrap();
         if random.below(3) == 0 {
@@ -52,12 +64,9 @@ fn soak(write: &str, updates: bool) {
             assert!(now.len() <= all.len() && now == all[..now.len()], "round {round}");
         }
     }
-    let until = Instant::now() + Duration::from_secs(20);
-    while !start().wait().unwrap().success() {
-        assert!(Instant::now() < until, "cannot finish");
-    }
+    finish();
     assert_eq!(target(dir), all);
-    assert!(killed > 5 && finished > 0, "{killed} killed, {finished} finished: tune the timing");
+    assert!(killed > 10, "only {killed} runs were killed");
 }
 
 #[test]

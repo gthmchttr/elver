@@ -386,8 +386,58 @@ fn a_large_replace_starts_again_if_the_columns_change() {
         .unwrap();
     assert!(report.succeeded(), "{report:?}");
     assert_eq!((target(d.path()), report.streams[0].rows), (rows(0..60), 60));
-    let fields = &read(d.path(), "target.json")["t"]["schema"]["fields"];
-    assert_eq!(fields.as_array().unwrap().len(), 4);
+    let fields =
+        |d: &Path| read(d, "target.json")["t"]["schema"]["fields"].as_array().unwrap().len();
+    assert_eq!(fields(d.path()), 4);
+
+    // The same between two runs.
+    let mut armed = false;
+    let report = runner(d.path()).run(&p, &Cancel::default(), &mut |e| {
+        if matches!(e, Event::Committed { chunk: 2, .. }) && !armed {
+            armed = true;
+            fault(d.path(), "write_error", 1);
+        }
+    });
+    assert!(!report.unwrap().succeeded());
+    let t = json!({"rows": rows(0..60), "unique": true, "extra": "other"});
+    write(d.path(), "source.json", &json!({ "t": t }));
+    assert_eq!(good(d.path(), &p).streams[0].rows, 60);
+    assert_eq!(target(d.path()), rows(0..60));
+}
+
+#[test]
+fn a_large_replace_includes_rows_added_meanwhile_and_rows_without_a_key() {
+    let d = dir();
+    let all = |n| rows(0..n).into_iter().chain([(999, None, "no key".into())]).collect::<Vec<_>>();
+    set_source(d.path(), &all(60));
+    let mut p = table(d.path(), None, None);
+    p.streams[0].key = Some(vec!["at".into()]);
+    p.options.profile = Profile::Large;
+    let report = runner(d.path()).run(&p, &Cancel::default(), &mut |e| {
+        if matches!(e, Event::Committed { chunk: 2, .. }) {
+            set_source(d.path(), &all(65));
+        }
+    });
+    assert!(report.unwrap().succeeded());
+    assert_eq!(target(d.path()), all(65));
+}
+
+/// Losing the parts again and again must not go on forever just because each try commits some.
+#[test]
+fn a_large_replace_that_keeps_losing_its_parts_gives_up() {
+    let d = dir();
+    set_source(d.path(), &rows(0..60));
+    let mut p = table(d.path(), None, None);
+    p.options.profile = Profile::Large;
+    let report = runner(d.path()).run(&p, &Cancel::default(), &mut |e| {
+        if matches!(e, Event::Committed { .. }) {
+            fault(d.path(), "write_exit", 1);
+            fault(d.path(), "lose_pending", 1);
+        }
+    });
+    let f = report.unwrap().streams.remove(0).failure.unwrap();
+    assert!(f.what.contains("lost too often"), "{f}");
+    assert!(target(d.path()).is_empty());
 }
 
 #[test]
