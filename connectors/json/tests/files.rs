@@ -308,6 +308,10 @@ fn records_that_are_no_rows() {
     let bytes = b"{\"a\": \"x\"}\n{\"a\": \"\xff\"}\n";
     let e = parse(bytes, json!({})).err().unwrap();
     assert!(e.message.contains("line 2, column \"a\": not valid UTF-8"), "{e}");
+    for blank in [2, 700_000] {
+        let e = parse("\n".repeat(blank) + good + "oops\n", json!({})).err().unwrap();
+        assert!(e.message.starts_with(&format!("t.json, line {}: ", blank + 2)), "{e}");
+    }
     // In a list, records have numbers.
     let e = parse("[{\"a\": 1},\n\n 5]", json!({})).err().unwrap();
     assert!(e.message.starts_with("t.json, record 2: not an object"), "{e}");
@@ -596,6 +600,24 @@ fn what_a_written_file_looks_like() {
     let one = json!({"path": dir.path().join("one.json")});
     assert!(load(&one, "c", WriteMode::Replace, &table, &bad).is_err());
     assert!(!dir.path().join("one.json").exists());
+}
+
+/// The runner may repeat a commit that failed. The list must not end twice.
+#[test]
+fn a_list_is_closed_once_when_a_commit_is_repeated() {
+    let table = pairs();
+    let dir = tempdir().unwrap();
+    let config = json!({"path": dir.path().join("out"), "format": "array"});
+    let (l, status) = Loader::lock(&config, "t", "run").unwrap();
+    l.prepare(&table, WriteMode::Append, &status).unwrap();
+    l.write(&table, 0, &[pair(1, "a")]).unwrap();
+    let folder = dir.path().join("out/t");
+    let _ = fs::remove_dir(&folder);
+    fs::write(&folder, "in the way").unwrap();
+    l.commit(0, true, 1).unwrap_err();
+    fs::remove_file(&folder).unwrap();
+    l.commit(0, true, 1).unwrap();
+    assert_eq!(read_files(&table, &visible(&folder).unwrap()).unwrap(), [pair(1, "a")]);
 }
 
 /// The commas between rows must be right however the rows are spread, and with none at all.

@@ -85,6 +85,11 @@ pub fn records(
             // Each line may be a document of its own.
             while walk.input.peek()?.is_some() && walk.find(path)?.is_continue() {}
         } else {
+            // From the start again, as white space before the first record can have lines too.
+            if input.consumed > 0 {
+                input = Input::new(part, cancel)?;
+            }
+            input.pos = 0;
             lines(input, keys, each)?;
         }
         Ok(list)
@@ -161,8 +166,6 @@ fn lines(
     mut each: impl FnMut(&Record, &Keys) -> Flow,
 ) -> Result<()> {
     let (mut line, mut values) = (0, vec![]);
-    // White space at the start was skipped to see what the file is.
-    line += memchr::memchr_iter(b'\n', &input.buf[..input.pos]).count() as u64;
     loop {
         let data = &input.buf[..input.filled];
         let text = valid_text(data);
