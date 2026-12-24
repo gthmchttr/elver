@@ -33,7 +33,7 @@ The runner (`elver`) starts one source and one sink program. It controls both ov
 |---|---|---|
 | Connectors are separate programs | Independent builds, releases and dependency versions; a crash is contained | One binary (couples everything); shared libraries (unsafe ABI, a crash kills the runner) |
 | Arrow IPC over sockets | ~17M rows/s per lane on TPC-H rows, against ~2.7M for DuckDB writes on 4 lanes | JSON or row formats |
-| Sockets with a small memory-bounded queue (**not built yet**) | Without it, one lane was ~27% slower: source and sink took turns waiting | Shared memory: same load time, needs `unsafe` and crash cleanup |
+| Sockets with a small memory-bounded queue | Without it, one lane was ~27% slower: source and sink took turns waiting | Shared memory: same load time, needs `unsafe` and crash cleanup |
 | One full-control SDK | Covering every scenario at full speed matters more than an easy start | A second, simplified connector API |
 | Plain threads in the SDK | Most connector work blocks | Async traits |
 | One repository, no shared connector workspace | One place to change the protocol, no shared builds | A repository per connector, for now |
@@ -102,10 +102,13 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 
 **Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), endless streaming (use repeated bounded reads), and nested types other than JSON text.
 
+## Versions
+Everything is 0.0.1 and nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides when it becomes 0.1, after every connector has been tested on real data.
+
 ## Plan
 | Phase | Work |
 |---|---|
-| 0 | Protocol 0.2, SDK contracts, two test connectors, CI (**done**) |
+| 0 | Protocol, SDK contracts, two test connectors, CI (**done**) |
 | 1 | SDK helpers · runner and SQLite state · conformance suite that tests every feature a connector does not declare as a limit |
 | 2 | CSV · DuckDB |
 | 3 | Postgres, including change capture · SQLite · JSON |

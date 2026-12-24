@@ -87,7 +87,7 @@ fn reply(id: u64, result: Result<Response>) {
 }
 
 /// Turns a panic into an ordinary error, so one bad lane cannot hang the run.
-fn contain<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn contain<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| {
         let what = p.downcast_ref::<String>().map(String::as_str);
         let what = what.or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("unknown panic");
