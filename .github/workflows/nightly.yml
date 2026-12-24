@@ -1,0 +1,136 @@
+name: Nightly
+# What is too slow or too changeable for every pull request. Nothing is cached: the newest
+# dependency versions run code nobody has looked at, and a cache saved on main reaches other runs.
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Conformance seed of an earlier run, to repeat it
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      connectors: ${{ steps.plan.outputs.connectors }}
+      manifests: ${{ steps.plan.outputs.manifests }}
+      seed: ${{ steps.plan.outputs.seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: plan
+        env:
+          SEED: ${{ inputs.seed }}
+        run: |
+          seed="${SEED:-$(od -An -N7 -tu8 /dev/urandom | tr -d ' ')}"
+          # Anything that is not a 64-bit number would be silently replaced by the tests.
+          [[ "$seed" =~ ^[0-9]{1,19}$ ]] || { echo "the seed must be a number"; exit 1; }
+          echo "Conformance seed: $seed"
+          python3 tools/check_index.py
+          names="$(python3 tools/affected.py "" HEAD)"
+          {
+            echo "seed=$seed"
+            echo "connectors=$(python3 tools/service.py matrix "$names")"
+            echo "manifests=$(jq -cn --argjson names "$names" '["core/Cargo.toml"] + [$names[] | "connectors/\(.)/Cargo.toml"]')"
+          } >> "$GITHUB_OUTPUT"
+
+  conformance:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.connectors) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      CONNECTOR: ${{ matrix.connector }}
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python3 tools/service.py start "$CONNECTOR" "$VERSION"
+      - name: Conformance with 1,000 crash rounds
+        env:
+          ELVER_CONFORMANCE_ROUNDS: "1000"
+          ELVER_CONFORMANCE_SEED: ${{ needs.plan.outputs.seed }}
+        run: |
+          echo "Conformance seed: $ELVER_CONFORMANCE_SEED"
+          cd "connectors/$CONNECTOR"
+          cargo test --release --locked --test conformance -- --nocapture
+
+  newest-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cd core && cargo update && cargo test
+
+  newest:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.connectors) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CONNECTOR: ${{ matrix.connector }}
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python3 tools/service.py start "$CONNECTOR" "$VERSION"
+      - run: cd "connectors/$CONNECTOR" && cargo update && cargo test
+
+  advisories:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: ${{ fromJSON(needs.plan.outputs.manifests) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: ${{ matrix.manifest }}
+          command: check
+          command-arguments: advisories
+
+  # The only job that may write, and it runs none of the project's dependencies.
+  report:
+    if: ${{ !cancelled() }}
+    needs: [plan, conformance, newest-core, newest, advisories]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: python3 tools/nightly_report.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ toJSON(needs) }}
+          SEED: ${{ needs.plan.outputs.seed }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
