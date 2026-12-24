@@ -293,10 +293,12 @@ fn run_case(
         Err(Error::fatal(format!("the suite or harness panicked: {what}")))
     });
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut alive = survivors(&mark);
-    while !alive.is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    // Twice, because a process that is just starting a program shows no environment for a moment.
+    let (mut alive, mut none) = (vec![], 0);
+    while none < 2 && Instant::now() < deadline {
         alive = survivors(&mark);
+        none = if alive.is_empty() { none + 1 } else { 0 };
+        std::thread::sleep(Duration::from_millis(20));
     }
     match result {
         Err(e) => Outcome::Failed(e.message),

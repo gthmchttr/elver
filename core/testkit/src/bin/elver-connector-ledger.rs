@@ -82,7 +82,8 @@ impl Config {
             println!("connecting");
         }
         if self.faulty("orphan") {
-            std::process::Command::new("sleep").arg("5").spawn()?;
+            // Longer than any check takes on a busy machine.
+            std::process::Command::new("sleep").arg("30").spawn()?;
         }
         match &self.password {
             Some(p) => {
