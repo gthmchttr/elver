@@ -65,8 +65,16 @@ pub fn records(
     path: &[String],
     keys: &mut Keys,
     cancel: &Cancel,
-    each: impl FnMut(&Record, &Keys) -> Flow,
+    mut each: impl FnMut(&Record, &Keys) -> Flow,
 ) -> Result<bool> {
+    // What `each` says is complete. Everything else needs the name of the file.
+    let mut failed = None;
+    let each = |record: &Record, keys: &Keys| {
+        each(record, keys).or_else(|e| {
+            failed = Some(e);
+            Ok(Break(()))
+        })
+    };
     let run = || {
         let mut input = Input::new(part, cancel)?;
         // A later part is never one of a list, which is not split.
@@ -81,7 +89,8 @@ pub fn records(
         }
         Ok(list)
     };
-    run().map_err(|e: Error| e.context(&part.name))
+    let list = run().map_err(|e: Error| e.context(&part.name))?;
+    failed.map_or(Ok(list), Err)
 }
 
 struct Input<'a> {
@@ -383,5 +392,169 @@ pub fn next_line(part: &Part, at: u64, cancel: &Cancel) -> Result<u64> {
         if n < buf.len() {
             return Ok(part.range.end);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Read as Config;
+    use crate::source::Json;
+    use elver_files::input::Head;
+    use std::io::Write;
+    use std::ops::Range;
+    use std::sync::Arc;
+
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    fn part(content: &[u8], range: Range<u64>) -> Part {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(content).unwrap();
+        let size = content.len() as u64;
+        Part::new("t", Arc::new(file), Compression::None, range, size, Head::default())
+    }
+
+    /// Every record's place, problem and values.
+    fn read(part: &Part, path: &[&str]) -> Result<Vec<String>> {
+        let path: Vec<String> = path.iter().map(|p| p.to_string()).collect();
+        let mut keys = Keys::growing();
+        let mut out = vec![];
+        records(part, &path, &mut keys, &Cancel::default(), |r, keys| {
+            let place = match r.place {
+                Place::Line(line) => part.line(line)?,
+                Place::Record(n) => n,
+            };
+            let values = r.values.iter().zip(keys.names()).filter(|(v, _)| v.end > 0);
+            let values: Vec<_> = values.map(|(v, n)| (n, r.text(v.start, v.end))).collect();
+            out.push(format!("{place} {:?} {values:?}", r.wrong));
+            Ok(Continue(()))
+        })?;
+        Ok(out)
+    }
+
+    fn line(random: &mut Random) -> String {
+        let text = ["", "}\\n{", "\\\"", "x", "é", "\\\\", "],["][random.below(7)];
+        match random.below(12) {
+            0 => "".into(),
+            1 => "  \t".into(),
+            2 => "{\"a\": tru".into(),
+            3 => "[1, 2]".into(),
+            4 => "{\"a\": 1} {\"a\": 2}".into(),
+            n => format!("{{\"a\": {n}, \"b\": \"{text}\", \"c\": [{{\"d\": \"{text}\"}}]}}"),
+        }
+    }
+
+    #[test]
+    fn pieces_of_lines_equal_the_whole() {
+        let mut random = Random(3);
+        let mut split_up = 0;
+        for _ in 0..3_000 {
+            // A list as the first line would make the whole file a list.
+            let mut text = "{\"a\": 0}\n".to_string();
+            for _ in 0..random.below(12) {
+                text += &line(&mut random);
+                text += ["\n", "\r\n"][random.below(2)];
+            }
+            if random.below(3) == 0 {
+                text += "{\"a\": 5}";
+            }
+            let size = text.len() as u64;
+            let whole = part(text.as_bytes(), 0..size);
+            let expected = read(&whole, &[]).unwrap();
+            let cancel = Cancel::default();
+            let json = Json { config: Config { records: vec![] } };
+            let cuts = json.cuts(&whole, 1 + random.below(9) as u64, &cancel).unwrap();
+            assert_eq!((cuts[0].start, cuts[cuts.len() - 1].end), (0, size));
+            assert!(cuts.windows(2).all(|w| w[0].end == w[1].start && w[0].start < w[0].end));
+            split_up += usize::from(cuts.len() > 1);
+            let pieces = cuts.iter().map(|r| read(&part(text.as_bytes(), r.clone()), &[]));
+            let pieces: Result<Vec<_>> = pieces.collect();
+            assert_eq!(pieces.unwrap().concat(), expected, "{text:?} {cuts:?}");
+        }
+        assert!(split_up > 1_500, "{split_up}");
+    }
+
+    const DOCUMENT: &str = r#" {"meta": {"data": [1, {"items": 2}], "n": -1.5e3}, "x": "]}",
+        "data": {"more": [[], {}], "items": [ {"a": 1}, 7 , {"a": "é", "b": [{}]},{} ], "z": null} }
+        {"data": {"items": []}} {"data": {"items": [{"b": false}]}} "#;
+
+    #[test]
+    fn a_list_inside_documents() {
+        let read =
+            |text: &str, path: &[&str]| read(&part(text.as_bytes(), 0..text.len() as u64), path);
+        let not = r#"Some(Issue(NotAnObject))"#;
+        assert_eq!(
+            read(DOCUMENT, &["data", "items"]).unwrap(),
+            [
+                r#"1 None [("a", Some("1"))]"#.to_string(),
+                format!("2 {not} []"),
+                r#"3 None [("a", Some("é")), ("b", Some("[{}]"))]"#.into(),
+                "4 None []".into(),
+                r#"5 None [("b", Some("false"))]"#.into(),
+            ]
+        );
+        for (text, path, why) in [
+            (r#"{"a": [], "a": []}"#, &["a"][..], "twice"),
+            (r#"{"b": []}"#, &["a"], "missing"),
+            (r#"[]"#, &["a"], "not in an object"),
+            (r#"{"a": {}}"#, &["a"], "not in a list"),
+            (r#"{"a": null}"#, &["a"], "not in a list"),
+            (r#"{"a": [{}] "b": 1}"#, &["a"], "after record 1"),
+            (r#"{"a": [{},]}"#, &["a"], "a value is expected"),
+            (r#"{"a": [{}]}}"#, &["a"], "not in an object"),
+            (r#"[{}] x"#, &[], "not in a list"),
+            (r#"[{} {}]"#, &[], "after record 1"),
+            (r#"[{"a": 01}]"#, &[], "leading zeros"),
+        ] {
+            let e = read(text, path).expect_err(text);
+            assert!(e.message.contains(why), "{text}: {e}");
+        }
+        let deep = format!("{{\"b\": {}, \"a\": []}}", "[".repeat(100_000));
+        assert!(read(&deep, &["a"]).unwrap_err().message.contains("128 deep"));
+    }
+
+    /// A file that ends too early must never pass for a shorter list.
+    #[test]
+    fn every_cut_through_a_document_is_an_error() {
+        let one = DOCUMENT.find("        {\"data\": {\"items\": []}}").unwrap();
+        let text = DOCUMENT[..one].trim();
+        for cut in 1..text.len() {
+            let bytes = &text.as_bytes()[..cut];
+            assert!(read(&part(bytes, 0..cut as u64), &["data", "items"]).is_err(), "{cut}");
+        }
+        let list = "[{\"a\": 1}, {\"a\": 2}]";
+        for cut in 1..list.len() {
+            assert!(read(&part(&list.as_bytes()[..cut], 0..cut as u64), &[]).is_err(), "{cut}");
+        }
+    }
+
+    /// Records, white space and values around the list, all across the edges of the buffer.
+    #[test]
+    fn a_document_much_larger_than_the_buffer() {
+        let mut random = Random(9);
+        let mut text = format!("{{\"skip\": [{}0], \"list\": [", "\"some text\", ".repeat(100_000));
+        let mut expected = vec![];
+        for i in 1..=30_000 {
+            let pad = "é".repeat(random.below(60));
+            text += &format!("{}{{\"n\": {i}, \"t\": \"{pad}\"}}", if i > 1 { " ,\n" } else { "" });
+            expected.push(format!("{i} None [(\"n\", Some(\"{i}\")), (\"t\", Some({pad:?}))]"));
+            if i % 10_000 == 0 {
+                text += &" ".repeat(700_000);
+            }
+        }
+        // One record larger than the buffer.
+        let huge = "x".repeat(3 << 20);
+        text += &format!(", {{\"t\": \"{huge}\"}}], \"after\": \"{huge}\"}}");
+        let mut found = read(&part(text.as_bytes(), 0..text.len() as u64), &["list"]).unwrap();
+        assert!(found.pop().unwrap().len() > 3 << 20);
+        assert!(found == expected);
     }
 }

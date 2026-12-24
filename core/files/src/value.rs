@@ -51,6 +51,7 @@ pub fn parse_type(name: &str) -> Result<ColumnType> {
 pub type Bad = &'static str;
 
 pub const UTF8: Bad = "not valid UTF-8";
+pub const NULL_KEY: Bad = "null, but it is part of the key";
 
 /// How one column is read.
 #[derive(Debug, Clone)]

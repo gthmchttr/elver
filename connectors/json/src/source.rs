@@ -7,7 +7,7 @@ use elver_files::cursor::Key;
 use elver_files::input::{bad, preamble, Head, Part};
 use elver_files::source::{self, Format, Guess, Looked, Opened};
 use elver_files::value::{
-    decimal, exact_float, integer, special_float, Bad, Reader, TextGuess, UTF8,
+    decimal, exact_float, integer, special_float, Bad, Reader, TextGuess, NULL_KEY, UTF8,
 };
 use elver_sdk::protocol::{ColumnType, Field};
 use elver_sdk::rows::Column;
@@ -143,7 +143,7 @@ impl source::Row for Record<'_> {
                 out.append_value("null");
             }
             (_, Kind::Missing | Kind::Null) if !reader.nullable => {
-                return Err("null or missing, but it is part of the key");
+                return Err(NULL_KEY);
             }
             (_, Kind::Missing | Kind::Null) => out.append_null(),
             (ColumnType::Json, kind) => {
@@ -164,9 +164,9 @@ impl source::Row for Record<'_> {
                 if strict && matches!(ty, ColumnType::Int64 | ColumnType::Bool) {
                     return Err("text, unlike the first rows");
                 }
-                if let Some(hex) = bytes.strip_prefix(b"\\").filter(|_| *ty == ColumnType::Binary) {
+                if *ty == ColumnType::Binary && bytes.starts_with(br"\\") {
                     // `\\x00ff`, where the first backslash is there for the second.
-                    return reader.read(hex, scratch, out);
+                    return reader.read(&bytes[1..], scratch, out);
                 }
                 if escaped {
                     let mut plain = std::mem::take(scratch);
@@ -233,6 +233,24 @@ impl Json {
         }
         keys
     }
+
+    pub fn cuts(&self, part: &Part, pieces: u64, cancel: &Cancel) -> Result<Vec<Range<u64>>> {
+        let range = &part.range;
+        let step = (range.end - range.start).div_ceil(pieces.max(1)).max(1);
+        let mut cuts = vec![range.start];
+        for i in 1..pieces {
+            // One byte back, as a line may start right there.
+            let cut = next_line(part, (range.start + i * step).min(range.end) - 1, cancel)?;
+            if cut >= range.end {
+                break;
+            }
+            if cut > cuts[cuts.len() - 1] {
+                cuts.push(cut);
+            }
+        }
+        let ends = cuts.iter().skip(1).copied().chain([range.end]);
+        Ok(cuts.iter().copied().zip(ends).map(|(a, b)| a..b).collect())
+    }
 }
 
 impl Format for Json {
@@ -246,8 +264,7 @@ impl Format for Json {
         let name = &file.entry.name;
         let head = preamble(&file.after(Head::default()), 0).map_err(|e| e.context(name))?;
         let part = file.after(head);
-        let mut keys = Keys::default();
-        keys.grow = true;
+        let mut keys = Keys::growing();
         let mut seen: Vec<Seen> = vec![];
         let (mut rows, mut last, mut counted) = (0, 0, true);
         let (mut first_wrong, mut good) = (None, false);
@@ -296,21 +313,7 @@ impl Format for Json {
         pieces: u64,
         cancel: &Cancel,
     ) -> Result<Vec<Range<u64>>> {
-        let part = file.after(Head { bytes: range.start, lines: 0 });
-        let step = (range.end - range.start).div_ceil(pieces.max(1)).max(1);
-        let mut cuts = vec![range.start];
-        for i in 1..pieces {
-            // One byte back, as a line may start right there.
-            let cut = next_line(&part, (range.start + i * step).min(range.end) - 1, cancel)?;
-            if cut >= range.end {
-                break;
-            }
-            if cut > cuts[cuts.len() - 1] {
-                cuts.push(cut);
-            }
-        }
-        let ends = cuts.iter().skip(1).copied().chain([range.end]);
-        Ok(cuts.iter().copied().zip(ends).map(|(a, b)| a..b).collect())
+        self.cuts(&file.after(Head { bytes: range.start, lines: 0 }), pieces, cancel)
     }
 
     fn rows(

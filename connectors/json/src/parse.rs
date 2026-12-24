@@ -62,10 +62,15 @@ pub struct Keys {
     /// The column of each key of the last object, as most are written in the same order.
     order: Vec<usize>,
     /// New keys become new columns.
-    pub grow: bool,
+    grow: bool,
 }
 
 impl Keys {
+    /// Takes every key it sees.
+    pub fn growing() -> Self {
+        Self { grow: true, ..Self::default() }
+    }
+
     pub fn add(&mut self, name: &str) -> usize {
         let next = self.names.len();
         let at = *self.at.entry(name.into()).or_insert(next);
@@ -569,7 +574,7 @@ mod tests {
     fn agrees_with_another_parser_on_valid_and_damaged_records() {
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
         let (mut good, mut bad) = (0, 0);
-        let mut keys = Keys { grow: true, ..Keys::default() };
+        let mut keys = Keys::growing();
         for _ in 0..60_000 {
             let mut text = String::new();
             object(&mut random, 0, &mut text);
@@ -604,7 +609,7 @@ mod tests {
             object(&mut random, 0, &mut text);
             for cut in 0..text.len() {
                 let mut p = Parser { buf: &text.as_bytes()[..cut], pos: 0 };
-                let mut keys = Keys { grow: true, ..Keys::default() };
+                let mut keys = Keys::growing();
                 let got = p.record(&mut keys, &mut vec![]);
                 assert_eq!(got, Err(Broken::Unfinished), "{:?}", &text[..cut]);
             }

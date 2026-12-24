@@ -2,7 +2,7 @@
 
 use crate::input::Row;
 use crate::token::Field;
-use elver_files::value::{Bad, Reader, UTF8};
+use elver_files::value::{Bad, Reader, NULL_KEY, UTF8};
 use elver_sdk::protocol::ColumnType;
 use elver_sdk::rows::Column;
 use std::fmt::Write;
@@ -37,7 +37,7 @@ pub fn read(
     let bytes = row.bytes(field);
     if nulls.matches(bytes, field.quoted) {
         if !reader.nullable {
-            return Err("null, but it is part of the key");
+            return Err(NULL_KEY);
         }
         out.append_null();
         return Ok(());

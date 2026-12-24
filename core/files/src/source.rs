@@ -4,7 +4,7 @@ use crate::cursor::{self, Filter, Key};
 use crate::input::{Compression, Head, Part};
 use crate::list::{list, Entry, Streams};
 use crate::settings::Find;
-use crate::value::{Bad, Reader};
+use crate::value::{Bad, Reader, NULL_KEY, UTF8};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::*;
 use elver_sdk::rows::Column;
@@ -526,7 +526,7 @@ impl<F: Format> Work<'_, F> {
         let (name, reader) =
             (&self.stream.schema.fields[column].name, &self.stream.readers[column]);
         let at = self.at(file, part, row)?;
-        let hint = if reader.strict && reader.ty != ColumnType::Text {
+        let hint = if reader.strict && why != UTF8 && why != NULL_KEY {
             "; its type was worked out from the first rows, use types to set another"
         } else {
             ""
