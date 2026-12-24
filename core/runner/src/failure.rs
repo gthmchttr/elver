@@ -67,7 +67,7 @@ pub(crate) fn advice(class: ErrorClass) -> &'static str {
         }
         ErrorClass::Config => "correct the pipeline and run again",
         ErrorClass::Schema => {
-            "make the target's columns fit, or load once with a full read and `replace`"
+            "make the columns of the source and the target fit, or drop the target and run again"
         }
         ErrorClass::PositionLost => {
             "the source no longer has everything since the last run, so reload the table: read it \

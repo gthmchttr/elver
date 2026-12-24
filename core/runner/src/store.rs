@@ -44,6 +44,7 @@ CREATE TABLE commits (
     run_id TEXT NOT NULL,
     status TEXT NOT NULL,       -- pending, committed, not_committed
     rows INTEGER NOT NULL,
+    last INTEGER NOT NULL,      -- no more chunks follow
     state TEXT NOT NULL,        -- cursor or position, as stored in the destination
     at INTEGER NOT NULL,
     PRIMARY KEY (session, chunk, target)
@@ -111,6 +112,7 @@ pub struct CommitRecord {
 pub(crate) struct NewCommit<'a> {
     pub session: &'a str,
     pub chunk: u32,
+    pub last: bool,
     pub pipeline: &'a str,
     pub run_id: &'a str,
     /// Target, rows and state.
@@ -226,7 +228,7 @@ impl Store {
             let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for (target, rows, state) in &c.targets {
                 tx.execute(
-                    "INSERT INTO commits VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                    "INSERT INTO commits VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
                     params![
                         c.session,
                         c.chunk,
@@ -234,6 +236,7 @@ impl Store {
                         c.pipeline,
                         c.run_id,
                         *rows as i64,
+                        c.last,
                         state,
                         now()
                     ],
@@ -270,6 +273,17 @@ impl Store {
             Ok(out)
         };
         run().map_err(failed("reading commits"))
+    }
+
+    /// The session of the newest commit, if more chunks should have followed. Only a hint: the
+    /// destination decides whether it can be continued.
+    pub(crate) fn unfinished(&self, pipeline: &str, target: &str) -> Result<Option<String>> {
+        let sql = "SELECT session, last FROM commits WHERE pipeline = ? AND target = ? AND \
+                   status != 'not_committed' ORDER BY rowid DESC LIMIT 1";
+        let read = |r: &rusqlite::Row| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?));
+        let newest = self.db.query_row(sql, [pipeline, target], read).optional();
+        let newest = newest.map_err(failed("reading commits"))?;
+        Ok(newest.filter(|(_, last)| !last).map(|(session, _)| session))
     }
 
     pub(crate) fn loaded_before(&self, pipeline: &str, target: &str) -> Result<bool> {
@@ -410,7 +424,7 @@ mod tests {
                     for chunk in 0..20 {
                         let targets = vec![("t".into(), 1, "{}".into())];
                         let (session, pipeline, run_id) = (&*name, &*name, &*name);
-                        let c = NewCommit { session, chunk, pipeline, run_id, targets };
+                        let c = NewCommit { session, chunk, last: true, pipeline, run_id, targets };
                         store.begin_commit(&c).unwrap();
                         store.settle(&name, chunk, chunk < 19).unwrap();
                     }

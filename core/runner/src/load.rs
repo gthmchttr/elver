@@ -5,7 +5,7 @@
 
 use crate::cursor::{self, Step};
 use crate::failure::{advice, Changed, Failure};
-use crate::memory::{start, Reached, Saved, Start};
+use crate::memory::{self, start, Reached, Saved, Start};
 use crate::plan::{label, Plan, StreamPlan, Unit};
 use crate::process::{Cancel, Connector, Pair, Patience};
 use crate::store::{NewCommit, Store};
@@ -56,6 +56,12 @@ pub(crate) struct Tally {
     partial: bool,
     /// How the last commit with an unknown outcome was resolved.
     resolved: Option<String>,
+    /// The session of an unfinished replace, which only the same name can continue.
+    part: Option<String>,
+    /// The local database has been asked for one.
+    asked: bool,
+    /// The sink would not continue a replace it said it had begun.
+    refused: bool,
 }
 
 enum End {
@@ -130,6 +136,12 @@ impl Run<'_> {
             if let Some(pair) = self.pair.take() {
                 pair.stop();
             }
+            if std::mem::take(&mut tally.refused) {
+                tally.part = None;
+                let why = format!("{}. The load starts again from the beginning", e.message);
+                self.warn(unit.label(), why);
+                continue;
+            }
             // Only failures in a row count: a large load may survive any number of them.
             failures = if tally.commits > commits { 1 } else { failures + 1 };
             let again = matches!(e.class, ErrorClass::Transient | ErrorClass::Disconnected);
@@ -148,8 +160,12 @@ impl Run<'_> {
         }
     }
 
-    fn lock(&mut self, unit: &Unit) -> Result<(String, Vec<TargetStatus>)> {
-        let session = self.next_session();
+    fn lock(
+        &mut self,
+        unit: &Unit,
+        session: Option<String>,
+    ) -> Result<(String, Vec<TargetStatus>)> {
+        let session = session.unwrap_or_else(|| self.next_session());
         self.pair()?;
         let request = lock_request(&self.plan.pipeline, unit, &session);
         match self.sink(request)? {
@@ -163,14 +179,32 @@ impl Run<'_> {
     fn attempt(&mut self, unit: &Unit, tally: &mut Tally) -> Result<End> {
         self.cancel.check()?;
         self.pair()?;
-        let (session, targets) = self.lock(unit)?;
+        if unit.divide_by.is_some() && !tally.asked {
+            tally.part = unfinished_session(&self.store, &self.plan.pipeline, unit);
+        }
+        let (mut session, mut targets) = self.lock(unit, tally.part.clone())?;
+        tally.asked = true;
         self.settle_old(unit, tally)?;
+        let part = unfinished(self.pipeline, unit, &session, &targets);
+        if part.is_none() && unit.divide_by.is_some() {
+            // Whatever an earlier session collected is not part of this load.
+            tally.rows.fill(0);
+            tally.rejected.fill(Rejected::default());
+            if tally.part.take().is_some() {
+                (session, targets) = self.lock(unit, None)?;
+            }
+        }
         let starts = starts(&self.store, self.pipeline, unit, &targets)?;
         for (s, start) in unit.streams.iter().zip(&starts) {
-            let (stream, from) = (label(&s.target), start.why.clone());
+            let from = if part.is_some() { CONTINUED.into() } else { start.why.clone() };
+            let stream = label(&s.target);
             (self.events)(Event::Started { stream, from });
         }
-        let mut load = Load { unit, session, targets, loads: vec![], chunk: 0 };
+        let mut load = Load { unit, session, targets, loads: vec![], first: 0, chunk: 0, part };
+        if let Some((last, ..)) = &load.part {
+            load.first = last.chunk + 1;
+            load.chunk = load.first;
+        }
         if unit.streams[0].read == Read::Resume {
             self.resume(&mut load, tally, &starts)
         } else {
@@ -212,6 +246,9 @@ impl Run<'_> {
         let unit = load.unit;
         let tuning = &self.runner.tuning;
         let mut loaded: Vec<Option<Bound>> = starts.iter().map(Start::cursor).collect();
+        if let Some((_, reached, _)) = &load.part {
+            loaded = vec![reached.clone()];
+        }
         let seen = self.open(unit, ReadMode::Table)?;
         let mut steps = vec![];
         for ((s, loaded), seen) in unit.streams.iter().zip(&loaded).zip(&seen) {
@@ -229,12 +266,18 @@ impl Run<'_> {
                     let why = format!("reported no newest value for cursor {column:?}");
                     return Err(pair_source(self.pair.as_ref()).blame(Error::fatal(why)));
                 }
-                _ => None,
+                _ => match (&unit.divide_by, seen) {
+                    (Some(key), Some(seen)) => {
+                        Some(cursor::rest_of_table(key, loaded.as_ref(), seen))
+                    }
+                    _ => None,
+                },
             };
             steps.push(step);
         }
         // An empty result still creates a target that is missing, but otherwise changes nothing.
-        let exists = load.targets.iter().all(|t| t.schema.is_some());
+        let exists = unit.streams.iter().all(|s| s.read != Read::Full)
+            && load.targets.iter().all(|t| t.schema.is_some());
         if exists && steps.iter().all(|s| s.as_ref().is_some_and(|s| s.idle)) {
             return Ok(End::Done);
         }
@@ -250,8 +293,11 @@ impl Run<'_> {
         loop {
             let piece = width.and_then(|w| steps[0].as_mut()?.split(w));
             let last = piece.is_none();
+            if let (true, true, Some(rest)) = (last, unit.divide_by.is_some(), &mut steps[0]) {
+                cursor::to_the_end(rest);
+            }
             let now: Vec<Option<Step>> = if last { steps.clone() } else { vec![piece] };
-            if load.chunk > 0 {
+            if load.chunk > load.first {
                 // Rows changed since then have a cursor above the first view's newest value, so the
                 // next run gets them.
                 let seen = self.open(unit, ReadMode::Table)?;
@@ -262,14 +308,13 @@ impl Run<'_> {
                 }
             }
             let windows = now.iter().map(|s| s.as_ref().map(|s| s.window.clone())).collect();
-            let Some(moved) = self.fill(load, windows, tally)? else { return Ok(End::Again) };
+            let Some(moved) = self.fill(load, windows, tally)? else {
+                // A replace cannot go on with other columns, so it starts again.
+                tally.part = None;
+                return Ok(End::Again);
+            };
             self.source(Request::FinishRead)?;
-            if exists
-                && last
-                && load.chunk == 0
-                && now.iter().all(Option::is_some)
-                && moved.rows.iter().all(|n| *n == 0)
-            {
+            if exists && last && load.chunk == load.first && moved.rows.iter().all(|n| *n == 0) {
                 tally.reject(&moved);
                 return Ok(End::Done);
             }
@@ -281,6 +326,11 @@ impl Run<'_> {
             let reached = unit.streams.iter().zip(&loaded).map(|(s, loaded)| match &s.read {
                 Read::Cursor { column } => {
                     Reached::Cursor { column: column.clone(), loaded: loaded.clone() }
+                }
+                _ if !last => {
+                    let key = s.key[0].clone();
+                    let schema = load.loads[0].schema.clone();
+                    Reached::Part { key, loaded: loaded.clone(), schema }
                 }
                 _ => Reached::Full,
             });
@@ -359,7 +409,7 @@ impl Run<'_> {
             stream: s.source.clone(),
             cursor: match &s.read {
                 Read::Cursor { column } => Some(column.clone()),
-                _ => None,
+                _ => unit.divide_by.clone(),
             },
         };
         let streams = unit.streams.iter().map(open).collect();
@@ -397,6 +447,9 @@ impl Run<'_> {
             next.check(sink.capabilities()).map_err(|e| sink.blame(e))?;
             loads.push(next);
             queue.extend(plan.partitions.into_iter().map(|p| (stream, p)));
+        }
+        if load.part.as_ref().is_some_and(|(_, _, schema)| loads[0].schema != *schema) {
+            return Ok(None);
         }
         if load.loads.is_empty() {
             self.sink(Request::Prepare { streams: loads.clone() })?;
@@ -542,7 +595,31 @@ struct Load<'a> {
     targets: Vec<TargetStatus>,
     /// What the sink was prepared for.
     loads: Vec<StreamLoad>,
+    /// Where this process began. Above zero only when continuing a replace.
+    first: u32,
     chunk: u32,
+    part: Option<Part>,
+}
+
+/// The last receipt, key and schema of an unfinished replace.
+type Part = (CommitReceipt, Option<Bound>, Schema);
+
+pub(crate) const CONTINUED: &str = "an unfinished load goes on after its last commit";
+
+/// Only a hint, so trouble with the local database means starting again.
+pub(crate) fn unfinished_session(store: &Store, pipeline: &str, unit: &Unit) -> Option<String> {
+    store.unfinished(pipeline, &label(&unit.streams[0].target)).ok().flatten()
+}
+
+pub(crate) fn unfinished(
+    pipeline: &Pipeline,
+    unit: &Unit,
+    session: &str,
+    targets: &[TargetStatus],
+) -> Option<Part> {
+    unit.divide_by.as_ref()?;
+    let connector = &pipeline.source.connector;
+    memory::unfinished(&pipeline.name, connector, &unit.streams[0], session, &targets[0])
 }
 
 impl Run<'_> {
@@ -570,7 +647,7 @@ impl Run<'_> {
             targets.map(|(s, c)| (label(&s.target), c.staged_rows, c.state.to_string())).collect();
         let (session, chunk) = (load.session.as_str(), load.chunk);
         let pipeline = &self.plan.pipeline;
-        let new = NewCommit { session, chunk, pipeline, run_id: self.id, targets };
+        let new = NewCommit { session, chunk, last, pipeline, run_id: self.id, targets };
         let begun = self.store.begin_commit(&new);
         self.record(begun);
 
@@ -589,6 +666,9 @@ impl Run<'_> {
                 _ => {
                     let settled = self.store.settle(session, chunk, false);
                     self.record(settled);
+                    // Another run may have cleared what was collected so far.
+                    tally.refused =
+                        chunk > 0 && chunk == load.first && e.class == ErrorClass::Fatal;
                     return Err(e);
                 }
             },
@@ -623,6 +703,7 @@ impl Run<'_> {
             let settled = self.store.settle(session, chunk, true);
             self.record(settled);
         }
+        tally.part = (load.unit.divide_by.is_some() && !last).then(|| load.session.clone());
         tally.commits += 1;
         tally.rows.iter_mut().zip(&moved.rows).for_each(|(sum, rows)| *sum += rows);
         tally.reject(moved);
@@ -643,7 +724,8 @@ impl Run<'_> {
         drop(sink); // Kills it.
         let mut failures = 0;
         loop {
-            let session = self.next_session();
+            // Under the same name, or an unfinished replace would be cleared away.
+            let session = load.session.clone();
             let ask = || {
                 let sink =
                     Connector::start(self.runner, Role::Sink, &self.pipeline.sink, patience)?;
@@ -744,20 +826,27 @@ pub(crate) fn starts(
 }
 
 /// What an existing target needs before rows of this schema fit.
-pub(crate) fn alter(
-    schema: &Schema,
-    write: WriteMode,
-    target: &TargetStatus,
-) -> Result<Vec<SchemaChange>> {
+pub(crate) fn alter(schema: &Schema, target: &TargetStatus) -> Result<Vec<SchemaChange>> {
     match &target.schema {
-        // A replaced table simply gets the new schema.
-        Some(existing) if write != WriteMode::Replace => {
+        Some(existing) => {
+            for f in &schema.fields {
+                let same = |t: &&Field| t.name.to_lowercase() == f.name.to_lowercase();
+                let exact = existing.fields.iter().any(|t| t.name == f.name);
+                if let (false, Some(t)) = (exact, existing.fields.iter().find(same)) {
+                    let why = format!(
+                        "column {:?} of the source and {:?} of the target differ only in case, \
+                         which many databases ignore",
+                        f.name, t.name
+                    );
+                    return Err(Error::new(ErrorClass::Schema, why));
+                }
+            }
             // A history of changes has two extra columns, which no source knows about.
             let ours = |f: &&Field| f.name != DELETED && f.name != SEQUENCE;
             let fields = existing.fields.iter().filter(ours).cloned().collect();
             schema.changes_for(&Schema { fields })
         }
-        _ => Ok(vec![]),
+        None => Ok(vec![]),
     }
 }
 
@@ -796,7 +885,7 @@ fn stream_load(
         _ => None,
     };
     Ok(StreamLoad {
-        alter: alter(&fitting, s.write, target)?,
+        alter: alter(&fitting, target)?,
         schema: plan.schema.clone(),
         mode: s.write,
         key,
@@ -837,7 +926,14 @@ fn failure(unit: &Unit, tally: &Tally, e: Error, cancelled: bool) -> Failure {
         let why = "only some of the targets that belong together hold the last commit";
         let next = "drop these targets and run again, and report this to the connector's author";
         (Changed::Yes(why.into()), next)
-    } else if tally.commits > 0 {
+    } else if tally.part.is_some() && tally.commits > 0 {
+        let rows: u64 = tally.rows.iter().sum();
+        let how = format!(
+            "readers still see the old table. {} commits with {rows} rows wait out of sight",
+            tally.commits
+        );
+        (Changed::No(how), "run again: it continues after the last commit")
+    } else if tally.commits > 0 && unit.divide_by.is_none() {
         let rows: u64 = tally.rows.iter().sum();
         let mut how = format!("{} commits with {rows} rows are complete and stay", tally.commits);
         if let Some(resolved) = &tally.resolved {

@@ -27,6 +27,12 @@ fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     }
 }
 
+fn store(path: &Path, v: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(v).expect("serializable"))?;
+    Ok(std::fs::rename(&tmp, path)?)
+}
+
 #[derive(Clone, Deserialize)]
 struct Dir {
     dir: PathBuf,
@@ -256,6 +262,8 @@ struct TargetTable {
     schema: Option<protocol::Schema>,
     rows: Vec<Row>,
     receipts: Vec<CommitReceipt>,
+    /// The chunks of an unfinished replace, and its run.
+    pending: Option<(String, Vec<Row>)>,
 }
 
 type Staged = Arc<Mutex<HashMap<(u32, u32), Vec<Row>>>>; // by chunk and stream
@@ -282,6 +290,15 @@ impl elver_sdk::Sink for Dir {
     ) -> Result<Box<dyn Target>> {
         let lock = File::create(self.dir.join("target.lock"))?;
         lock.try_lock().map_err(|e| Error::new(ErrorClass::Transient, format!("locked: {e}")))?;
+        let path = self.dir.join("target.json");
+        let mut all: BTreeMap<String, TargetTable> = load(&path)?;
+        for s in streams {
+            // Like the shared SQL sink: only the same run may continue.
+            if let Some(t) = all.get_mut(&s.name) {
+                t.pending.take_if(|p| p.0 != run_id || self.fault("lose_pending"));
+            }
+        }
+        store(&path, &all)?;
         Ok(Box::new(Locked {
             dir: self.clone(),
             names: streams.iter().map(|s| s.name.clone()).collect(),
@@ -332,10 +349,26 @@ impl Target for Locked {
             let mut rows = staged.remove(&(spec.chunk, i as u32)).unwrap_or_default();
             assert_eq!(rows.len() as u64, spec.streams[i].staged_rows);
             let table = all.entry(name.clone()).or_default();
-            table.schema = Some(loads[i].schema.clone());
+            if loads[i].mode != WriteMode::Replace || spec.last {
+                table.schema = Some(loads[i].schema.clone());
+            }
             match loads[i].mode {
                 WriteMode::Append => table.rows.append(&mut rows),
-                WriteMode::Replace => table.rows = rows,
+                WriteMode::Replace => {
+                    let mut all = match (table.pending.take(), spec.chunk) {
+                        (_, 0) => vec![],
+                        (Some((_, earlier)), _) => earlier,
+                        (None, _) => {
+                            return Err(Error::fatal("chunks are missing; start it again"))
+                        }
+                    };
+                    all.append(&mut rows);
+                    if spec.last {
+                        table.rows = all;
+                    } else {
+                        table.pending = Some((self.run_id.clone(), all));
+                    }
+                }
                 WriteMode::Merge => {
                     rows.sort_by_key(|r| r.1);
                     for row in rows {
@@ -352,10 +385,7 @@ impl Target for Locked {
         if self.dir.fault("commit_hang_before") {
             std::thread::sleep(Duration::from_secs(600));
         }
-        let path = self.dir.dir.join("target.json");
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&all).expect("serializable"))?;
-        std::fs::rename(&tmp, &path)?;
+        store(&self.dir.dir.join("target.json"), &all)?;
         if self.dir.fault("commit_exit_after") {
             std::process::abort();
         }

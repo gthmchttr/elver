@@ -4,6 +4,7 @@ use crate::Runner;
 use elver_config::Endpoint;
 use elver_protocol::client::{Client, InFlight};
 use elver_protocol::*;
+use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -87,7 +88,10 @@ impl Connector {
     ) -> Result<Self> {
         let side = if role == Role::Source { "source" } else { "sink" };
         let name = format!("{side} {}", endpoint.connector);
-        let command = (runner.find)(&endpoint.connector).map_err(|e| e.context(&name))?;
+        let mut command = (runner.find)(&endpoint.connector).map_err(|e| e.context(&name))?;
+        // Ctrl-C in a terminal reaches a whole group. Connectors must not die of it, perhaps in the
+        // middle of a commit, before the runner has cancelled in good order.
+        command.process_group(0);
         // Starting cannot be interrupted, so it happens on the side. Should it be abandoned, the
         // thread still stops the process.
         let (tx, rx) = std::sync::mpsc::channel();

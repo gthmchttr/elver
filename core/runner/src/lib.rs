@@ -288,7 +288,10 @@ fn look_at_targets(
     unit: &mut Unit,
     patience: &Patience,
 ) -> Result<()> {
-    let session = format!("plan-{}", new_id()?);
+    // Any other name would clear away an unfinished replace.
+    let part = unit.divide_by.is_some();
+    let part = part.then(|| load::unfinished_session(store, &pipeline.name, unit)).flatten();
+    let session = part.map_or_else(|| Ok(format!("plan-{}", new_id()?)), Ok::<_, Error>)?;
     let targets = match pair.sink.call(load::lock_request(&pipeline.name, unit, &session), patience)
     {
         Ok(Response::Locked { streams }) if streams.len() == unit.streams.len() => streams,
@@ -300,12 +303,19 @@ fn look_at_targets(
         }
         Err(e) => return Err(e),
     };
-    let starts = load::starts(store, pipeline, unit, &targets)?;
-    for ((s, start), target) in unit.streams.iter_mut().zip(starts).zip(&targets) {
-        let from = if start.reached.is_some() { "continue" } else { "from the beginning" };
+    let mut starts = load::starts(store, pipeline, unit, &targets)?;
+    let part = load::unfinished(pipeline, unit, &session, &targets);
+    for ((s, start), target) in unit.streams.iter_mut().zip(&mut starts).zip(&targets) {
+        if part.is_some() {
+            start.why = load::CONTINUED.into();
+        }
+        let from = if part.is_some() || start.reached.is_some() {
+            "continue"
+        } else {
+            "from the beginning"
+        };
         s.choices.push(choice("start", from, &start.why));
-        let alter =
-            load::alter(&s.schema, s.write, target).map_err(|e| e.context(label(&s.target)))?;
+        let alter = load::alter(&s.schema, target).map_err(|e| e.context(label(&s.target)))?;
         if !alter.is_empty() {
             pair.sink.capabilities().require(Feature::Alter).map_err(|e| pair.sink.blame(e))?;
         }

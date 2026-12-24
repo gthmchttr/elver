@@ -287,8 +287,107 @@ fn a_new_column_is_added_and_an_unsafe_change_refused() {
     write(d.path(), "source.json", &t);
     let f = runner(d.path()).run(&p, &Cancel::default(), &mut |_| {}).unwrap_err().remove(0);
     assert_eq!(f.class, ErrorClass::Schema, "{f}");
-    // Replacing does not care what the old table looked like.
-    good(d.path(), &table(d.path(), None, None));
+}
+
+#[test]
+fn columns_that_differ_only_in_case_are_refused() {
+    let d = dir();
+    let set = |extra| {
+        write(d.path(), "source.json", &json!({"t": {"rows": rows(0..3), "extra": extra}}));
+    };
+    set("note");
+    let p = table(d.path(), None, None);
+    good(d.path(), &p);
+    set("Note");
+    let f = run(d.path(), &p).unwrap_err().remove(0);
+    assert_eq!(f.class, ErrorClass::Schema);
+    assert!(f.what.contains(r#""Note""#) && f.what.contains(r#""note""#), "{f}");
+}
+
+/// A replace in several commits stays invisible until the last, and survives a restart as long as
+/// the local database remembers it. Otherwise it starts again, and is still right.
+#[test]
+fn a_large_replace_continues_or_starts_again() {
+    for (lose, continues) in [(None, true), (Some("database"), false), (Some("staging"), false)] {
+        let d = dir();
+        let mut p = table(d.path(), None, None);
+        set_source(d.path(), &rows(0..5));
+        good(d.path(), &p);
+        p.options.profile = Profile::Large;
+        set_source(d.path(), &rows(0..95));
+        let mut armed = false;
+        let mut report = runner(d.path())
+            .run(&p, &Cancel::default(), &mut |e| {
+                if matches!(e, Event::Committed { chunk: 4, .. }) && !armed {
+                    armed = true;
+                    fault(d.path(), "write_error", 1);
+                }
+            })
+            .unwrap();
+        let first = report.streams.remove(0);
+        let f = first.failure.unwrap();
+        assert!(matches!(&f.changed, Changed::No(how) if how.contains("4 commits")), "{f}");
+        assert_eq!(target(d.path()), rows(0..5), "readers must not see a part");
+
+        // Planning in between must not disturb it, and new rows are picked up.
+        set_source(d.path(), &rows(0..99));
+        match lose {
+            Some("database") => forget(d.path()),
+            Some(_) => fault(d.path(), "lose_pending", 1),
+            None => drop(runner(d.path()).plan(&p, &Cancel::default()).unwrap()),
+        }
+        let report = good(d.path(), &p);
+        assert_eq!(target(d.path()), rows(0..99), "{lose:?}");
+        let expected = if continues { 99 - first.rows } else { 99 };
+        assert_eq!(report.streams[0].rows, expected, "{lose:?}");
+        // Done is done: the next run is a new load.
+        assert_eq!(good(d.path(), &p).streams[0].rows, 99);
+        assert_eq!(target(d.path()), rows(0..99), "{lose:?}");
+    }
+}
+
+#[test]
+fn a_large_replace_survives_crashes_at_every_step() {
+    for name in ["read_exit", "write_exit", "commit_exit_before", "commit_exit_after"] {
+        let d = dir();
+        set_source(d.path(), &rows(0..60));
+        let mut p = table(d.path(), None, None);
+        p.options.profile = Profile::Large;
+        let mut commits = 0;
+        let report = runner(d.path())
+            .run(&p, &Cancel::default(), &mut |e| {
+                if let Event::Committed { .. } = e {
+                    commits += 1;
+                    fault(d.path(), name, 1);
+                }
+            })
+            .unwrap();
+        assert!(report.succeeded() && commits > 4, "{name}: {report:?}");
+        assert_eq!((target(d.path()), report.streams[0].rows), (rows(0..60), 60), "{name}");
+    }
+}
+
+/// The parts read so far lack the new column, so they cannot be completed.
+#[test]
+fn a_large_replace_starts_again_if_the_columns_change() {
+    let d = dir();
+    set_source(d.path(), &rows(0..60));
+    let mut p = table(d.path(), None, None);
+    p.options.profile = Profile::Large;
+    let mut changed = false;
+    let report = runner(d.path())
+        .run(&p, &Cancel::default(), &mut |e| {
+            if matches!(e, Event::Committed { chunk: 2, .. }) && !changed {
+                changed = true;
+                let t = json!({"rows": rows(0..60), "unique": true, "extra": "note"});
+                write(d.path(), "source.json", &json!({ "t": t }));
+            }
+        })
+        .unwrap();
+    assert!(report.succeeded(), "{report:?}");
+    assert_eq!((target(d.path()), report.streams[0].rows), (rows(0..60), 60));
+    let fields = &read(d.path(), "target.json")["t"]["schema"]["fields"];
+    assert_eq!(fields.as_array().unwrap().len(), 4);
 }
 
 #[test]

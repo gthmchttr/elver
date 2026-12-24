@@ -5,22 +5,42 @@ mod common;
 use common::*;
 
 fn log(dir: &Path, events: &[(&str, i64, Option<&str>)]) {
-    let events: Vec<_> = events
-        .iter()
-        .map(|(s, id, v)| json!({"stream": s, "id": id, "value": v, "corrupt": *v == Some("BAD")}))
-        .collect();
-    write(dir, "log.json", &json!({"first": 0, "events": events}));
+    let column = |name, kind| json!({"name": name, "type": {"kind": kind}, "nullable": true});
+    let table = json!({
+        "schema": {"fields": [column("id", "int64"), column("value", "text")]},
+        "key": ["id"],
+    });
+    let tables = json!({"users": table, "orders": table});
+    let events: Vec<_> = events.iter().map(event).collect();
+    let log = json!({"first": 0, "tables": tables, "base": {}, "events": events});
+    write(dir, "log.json", &log);
+}
+fn event((stream, id, v): &(&str, i64, Option<&str>)) -> Value {
+    let value = v.map_or(json!("Null"), |v| json!({"Text": v}));
+    json!({"stream": stream, "row": [{"Int": id}, value], "deleted": v.is_none()})
+}
+/// `{id: value}` of a table in the ledger's database.
+fn contents(dir: &Path, table: &str) -> Value {
+    let db = read(dir, "db.json");
+    let pair = |r: &Value| (r[0]["Int"].to_string(), r[1]["Text"].clone());
+    Value::Object(db["tables"][table]["rows"].as_array().unwrap().iter().map(pair).collect())
+}
+/// Ids in the order they were appended.
+fn history(dir: &Path, table: &str) -> Vec<i64> {
+    let db = read(dir, "db.json");
+    let rows = db["tables"][table]["rows"].as_array().unwrap();
+    rows.iter().map(|r| r[0]["Int"].as_i64().unwrap()).collect()
 }
 fn append_log(dir: &Path, events: &[(&str, i64, Option<&str>)]) {
     let mut log = read(dir, "log.json");
-    let new = events.iter().map(|(s, id, v)| json!({"stream": s, "id": id, "value": v}));
-    log["events"].as_array_mut().unwrap().extend(new);
+    log["events"].as_array_mut().unwrap().extend(events.iter().map(event));
     write(dir, "log.json", &log);
 }
 fn ledger(dir: &Path, streams: &[&str], fault: Option<&str>) -> Pipeline {
     let mut p = pipeline("ledger", dir, "ledger", dir, streams);
     p.sink.settings["fault"] = fault.into();
     p.options.together = streams.len() > 1;
+    p.streams.iter_mut().for_each(|s| s.read = Some(Read::Resume));
     p
 }
 fn tuned(dir: &Path, chunk_rows: u64) -> Runner {
@@ -43,9 +63,8 @@ const EVENTS: &[(&str, i64, Option<&str>)] = &[
 ];
 
 fn assert_final(dir: &Path) {
-    let db = read(dir, "db.json");
-    assert_eq!(db["tables"]["users"]["rows"], json!({"1": "anna", "3": "cleo"}));
-    assert_eq!(db["tables"]["orders"]["rows"], json!({"7": "paid", "8": "new"}));
+    assert_eq!(contents(dir, "users"), json!({"1": "anna", "3": "cleo"}));
+    assert_eq!(contents(dir, "orders"), json!({"7": "paid", "8": "new"}));
 }
 
 /// The sink dies after every single commit, and each time the receipt decides.
@@ -62,7 +81,8 @@ fn a_feed_is_merged_in_chunks_whatever_happens_to_the_sink() {
             assert_eq!(u64::from(s[0].commits), 10u64.div_ceil(size));
             assert_eq!((s[0].rows, s[1].rows), (7, 3), "every event once");
             assert_final(d.path());
-            assert_eq!(read(d.path(), "log.json"), json!({"first": 10, "events": []}));
+            let log = read(d.path(), "log.json");
+            assert_eq!((&log["first"], &log["events"]), (&json!(10), &json!([])));
         }
     }
 }
@@ -78,8 +98,7 @@ fn appended_changes_are_never_repeated_even_without_the_local_database() {
     forget(d.path());
     append_log(d.path(), &EVENTS[5..]);
     assert!(r.run(&p, &Cancel::default(), &mut |_| {}).unwrap().succeeded());
-    let history = &read(d.path(), "db.json")["tables"]["orders"]["history"];
-    assert_eq!(*history, json!([[1, 7, false], [4, 7, false], [6, 8, false]]));
+    assert_eq!(history(d.path(), "orders"), [7, 7, 8]);
 }
 
 /// The commit landed, but the source was never told, because the runner died too.
@@ -103,8 +122,9 @@ fn a_trimmed_log_asks_for_a_reload() {
     log(d.path(), &EVENTS[..1]);
     let p = ledger(d.path(), &["users"], None);
     good(d.path(), &p);
-    let events = json!([{"stream": "users", "id": 1, "value": "x"}]);
-    write(d.path(), "log.json", &json!({"first": 5, "events": events}));
+    let mut trimmed = read(d.path(), "log.json");
+    trimmed["first"] = 5.into();
+    write(d.path(), "log.json", &trimmed);
     let f = bad(d.path(), &p);
     assert_eq!(f.class, ErrorClass::PositionLost);
     assert!(f.next.contains("reload"), "{f}");
@@ -123,7 +143,7 @@ fn a_group_that_grew_starts_over_or_is_refused() {
     p.streams.iter_mut().for_each(|s| s.write = Some(WriteMode::Append));
     let f = run(d.path(), &p).unwrap_err().remove(0);
     assert!(f.what.contains("different positions"), "{f}");
-    assert_eq!(read(d.path(), "db.json")["tables"]["users"]["history"], json!([[0, 1, false]]));
+    assert_eq!(history(d.path(), "users"), [1]);
 }
 
 #[test]

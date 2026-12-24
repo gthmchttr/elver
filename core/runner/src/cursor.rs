@@ -118,6 +118,20 @@ pub fn next(
     Ok(Step { window: window(lower, upper.clone()), upto: upper, idle, warning })
 }
 
+/// The rest of a whole table that is read in key order. Rows added meanwhile are included.
+pub fn rest_of_table(key: &str, loaded: Option<&Bound>, seen: &CursorBounds) -> Step {
+    let upper = seen.max.clone().map(|value| Bound { value, inclusive: true });
+    let lower = loaded.map(|b| Bound { inclusive: false, ..b.clone() });
+    let window = Window { cursor: key.into(), lower, upper, include_nulls: false };
+    Step { window, upto: None, idle: false, warning: None }
+}
+
+/// Opens the end of the last window of [`rest_of_table`], the only one to hold rows without a key.
+pub fn to_the_end(step: &mut Step) {
+    step.window.upper = None;
+    step.window.include_nulls = true;
+}
+
 /// How wide the next chunk's window should be, given what this one held. Rows are rarely spread
 /// evenly, so it follows the data, but grows slowly in case a gap ends.
 pub fn next_width(width: i128, rows: u64, wanted: u64) -> i128 {

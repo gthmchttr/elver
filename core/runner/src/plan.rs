@@ -28,6 +28,8 @@ pub struct Unit {
     pub streams: Vec<StreamPlan>,
     /// May be committed in several chunks.
     pub large: bool,
+    /// A full read is only divided if the user asked for it: this is the key it goes by.
+    pub divide_by: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,12 +109,15 @@ pub(crate) fn plan(
         }
     }
 
-    let mut targets = HashMap::<_, u32>::new();
-    streams.iter().for_each(|(s, _)| *targets.entry(&s.target).or_default() += 1);
-    for (target, _) in targets.iter().filter(|(_, n)| **n > 1) {
-        let e = Error::config("several streams would be loaded into this target");
-        let next = "give each stream its own target";
-        problems.push(Failure::early(Some(&label(target)), e).next(next));
+    // Many systems ignore case, so to them these would be one target.
+    let mut targets = HashMap::new();
+    for (s, _) in &streams {
+        if let Some(other) = targets.insert(label(&s.target).to_lowercase(), &s.source) {
+            let (a, b) = (label(other), label(&s.source));
+            let e = Error::config(format!("{a:?} and {b:?} would both be loaded into this target"));
+            let next = "give each stream its own target; upper and lower case count as the same";
+            problems.push(Failure::early(Some(&label(&s.target)), e).next(next));
+        }
     }
 
     let mut units = vec![];
@@ -191,8 +196,13 @@ fn expand<'a>(
             continue;
         }
         let moved = s.target.namespace != s.source.namespace;
-        // A stream that is also named on its own keeps those settings.
-        let named = |id: &StreamId| wanted.iter().any(|w| w.source == *id);
+        // The most specific entry wins: a name, then a namespace, then everything.
+        let better = |w: &Stream, id: &StreamId| {
+            let whole = w.source.name == ALL && w.source.namespace.is_some();
+            w.source == *id
+                || (whole && s.source.namespace.is_none() && w.source.namespace == id.namespace)
+        };
+        let named = |id: &StreamId| wanted.iter().any(|w| better(w, id));
         let all =
             |f: &&StreamInfo| s.source.namespace.is_none() || s.source.namespace == f.id.namespace;
         let matching: Vec<_> = found.iter().filter(all).collect();
@@ -409,9 +419,15 @@ impl Planner<'_> {
         let chunks = self.sink.can(Feature::Chunks);
         let decide = || match (&streams[0].read, profile) {
             (_, Profile::Small) => single(YOU.into()),
-            (Read::Full, Profile::Large) => {
-                single("a full read cannot be continued without mixing two points in time".into())
-            }
+            (Read::Full, Profile::Large) => match self.divide(&streams) {
+                Ok(()) => Ok((
+                    true,
+                    "you asked for it: a failure continues, but each part of the table is read \
+                     at a different moment"
+                        .into(),
+                )),
+                Err(e) => single(e.message),
+            },
             (Read::Resume, Profile::Large) => chunks.map(|()| (true, YOU.into())),
             (Read::Resume, Profile::Auto) => match chunks {
                 Ok(()) => {
@@ -423,7 +439,9 @@ impl Planner<'_> {
                 single("streams loaded together are read from one moment".into())
             }
             (Read::Cursor { .. }, Profile::Large) => chunks.map(|()| (true, YOU.into())),
-            (Read::Full, Profile::Auto) => single("a failed full read starts again".into()),
+            (Read::Full, Profile::Auto) => {
+                single("a full read is one moment in time, so if it fails it starts again".into())
+            }
             (Read::Cursor { .. }, Profile::Auto) => {
                 let info = found.iter().find(|f| f.id == streams[0].source);
                 let size = info.and_then(|f| {
@@ -459,7 +477,33 @@ impl Planner<'_> {
         }
         let chosen = if large { "several" } else { "one" };
         streams.iter_mut().for_each(|s| s.choices.push(choice("commits", chosen, &why)));
-        Ok(Unit { streams, large })
+        let full = large && streams[0].read == Read::Full;
+        let divide_by = full.then(|| streams[0].key[0].clone());
+        Ok(Unit { streams, large, divide_by })
+    }
+
+    /// Can a full read go in key order, with a commit after each part?
+    fn divide(&self, streams: &[StreamPlan]) -> Result<()> {
+        let [s] = streams else {
+            return Err(Error::config("streams loaded together are read from one moment"));
+        };
+        self.source.can(Feature::Cursor)?;
+        self.sink.can(Feature::Chunks)?;
+        if s.write != WriteMode::Replace {
+            return Err(Error::config("only a replace stays invisible until its last commit"));
+        }
+        let ty = |k: &String| s.schema.fields.iter().find(|f| f.name == *k).map(|f| &f.ty);
+        match &s.key[..] {
+            [key]
+                if matches!(
+                    ty(key),
+                    Some(ColumnType::Int16 | ColumnType::Int32 | ColumnType::Int64)
+                ) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::config("dividing a full read needs a key of one whole-number column")),
+        }
     }
 }
 
@@ -601,30 +645,37 @@ mod tests {
         use WriteMode::{Append, Merge, Replace};
         let id = &["id"][..];
         let at = || Read::Cursor { column: "at".into() };
-        let cases: &[(Option<Read>, Option<WriteMode>, &[&str], &[Feature], &[Feature], _)] = &[
-            (None, None, id, &[], &[], Ok((Full, Replace))),
-            (None, None, &[], &[], &[F::Merge], Ok((Full, Replace))),
-            (None, None, id, &[], &[F::Replace], Ok((Full, Merge))),
-            (None, None, &[], &[], &[F::Replace], Ok((Resume, Append))),
-            (None, None, &[], &[F::Resume], &[F::Replace], Err("always safe")),
-            (None, None, id, &[F::ReadTable], &[], Ok((Resume, Merge))),
-            (None, None, id, &[F::ReadTable], &[F::Deletes], Ok((Resume, Append))),
-            (None, None, id, &[F::ReadTable, F::Resume], &[], Err("cannot continue")),
-            (Some(Full), None, &[], &[], &[F::Replace], Err("neither")),
-            (Some(at()), None, id, &[], &[], Ok((at(), Merge))),
-            (Some(at()), None, &[], &[], &[], Err("cannot tell how to write")),
-            (Some(at()), None, id, &[], &[F::Merge], Err("it is a test")),
-            (Some(at()), Some(Append), &[], &[], &[], Ok((at(), Append))),
-            (Some(at()), Some(Append), id, &[F::Cursor], &[], Err("by cursor: it is a test")),
-            (Some(at()), Some(Replace), id, &[], &[], Err("whole table")),
-            (None, Some(Append), id, &[], &[], Ok((Resume, Append))),
-            (None, Some(Append), id, &[F::Resume], &[], Err("which rows are new")),
-            (Some(Full), Some(Append), id, &[], &[], Ok((Full, Append))),
-            (None, Some(Merge), &[], &[], &[], Err("needs a key")),
-            (None, Some(Merge), id, &[], &[F::Merge], Err("cannot merge: it is a test")),
-            (None, Some(Replace), id, &[F::ReadTable], &[], Err("read whole tables: it is a test")),
+        type Wish<'a> = (Option<Read>, Option<WriteMode>, &'a [&'a str]);
+        type Case<'a> = (Wish<'a>, &'a [F], &'a [F], Result<(Read, WriteMode), &'a str>);
+        let cases: &[Case] = &[
+            ((None, None, id), &[], &[], Ok((Full, Replace))),
+            ((None, None, &[]), &[], &[F::Merge], Ok((Full, Replace))),
+            ((None, None, id), &[], &[F::Replace], Ok((Full, Merge))),
+            ((None, None, &[]), &[], &[F::Replace], Ok((Resume, Append))),
+            ((None, None, &[]), &[F::Resume], &[F::Replace], Err("always safe")),
+            ((None, None, id), &[F::ReadTable], &[], Ok((Resume, Merge))),
+            ((None, None, id), &[F::ReadTable], &[F::Deletes], Ok((Resume, Append))),
+            ((None, None, id), &[F::ReadTable, F::Resume], &[], Err("cannot continue")),
+            ((Some(Full), None, &[]), &[], &[F::Replace], Err("neither")),
+            ((Some(at()), None, id), &[], &[], Ok((at(), Merge))),
+            ((Some(at()), None, &[]), &[], &[], Err("cannot tell how to write")),
+            ((Some(at()), None, id), &[], &[F::Merge], Err("it is a test")),
+            ((Some(at()), Some(Append), &[]), &[], &[], Ok((at(), Append))),
+            ((Some(at()), Some(Append), id), &[F::Cursor], &[], Err("by cursor: it is a test")),
+            ((Some(at()), Some(Replace), id), &[], &[], Err("whole table")),
+            ((None, Some(Append), id), &[], &[], Ok((Resume, Append))),
+            ((None, Some(Append), id), &[F::Resume], &[], Err("which rows are new")),
+            ((Some(Full), Some(Append), id), &[], &[], Ok((Full, Append))),
+            ((None, Some(Merge), &[]), &[], &[], Err("needs a key")),
+            ((None, Some(Merge), id), &[], &[F::Merge], Err("cannot merge: it is a test")),
+            (
+                (None, Some(Replace), id),
+                &[F::ReadTable],
+                &[],
+                Err("read whole tables: it is a test"),
+            ),
         ];
-        for (n, (read, write, key, source, sink, expect)) in cases.iter().enumerate() {
+        for (n, ((read, write, key), source, sink, expect)) in cases.iter().enumerate() {
             let s = Stream { read: read.clone(), write: *write, ..wanted(self::id(None, "t")) };
             match (one(s, key, source, sink), expect) {
                 (Ok(got), Ok(expect)) => assert_eq!(got, *expect, "case {n}"),
@@ -674,9 +725,14 @@ mod tests {
         let moved = Stream { target: id(Some("raw"), ALL), ..wanted(id(Some("a"), ALL)) };
         let p = go(&pipeline(vec![moved.clone()]), &[], &[], &found).unwrap();
         assert_eq!(names(&p), ["raw.x", "raw.y"]);
+        let both = pipeline(vec![wanted(id(None, ALL)), moved.clone()]);
+        assert_eq!(names(&go(&both, &[], &[], &found).unwrap()), ["b.x", "raw.x", "raw.y"]);
         let clash = Stream { source: id(None, ALL), ..moved };
         let f = go(&pipeline(vec![clash]), &[], &[], &found).unwrap_err();
-        assert!(f[0].what.contains("several streams"), "{f:?}");
+        assert!(f[0].what.contains(r#""a.x" and "b.x" would both"#), "{f:?}");
+        let cased = Stream { target: id(Some("A"), "X"), ..wanted(id(Some("b"), "x")) };
+        let f = go(&pipeline(vec![wanted(id(Some("a"), "x")), cased]), &[], &[], &found);
+        assert_eq!(f.unwrap_err().len(), 1);
         assert!(go(&pipeline(vec![wanted(id(Some("c"), ALL))]), &[], &[], &found).is_err());
     }
 
@@ -716,7 +772,9 @@ mod tests {
         assert_eq!(large(at("id"), Profile::Auto, None, &[]), Ok(false));
         assert_eq!(large(at("id"), Profile::Auto, big, &[Feature::Chunks]), Ok(false));
         assert_eq!(large(at("id"), Profile::Small, big, &[]), Ok(false));
-        assert_eq!(large(Read::Full, Profile::Large, big, &[]), Ok(false));
+        assert_eq!(large(Read::Full, Profile::Auto, big, &[]), Ok(false));
+        assert_eq!(large(Read::Full, Profile::Large, big, &[]), Ok(true));
+        assert_eq!(large(Read::Full, Profile::Large, big, &[Feature::Chunks]), Ok(false));
         assert_eq!(large(Read::Resume, Profile::Auto, None, &[]), Ok(true));
         let e = large(Read::Resume, Profile::Large, None, &[Feature::Chunks]).unwrap_err();
         assert!(e.contains("in chunks: it is a test"), "{e}");

@@ -29,6 +29,13 @@ pub enum Reached {
     Resume {
         position: Value,
     },
+    /// A replace in several commits, which is not visible yet.
+    Part {
+        key: String,
+        loaded: Option<Bound>,
+        /// Rows of another shape cannot be added.
+        schema: Schema,
+    },
 }
 
 const FORMAT: u32 = 1;
@@ -46,6 +53,21 @@ pub struct Start {
     /// `None` begins from nothing.
     pub reached: Option<Reached>,
     pub why: String,
+}
+
+/// The state of an unfinished replace that `session` began, if that is the target's last commit.
+pub fn unfinished(
+    pipeline: &str,
+    connector: &str,
+    stream: &StreamPlan,
+    session: &str,
+    target: &TargetStatus,
+) -> Option<(CommitReceipt, Option<Bound>, Schema)> {
+    let last = target.last_commit.as_ref().filter(|c| c.run_id == session && !c.last)?;
+    let saved: Saved = serde_json::from_value(last.state.clone()).ok()?;
+    let Reached::Part { key, loaded, schema } = saved.reached.clone() else { return None };
+    let ours = Saved::new(pipeline, connector, stream, saved.reached.clone());
+    (saved == ours && stream.key == [key]).then(|| (last.clone(), loaded, schema))
 }
 
 /// `loaded_before` is the local database's memory of having loaded this target. It is only used to
@@ -69,7 +91,12 @@ pub fn start(
         None if loaded_before => {
             "Elver loaded it before, but its record of that is gone from the destination".into()
         }
-        None => return fresh("the target was never loaded by Elver"),
+        None => {
+            return fresh(
+                "this pipeline never loaded the target, so any rows already in it were not \
+                 loaded from here",
+            )
+        }
         Some(commit) => match serde_json::from_value::<Saved>(commit.state.clone()) {
             Err(_) => "its last load left no record that this version understands".into(),
             Ok(s) if s.elver != FORMAT => {
