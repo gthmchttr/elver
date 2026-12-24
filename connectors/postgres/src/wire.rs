@@ -831,7 +831,7 @@ fn text_row(body: &[u8]) -> Result<Vec<Option<String>>> {
 }
 
 /// Turns what the server reports into an error whose class says what to do about it.
-fn server_error(body: &[u8]) -> Error {
+pub fn server_error(body: &[u8]) -> Error {
     let (mut code, mut message, mut detail, mut hint) = Default::default();
     for field in body.split(|b| *b == 0).filter(|f| !f.is_empty()) {
         let text = String::from_utf8_lossy(&field[1..]).into_owned();

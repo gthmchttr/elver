@@ -28,6 +28,10 @@ pub struct Column {
     pub number: i16,
     pub name: String,
     pub ty: PgType,
+    /// Type and modifier before domains are taken off, as the log names them.
+    pub declared: (u32, i32),
+    /// The transaction that last changed the column itself.
+    pub changed: u32,
     pub nullable: bool,
     /// The server fills it in if it is left out.
     pub filled: bool,
@@ -72,7 +76,10 @@ SELECT a.attrelid::text, a.attnum::text, a.attname::text, t.oid::text,
     (a.attnotnull AND c.relkind IN ('r', 'p') {checked})::text,
     (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '')::text,
     (a.atthasdef OR a.atthasmissing OR a.attidentity <> '' OR a.attgenerated <> '')::text,
-    nullif(a.attgenerated::text, ''), (a.attidentity = 'a')::text
+    nullif(a.attgenerated::text, ''), (a.attidentity = 'a')::text,
+    a.atttypid::text, a.atttypmod::text, a.xmin::text,
+    EXISTS (SELECT FROM pg_cast WHERE castsource = t.oid AND casttarget = 25
+        AND castmethod = 'f')::text
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 LEFT JOIN domains d ON d.oid = a.atttypid
@@ -114,19 +121,25 @@ pub fn columns(db: &mut Connection, oids: &[u32]) -> Result<HashMap<u32, Vec<Col
         let mut next = || row.next().flatten();
         let relation = number(next())?;
         let (number_, name) = (number(next())?, next().unwrap_or_default());
-        let ty = PgType {
+        let mut ty = PgType {
             oid: number(next())?,
             typmod: number(next())?,
             name: next().unwrap_or_default(),
             kind: next().and_then(|k| k.chars().next()).unwrap_or('b'),
+            own_text: false,
         };
         let nullable = !is(next());
         let (filled, backfilled) = (is(next()), is(next()));
         let (generated, identity) = (next().and_then(|g| g.chars().next()), is(next()));
+        let declared = (number(next())?, number(next())?);
+        let changed = number(next())?;
+        ty.own_text = is(next());
         found.entry(relation).or_default().push(Column {
             number: number_,
             name,
             ty,
+            declared,
+            changed,
             nullable,
             filled,
             backfilled,

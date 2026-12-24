@@ -3,7 +3,6 @@
 use crate::decode::{EPOCH_DAYS, EPOCH_MICROS, SIGNATURE};
 use crate::numeric;
 use elver_sdk::arrow::array::*;
-use elver_sdk::arrow::datatypes::*;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{ColumnType, Schema};
 use elver_sdk::{Error, ErrorClass, Result};

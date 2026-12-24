@@ -25,6 +25,8 @@ pub struct PgType {
     pub name: String,
     /// `a` array, `c` row, otherwise as in `pg_type.typtype`.
     pub kind: char,
+    /// Casting to text gives something else than printing, as for `inet`.
+    pub own_text: bool,
 }
 
 pub const TEXT: u32 = 25;
@@ -86,6 +88,18 @@ impl PgType {
             // Intervals, networks, ranges, bits, geometry, search vectors, extensions and so on.
             // Every type has a text form that holds all of the value.
             _ => (T::Text, Converted),
+        }
+    }
+
+    /// Does a printed value, which is what the log holds, need the server to become what
+    /// [`select`](Self::select) reads?
+    pub fn needs_server(&self) -> bool {
+        match self.read().1 {
+            Shape::Plain | Shape::Jsonb => false,
+            Shape::Array => true,
+            Shape::Converted => {
+                self.kind == 'c' || self.oid == 2249 || self.oid == MONEY || self.own_text
+            }
         }
     }
 

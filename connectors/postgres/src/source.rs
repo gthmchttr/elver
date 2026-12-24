@@ -1,6 +1,7 @@
 //! The source: whole tables and cursor windows, all read from one exported snapshot.
 
 use crate::catalog::{self, Column, Relation};
+use crate::cdc;
 use crate::decode::{Bad, Fields, Reader, SIGNATURE};
 use crate::settings::Settings;
 use crate::types::{BPCHAR, TEXT, VARCHAR};
@@ -22,6 +23,7 @@ const BLOCKS: u64 = 4;
 
 pub struct PostgresSource {
     pub settings: Settings,
+    pub changes: cdc::Options,
 }
 
 impl Source for PostgresSource {
@@ -47,8 +49,12 @@ impl Source for PostgresSource {
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
         let tables: Vec<Table> = spec.streams.iter().map(|s| (&s.stream).into()).collect();
-        if let ReadMode::Resume { .. } = &spec.mode {
-            return Err(Error::config("not yet"));
+        if let ReadMode::Resume { position, max_rows } = &spec.mode {
+            let read = (&self.settings, &self.changes, &tables[..], cancel);
+            return match position {
+                None => cdc::first_copy(read),
+                Some(position) => cdc::changes(read, position, *max_rows),
+            };
         }
         let mut db = Connection::open(&self.settings, cancel)?;
         let _guard = db.cut_on(cancel)?;
@@ -60,6 +66,10 @@ impl Source for PostgresSource {
         }
         let settings = db.same_server();
         Ok(Box::new(View { settings, snapshot, relations, bounds, db: Mutex::new(db) }))
+    }
+
+    fn acknowledge(&self, position: &Value, cancel: &Cancel) -> Result<()> {
+        cdc::acknowledge(&self.settings, position, cancel)
     }
 }
 
