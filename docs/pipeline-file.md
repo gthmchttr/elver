@@ -33,6 +33,9 @@ streams:
 To take many streams, write `streams: all` (or `"*"`, **with** the quotes), or `public.*` for one
 schema. Options work there too (`- "*": { write: append }`), except `as`.
 
+A table's schema can be left out if only one table in the source has that name: `orders` finds
+`public.orders`. It is then loaded into the destination's default schema.
+
 The first dot splits schema from table. Put double quotes around a part that itself contains a dot:
 `public."odd.name"`. If the whole line starts with a double quote, wrap it in single quotes:
 `'"odd.schema".orders'`. No two streams may have the same destination name.

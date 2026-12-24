@@ -159,14 +159,28 @@ pub(crate) fn plan(
     Ok(Plan { pipeline: pipeline.name.clone(), lanes: lanes.max(1), units: out })
 }
 
+/// A name without a namespace means the only stream of that name, wherever it is. The target keeps
+/// the name as it was written, so it goes to the destination's own default namespace.
+fn with_namespace(s: &Stream, found: &[StreamInfo]) -> Stream {
+    let mut s = s.clone();
+    if s.source.namespace.is_none() && !found.iter().any(|f| f.id == s.source) {
+        let mut same = found.iter().filter(|f| f.id.name == s.source.name);
+        if let (Some(only), None) = (same.next(), same.next()) {
+            s.source = only.id.clone();
+        }
+    }
+    s
+}
+
 /// Replaces `*` by what the source holds and finds every other stream in it.
 fn expand<'a>(
     wanted: &[Stream],
     found: &'a [StreamInfo],
     problems: &mut Vec<Failure>,
 ) -> Vec<(Stream, &'a StreamInfo)> {
+    let wanted: Vec<Stream> = wanted.iter().map(|s| with_namespace(s, found)).collect();
     let mut out = vec![];
-    for s in wanted {
+    for s in &wanted {
         let mut problem = |what: String, next: &str| {
             let e = Error::config(what);
             problems.push(Failure::early(Some(&label(&s.target)), e).next(next));
@@ -175,13 +189,15 @@ fn expand<'a>(
             match found.iter().find(|f| f.id == s.source) {
                 Some(info) => out.push((s.clone(), info)),
                 None => {
-                    let near = found.iter().find(|f| {
+                    let near = found.iter().filter(|f| {
                         f.id.name.eq_ignore_ascii_case(&s.source.name)
                             || label(&f.id) == label(&s.source)
                     });
-                    let next = match near {
-                        Some(f) => format!("did you mean {:?}?", label(&f.id)),
-                        None => "check its name, and that this user may read it".into(),
+                    let near: Vec<_> =
+                        near.take(3).map(|f| format!("{:?}", label(&f.id))).collect();
+                    let next = match near.is_empty() {
+                        false => format!("did you mean {}?", near.join(" or ")),
+                        true => "check its name, and that this user may read it".into(),
                     };
                     problem(format!("the source has no stream {:?}", label(&s.source)), &next);
                 }
@@ -734,6 +750,38 @@ mod tests {
         let f = go(&pipeline(vec![wanted(id(Some("a"), "x")), cased]), &[], &[], &found);
         assert_eq!(f.unwrap_err().len(), 1);
         assert!(go(&pipeline(vec![wanted(id(Some("c"), ALL))]), &[], &[], &found).is_err());
+    }
+
+    #[test]
+    fn a_bare_name_finds_the_only_stream_of_that_name() {
+        let found = [
+            table(id(Some("main"), "orders"), &["id"]),
+            table(id(Some("a"), "twice"), &["id"]),
+            table(id(Some("b"), "twice"), &["id"]),
+            table(id(None, "both"), &["id"]),
+            table(id(Some("c"), "both"), &["id"]),
+        ];
+        let expand = |streams: &[Stream]| {
+            let mut problems = vec![];
+            let out = super::expand(streams, &found, &mut problems);
+            let out: Vec<_> =
+                out.into_iter().map(|(s, i)| (label(&i.id), label(&s.target), s.write)).collect();
+            (out, problems)
+        };
+        let (out, problems) = expand(&[wanted(id(None, "orders")), wanted(id(None, "both"))]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let expected = [("main.orders", "orders"), ("both", "both")];
+        assert_eq!(out, expected.map(|(s, t)| (s.into(), t.into(), None)));
+
+        let (out, problems) = expand(&[wanted(id(None, "twice"))]);
+        assert!(out.is_empty());
+        assert_eq!(problems[0].next, "did you mean \"a.twice\" or \"b.twice\"?");
+
+        // Its own settings win over those of a star, which must not load it a second time.
+        let own = Stream { write: Some(WriteMode::Append), ..wanted(id(None, "orders")) };
+        let (out, _) = expand(&[wanted(id(None, ALL)), own]);
+        let orders: Vec<_> = out.iter().filter(|o| o.0 == "main.orders").collect();
+        assert_eq!(orders, [&("main.orders".into(), "orders".into(), Some(WriteMode::Append))]);
     }
 
     #[test]
