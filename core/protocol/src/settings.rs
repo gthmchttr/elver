@@ -124,8 +124,8 @@ pub fn validate(settings: &[Setting], config: Value) -> Result<Value> {
     }
 }
 
-/// Edit distance.
-fn distance(a: &str, b: &str) -> usize {
+/// How many edits turn one name into the other, to suggest what a typo was meant to be.
+pub fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.chars().enumerate() {
