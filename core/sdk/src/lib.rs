@@ -9,6 +9,7 @@ pub mod convert;
 pub mod lane;
 pub mod rows;
 mod serve;
+pub mod sql;
 pub mod traits;
 
 pub use arrow;
