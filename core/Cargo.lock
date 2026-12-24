@@ -35,6 +35,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrow"
 version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -320,15 +326,16 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "elver-config"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "elver-protocol",
+ "saphyr-parser",
  "serde_json",
 ]
 
 [[package]]
 name = "elver-protocol"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -337,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "elver-runner"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "elver-config",
  "elver-protocol",
@@ -346,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "elver-sdk"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "arrow",
  "elver-protocol",
@@ -356,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "elver-testkit"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "elver-protocol",
  "elver-sdk",
@@ -787,6 +794,16 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "saphyr-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
+dependencies = [
+ "arraydeque",
+ "thiserror",
+]
 
 [[package]]
 name = "semver"
