@@ -256,7 +256,6 @@ fn survivors(mark: &str) -> Vec<u32> {
 
 fn run_case(
     case: &Case,
-    index: usize,
     harness: &dyn Harness,
     info: &ConnectorInfo,
     options: &Options,
@@ -271,7 +270,9 @@ fn run_case(
         Ok(dir) => dir,
         Err(e) => return Outcome::Failed(format!("cannot make a temporary directory: {e}")),
     };
-    let mark = format!("{}-{index}-{}", std::process::id(), options.seed);
+    // Suites that run side by side may share a seed, so each check counts as well.
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
+    let mark = format!("{}-{}", std::process::id(), CHECKS.fetch_add(1, Relaxed));
     let result = catch_unwind(AssertUnwindSafe(|| {
         let data = dir.path().join("data");
         std::fs::create_dir(&data)?;
@@ -344,7 +345,7 @@ pub fn run(harness: &dyn Harness, options: &Options) -> Report {
             scope.spawn(|| loop {
                 let index = next.fetch_add(1, Relaxed);
                 let Some(case) = cases.get(index) else { break };
-                let outcome = run_case(case, index, harness, &info, options, &notes);
+                let outcome = run_case(case, harness, &info, options, &notes);
                 results.lock().unwrap().push((index, outcome));
             });
         }

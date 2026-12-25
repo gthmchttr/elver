@@ -223,6 +223,22 @@ fn leaving_a_process_behind_is_caught() {
     caught_by("orphan", "discover lists tables");
 }
 
+/// The nightly run gives every test of a connector the same seed.
+#[test]
+fn suites_side_by_side_do_not_find_each_others_processes() {
+    let suite = |rounds| {
+        let only = vec!["source killed".to_string()];
+        conformance::run(&Ledger(None), &Options { rounds, seed: 7, only })
+    };
+    std::thread::scope(|scope| {
+        let long = scope.spawn(|| suite(130));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        suite(1).assert();
+        assert!(!long.is_finished(), "the long suite ended too early to prove anything");
+        long.join().unwrap().assert();
+    });
+}
+
 #[test]
 fn a_declared_limit_is_reported_with_its_reason() {
     struct Fake;
