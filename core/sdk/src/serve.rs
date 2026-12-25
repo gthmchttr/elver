@@ -1,4 +1,5 @@
 use crate::protocol::{settings, *};
+use crate::reject::Kept;
 use crate::{convert, lane, Cancel, Connector, LaneWriter, Sink, Snapshot, Source, Target};
 use arrow::datatypes::SchemaRef;
 use serde_json::Value;
@@ -111,9 +112,19 @@ struct Outstanding(HashSet<(u32, u32)>);
 struct Reading {
     snapshot: Arc<dyn Snapshot>,
     resume: bool,
-    /// Lane schema and rejection limit of each stream, once planned.
-    plans: Vec<Option<(SchemaRef, u64)>>,
+    names: Vec<StreamId>,
+    /// Of each stream, once planned.
+    plans: Vec<Option<Planned>>,
     outstanding: Arc<Mutex<Outstanding>>,
+}
+
+#[derive(Clone)]
+struct Planned {
+    /// Of its lanes.
+    schema: SchemaRef,
+    max_rejected: u64,
+    required: Vec<usize>,
+    kept: Option<Arc<Kept>>,
 }
 
 /// What the SDK itself saw being staged. A commit must agree with it.
@@ -237,7 +248,7 @@ impl<'a> Session<'a> {
                 let caps = &self.capabilities;
                 let (feature, accepted) = match role {
                     Role::Source => (Feature::Source, &caps.source_settings),
-                    Role::Sink => (Feature::Sink, &caps.sink_settings),
+                    Role::Sink | Role::Errors => (Feature::Sink, &caps.sink_settings),
                 };
                 caps.require(feature)?;
                 remember_secrets(accepted, &config);
@@ -245,6 +256,7 @@ impl<'a> Session<'a> {
                 match role {
                     Role::Source => self.source = Some(self.connector.source(config)?),
                     Role::Sink => self.sink = Some(self.connector.sink(config)?),
+                    Role::Errors => self.sink = Some(self.connector.errors(config)?),
                 }
                 Response::Ok
             }
@@ -279,6 +291,7 @@ impl<'a> Session<'a> {
                 self.reading = Some(Reading {
                     snapshot: snapshot.into(),
                     resume,
+                    names: spec.streams.iter().map(|s| s.stream.clone()).collect(),
                     plans: vec![None; spec.streams.len()],
                     outstanding: Arc::default(),
                 });
@@ -290,32 +303,55 @@ impl<'a> Session<'a> {
                 if !matches!(reading.plans.get(i), Some(None)) {
                     return Err(out_of_order("stream is unknown or already planned"));
                 }
-                let plan = reading.snapshot.plan(i, &spec)?;
+                let mut plan = reading.snapshot.plan(i, &spec)?;
                 if plan.changes && !reading.resume {
                     return Err(Error::fatal("only a resumed read may produce changes"));
                 }
+                // What the source works with. The sink gets the stricter one.
                 let schema = convert::to_arrow(&plan.lane_schema()?);
+                let mut required = vec![];
+                for (i, f) in plan.schema.fields.iter_mut().enumerate() {
+                    // A delete has nothing but its key, so only the target can check changes.
+                    if !plan.changes && f.nullable && spec.required.contains(&f.name) {
+                        f.nullable = false;
+                        required.push(i);
+                    }
+                }
                 let mut outstanding = reading.outstanding.lock().unwrap();
                 for p in &plan.partitions {
                     if !outstanding.0.insert((stream, p.index)) {
                         return Err(Error::fatal(format!("partition {} planned twice", p.index)));
                     }
                 }
-                reading.plans[i] = Some((schema, spec.max_rejected));
+                let name = &reading.names[i];
+                let name = format!("{:?} {}", name.namespace, name.name);
+                reading.plans[i] = Some(Planned {
+                    schema,
+                    max_rejected: spec.max_rejected,
+                    required,
+                    kept: spec.keep_rejected.then(|| Arc::new(Kept::new(name))),
+                });
                 Response::ReadPlan(plan)
             }
             Request::ReadPartition { stream, partition, lane } => {
                 let reading = self.reading()?;
                 let plan = reading.plans.get(stream as usize).cloned().flatten();
-                let (schema, max) = plan.ok_or_else(|| out_of_order("read before plan"))?;
+                let plan = plan.ok_or_else(|| out_of_order("read before plan"))?;
                 let snapshot = reading.snapshot.clone();
                 let outstanding = reading.outstanding.clone();
                 self.spawn(id, move || {
                     let connection = lane::connect(&lane)?;
                     let _guard = lane::interrupt_on_cancel(&connection, &cancel)?;
                     let result = (|| {
-                        let mut out =
-                            LaneWriter::start(connection, &lane.token, schema.clone(), max)?;
+                        let Planned { schema, max_rejected, required, kept } = plan;
+                        let mut out = LaneWriter::start(
+                            connection,
+                            &lane.token,
+                            schema.clone(),
+                            max_rejected,
+                            required,
+                            kept,
+                        )?;
                         snapshot.read(stream as usize, &partition, schema, &mut out, &cancel)?;
                         cancel.check()?;
                         out.finish()
@@ -325,6 +361,22 @@ impl<'a> Session<'a> {
                     }
                     let (rows, rejected) = result?;
                     outstanding.lock().unwrap().0.remove(&(stream, partition.index));
+                    Ok(Response::Read { rows, rejected })
+                });
+                return Ok(None);
+            }
+            Request::ReadRejected { stream, lane, run_id } => {
+                let plan = self.reading()?.plans.get(stream as usize).cloned().flatten();
+                let kept = plan.and_then(|p| p.kept);
+                let kept = kept.ok_or_else(|| out_of_order("rejected rows were not kept"))?;
+                self.spawn(id, move || {
+                    let connection = lane::connect(&lane)?;
+                    let _guard = lane::interrupt_on_cancel(&connection, &cancel)?;
+                    let schema = convert::to_arrow(&errors_schema());
+                    let mut out =
+                        LaneWriter::start(connection, &lane.token, schema, 0, vec![], None)?;
+                    kept.send(&mut out, &run_id)?;
+                    let (rows, rejected) = out.finish()?;
                     Ok(Response::Read { rows, rejected })
                 });
                 return Ok(None);

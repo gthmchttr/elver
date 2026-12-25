@@ -10,6 +10,7 @@ use elver_sdk::arrow::datatypes::{Int64Type, SchemaRef, TimestampMicrosecondType
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{self, *};
 use elver_sdk::{serve, Cancel, Connector, LaneWriter, Snapshot, Source, StageWriter, Target};
+use elver_sdk::{Raw, Reject};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -123,6 +124,11 @@ impl SourceTable {
 
 struct Table;
 
+/// It cannot commit several targets together, and so has a lock for each.
+fn apart() -> bool {
+    std::env::var_os("TABLE_APART").is_some()
+}
+
 impl Connector for Table {
     fn name(&self) -> &str {
         "table"
@@ -141,7 +147,13 @@ impl Connector for Table {
             max_readers: Some(3),
             ..Capabilities::default()
         };
-        caps.limit(Feature::Resume, "it keeps no log")
+        let caps = caps.limit(Feature::Resume, "it keeps no log");
+        if apart() {
+            caps.limit(Feature::CommitTogether, "this is a test")
+                .limit(Feature::Merge, "this is a test")
+        } else {
+            caps
+        }
     }
     fn source(&self, config: Value) -> Result<Box<dyn Source>> {
         let dir: Dir = serde_json::from_value(config).map_err(|e| Error::config(e.to_string()))?;
@@ -244,7 +256,9 @@ impl Snapshot for View {
         let mut rows = vec![];
         for (_, row) in planned.iter().enumerate().filter(mine) {
             if row.2 == "BAD" {
-                out.reject(format!("row {}", row.0))?;
+                let raw = format!("{{\"id\":{}}}", row.0).into_bytes();
+                let raw = Raw { format: "json", bytes: raw.into(), header: None };
+                out.reject(Reject::new("bad").at("row", row.0 as u64).raw(raw))?;
             } else {
                 rows.push(row);
             }
@@ -312,7 +326,8 @@ impl elver_sdk::Sink for Dir {
         _: &Cancel,
     ) -> Result<Box<dyn Target>> {
         self.open_alone("exclusive-use")?;
-        let lock = File::create(self.dir.join("target.lock"))?;
+        let name = if apart() { &streams[0].name } else { "target" };
+        let lock = File::create(self.dir.join(format!("{name}.lock")))?;
         lock.try_lock().map_err(|e| Error::new(ErrorClass::Transient, format!("locked: {e}")))?;
         let path = self.dir.join("target.json");
         let mut all: BTreeMap<String, TargetTable> = load(&path)?;
@@ -445,6 +460,18 @@ impl StageWriter for Writer {
         }
         if self.dir.fault("write_error") {
             return Err(Error::fatal("injected write_error, not a lane: Broken pipe"));
+        }
+        if let Some(reasons) = b.column_by_name("reason") {
+            // Bad rows of another table: the numbers of row and run, and what the row was.
+            let text = |name: &str| b.column_by_name(name).unwrap().as_string::<i32>().clone();
+            let (id, raw) = (text("id"), text("raw"));
+            let line = b.column_by_name("line").unwrap().as_primitive::<Int64Type>();
+            assert!(reasons.null_count() == 0);
+            self.rows.extend((0..b.num_rows()).map(|i| {
+                let id = i64::from_str_radix(&id.value(i)[..15], 16).unwrap();
+                (id, Some(line.value(i)), raw.value(i).into())
+            }));
+            return Ok(());
         }
         let column = |name| self.columns.iter().position(|c| c == name).map(|i| b.column(i));
         let (id, at, v) = (column("id").unwrap(), column("at"), column("v"));

@@ -144,6 +144,7 @@ pub fn prepare(sink: &Conn, puts: &[Put], status: &[TargetStatus]) -> Result<()>
             changes: put.changes,
             alter,
             dedup_cursor: put.dedup.clone(),
+            errors: false,
         });
     }
     sink.call(Request::Prepare { streams: loads }).map(drop)
@@ -259,7 +260,14 @@ pub fn discover(source: &Conn) -> Result<Vec<StreamInfo>> {
 }
 
 pub fn read_spec(partitions: u32) -> ReadSpec {
-    ReadSpec { columns: None, window: None, target_partitions: partitions, max_rejected: 0 }
+    ReadSpec {
+        columns: None,
+        window: None,
+        target_partitions: partitions,
+        max_rejected: 0,
+        required: vec![],
+        keep_rejected: false,
+    }
 }
 
 pub fn plan(source: &Conn, stream: u32, spec: ReadSpec) -> Result<StreamPlan> {

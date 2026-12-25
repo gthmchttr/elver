@@ -8,7 +8,7 @@ use crate::ui::{
 use crate::{
     failure_json, label, print_json, shell_word, type_name, Outcome, CANCELLED, FAILED, REFUSED,
 };
-use elver_config::{Pipeline, Read};
+use elver_config::{Limit, Pipeline, Read};
 use elver_protocol::{Error, ErrorClass, Request, Role, SchemaChange};
 use elver_runner::{Cancel, Choice, Event, Failure, Plan, Runner, StreamPlan, ALL};
 use serde_json::{json, Value};
@@ -228,10 +228,13 @@ fn plan_text(style: Style, pipeline: &Pipeline, plan: &Plan) -> String {
                 choices.push(Choice { what: "alter", chosen, why });
             }
         }
-        if group[0].max_rejected > 0
-            && group.iter().all(|s| s.max_rejected == group[0].max_rejected)
-        {
-            let chosen = format!("up to {}", number(group[0].max_rejected));
+        let limit = group[0].max_rejected;
+        let same = group.iter().all(|s| s.max_rejected == limit && s.errors.is_none());
+        if same && limit != Limit::NONE {
+            let chosen = match limit {
+                Limit::Rows(n) => format!("up to {}", number(n)),
+                other => format!("up to {other}"),
+            };
             choices.push(Choice { what: "bad rows", chosen, why: "you allowed that many".into() });
         }
         let line =
@@ -268,7 +271,7 @@ fn plan_json(pipeline: &Pipeline, plan: &Plan) -> Value {
         json!({
             "source": label(&s.source), "target": label(&s.target), "read": read,
             "write": s.write, "key": s.key, "columns": s.schema.fields,
-            "max_rejected": s.max_rejected, "estimated_rows": s.est_rows, "alter": s.alter,
+            "max_rejected": s.max_rejected.to_string(), "errors": s.errors.as_ref().map(label), "estimated_rows": s.est_rows, "alter": s.alter,
             "newest_may_wait": s.choices.iter().any(|c| c.what == "newest"),
             "choices": choices.collect::<Vec<_>>(),
         })

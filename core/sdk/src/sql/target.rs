@@ -330,8 +330,9 @@ impl<D: Dialect> Inner<D> {
     }
 
     fn goes_direct(&self, load: &StreamLoad) -> bool {
-        let simple = load.mode == WriteMode::Append && load.alter.is_empty();
-        simple && self.places.len() == 1 && self.db.direct(load)
+        let simple = load.mode == WriteMode::Append && load.alter.is_empty() && !load.errors;
+        // Rejected rows come after these, and wait in a table made before.
+        simple && self.loads.iter().filter(|l| !l.errors).count() == 1 && self.db.direct(load)
     }
 
     fn open_direct(&mut self, slot: Slot, load: &StreamLoad) -> Result<Stage> {
@@ -342,6 +343,12 @@ impl<D: Dialect> Inner<D> {
             }
             Some(_) => {}
             None => {
+                for i in 1..self.places.len() {
+                    // In the transaction, other connections could not see it.
+                    let stage = self.stage(i, slot.chunk, &self.load(i)?)?;
+                    self.db.create_stage(&stage)?;
+                    self.stages.insert((slot.chunk, i as u32), stage);
+                }
                 let opened = self.db.begin().and_then(|()| self.fit_target(0, load));
                 if let Err(e) = opened {
                     self.broken = self.db.rollback().is_err();
@@ -358,23 +365,27 @@ impl<D: Dialect> Inner<D> {
 // The commit transaction.
 impl<D: Dialect> Inner<D> {
     fn apply(&mut self, spec: &CommitSpec) -> Result<()> {
-        match self.direct {
-            None => self.db.begin()?,
+        let first = match self.direct {
+            None => {
+                self.db.begin()?;
+                0
+            }
             Some(chunk) if chunk == spec.chunk => {
                 let table = self.places[0].table.clone();
                 same_count(self.db.finish_direct(&table)?, spec.streams[0].staged_rows)?;
-                return self.write_receipt(0, &spec.receipts(&self.run_id)[0]);
+                self.write_receipt(0, &spec.receipts(&self.run_id)[0])?;
+                1
             }
             Some(chunk) => {
                 return Err(Error::fatal(format!("chunk {chunk} must be committed first")))
             }
-        }
-        for i in 0..self.places.len() {
+        };
+        for i in first..self.places.len() {
             let load = self.load(i)?;
             self.apply_one(i, &load, spec)
                 .map_err(|e| e.context(format!("table {}", self.places[i].label)))?;
         }
-        for (i, receipt) in spec.receipts(&self.run_id).iter().enumerate() {
+        for (i, receipt) in spec.receipts(&self.run_id).iter().enumerate().skip(first) {
             self.write_receipt(i, receipt)?;
         }
         Ok(())
@@ -633,7 +644,10 @@ fn fit(
         }
         changes.push(change.clone());
     }
-    match &want.changes_for(&after)?[..] {
+    let mut missing = want.changes_for(&after)?;
+    // The user may have forbidden nulls, and there may be none.
+    missing.retain(|c| !matches!(c, SchemaChange::AllowNull { .. }));
+    match &missing[..] {
         [] => Ok((changes, after)),
         missing => {
             let why = format!("the target changed since this load was planned: {missing:?}");

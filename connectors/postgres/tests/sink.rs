@@ -47,7 +47,7 @@ fn stage(
         key: table.key.clone(),
         changes: false,
         alter,
-        dedup_cursor: None,
+        dedup_cursor: None, errors: false
     };
     sink.call(Request::Prepare { streams: vec![load] })?;
     write_lanes(sink, table, lanes, 0)
@@ -492,7 +492,7 @@ fn a_server_crash_between_staging_and_commit_is_noticed() {
             key: vec![],
             changes: false,
             alter: vec![],
-            dedup_cursor: None,
+            dedup_cursor: None, errors: false
         };
         sink.call(Request::Prepare { streams: vec![load] }).unwrap();
         let e = commit(&sink, 100).unwrap_err();

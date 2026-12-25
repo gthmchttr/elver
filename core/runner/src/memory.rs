@@ -35,7 +35,19 @@ pub enum Reached {
         loaded: Option<Bound>,
         /// Rows of another shape cannot be added.
         schema: Schema,
+        /// So far, to judge whether there are too many bad ones.
+        rows: u64,
+        rejected: u64,
     },
+}
+
+/// An unfinished replace.
+pub struct Part {
+    pub last: CommitReceipt,
+    pub loaded: Option<Bound>,
+    pub schema: Schema,
+    pub rows: u64,
+    pub rejected: u64,
 }
 
 const FORMAT: u32 = 1;
@@ -62,12 +74,20 @@ pub fn unfinished(
     stream: &StreamPlan,
     session: &str,
     target: &TargetStatus,
-) -> Option<(CommitReceipt, Option<Bound>, Schema)> {
+) -> Option<Part> {
     let last = target.last_commit.as_ref().filter(|c| c.run_id == session)?;
     let saved: Saved = serde_json::from_value(last.state.clone()).ok()?;
-    let Reached::Part { key, loaded, schema } = saved.reached.clone() else { return None };
+    let Reached::Part { key, loaded, schema, rows, rejected } = saved.reached.clone() else {
+        return None;
+    };
     let ours = Saved::new(pipeline, connector, stream, saved.reached.clone());
-    (saved == ours && stream.key == [key]).then(|| (last.clone(), loaded, schema))
+    (saved == ours && stream.key == [key]).then(|| Part {
+        last: last.clone(),
+        loaded,
+        schema,
+        rows,
+        rejected,
+    })
 }
 
 /// Did the pipeline `name` load this very stream into the target that `last` belongs to? Then it is
@@ -195,7 +215,8 @@ mod tests {
             key: vec![],
             own_key: false,
             columns: None,
-            max_rejected: 0,
+            max_rejected: elver_config::Limit::NONE,
+            errors: None,
             est_rows: None,
             schema: Schema::default(),
             alter: None,

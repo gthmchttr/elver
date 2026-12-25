@@ -201,7 +201,14 @@ fn position_is_withheld_until_everything_was_read() {
     let mode = ReadMode::Resume { position: None, max_rows: None };
     source.call(Request::OpenRead(OpenSpec { streams: vec![open], mode })).unwrap();
     assert!(source.call(Request::FinishRead).is_err(), "not even planned");
-    let spec = ReadSpec { columns: None, window: None, target_partitions: 2, max_rejected: 0 };
+    let spec = ReadSpec {
+        columns: None,
+        window: None,
+        target_partitions: 2,
+        max_rejected: 0,
+        required: vec![],
+        keep_rejected: false,
+    };
     source.call(Request::PlanRead { stream: 0, spec }).unwrap();
     let e = source.call(Request::FinishRead).unwrap_err();
     assert!(e.message.contains("2 partitions were not read"), "{e}");
@@ -220,6 +227,7 @@ fn a_chunk_commits_once() {
         changes: false,
         alter: vec![],
         dedup_cursor: None,
+        errors: false,
     };
     sink.call(Request::Prepare { streams: vec![load] }).unwrap();
     let commit = |chunk, streams| {

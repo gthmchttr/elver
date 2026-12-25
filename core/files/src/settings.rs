@@ -229,6 +229,18 @@ impl Place {
         Ok(Self { path, one_file, compression })
     }
 
+    /// For bad rows. A path that is just one file belongs to the data, so they go into a file of
+    /// their own beside it.
+    pub fn for_errors(mut self) -> Self {
+        if self.one_file && !self.path.contains(STREAM) {
+            let folder = self.path.rfind('/').map_or(0, |i| i + 1);
+            let plain = uncompressed(&self.path).len();
+            let ending = self.path[folder..plain].rfind('.').map_or(plain, |i| folder + i);
+            self.path = format!("{}{STREAM}{}", &self.path[..folder], &self.path[ending..]);
+        }
+        self
+    }
+
     /// The file or folder of a stream, given the name it has in file names.
     pub fn target(&self, stream: &str) -> PathBuf {
         if self.one_file {

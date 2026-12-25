@@ -18,7 +18,8 @@
 //! # }
 //! ```
 
-use crate::{Error, LaneWriter, Result};
+use crate::lane::missing;
+use crate::{Error, LaneWriter, Reject, Result};
 use arrow::array::*;
 use arrow::compute::filter;
 use arrow::datatypes::{DataType, SchemaRef};
@@ -99,6 +100,14 @@ impl Column {
         each!(self, b => b.append_null())
     }
 
+    /// The last value appended was a null.
+    pub fn ends_in_null(&self) -> bool {
+        let last = |valid: Option<&[u8]>, len: usize| {
+            valid.is_some_and(|v| len > 0 && v[(len - 1) / 8] >> ((len - 1) % 8) & 1 == 0)
+        };
+        each!(self, b => last(b.validity_slice(), b.len()))
+    }
+
     fn len(&self) -> usize {
         each!(self, b => b.len())
     }
@@ -170,6 +179,25 @@ impl<'a, W: Write> Rows<'a, W> {
     }
 
     pub fn end_row(&mut self) -> Result<()> {
+        if let Some(column) = self.missing() {
+            let reject = missing(self.schema.field(column).name());
+            return self.reject_row(reject);
+        }
+        self.next_row()
+    }
+
+    /// The first column of the current row that needs a value but has none.
+    /// [`end_row`](Self::end_row) rejects such a row, but cannot say where it is.
+    pub fn missing(&self) -> Option<usize> {
+        self.out.required.iter().copied().find(|c| self.columns[*c].ends_in_null())
+    }
+
+    /// Whether a rejected row is saved, so that [`Reject::raw`] is of use.
+    pub fn keeps_rejected(&self) -> bool {
+        self.out.keeps_rejected()
+    }
+
+    fn next_row(&mut self) -> Result<()> {
         self.rows += 1;
         let varying: usize = self.varying.iter().map(|i| self.columns[*i].bytes()).sum();
         if self.rows >= self.max_rows || varying + self.rows * self.fixed >= self.max_bytes {
@@ -180,7 +208,7 @@ impl<'a, W: Write> Rows<'a, W> {
 
     /// Drops the current row, whichever of its columns were already appended. Fails if more rows
     /// were rejected than allowed, see [`LaneWriter::reject`].
-    pub fn reject_row(&mut self, why: impl Into<String>) -> Result<()> {
+    pub fn reject_row<'r>(&mut self, why: impl Into<Reject<'r>>) -> Result<()> {
         self.out.reject(why)?;
         for c in &mut self.columns {
             if c.len() == self.rows {
@@ -188,7 +216,7 @@ impl<'a, W: Write> Rows<'a, W> {
             }
         }
         self.bad.push(self.rows);
-        self.end_row()
+        self.next_row()
     }
 
     /// Sends what is left.
@@ -252,7 +280,7 @@ mod tests {
     }
 
     fn start(bytes: &mut Vec<u8>, max_rejected: u64) -> LaneWriter<&mut Vec<u8>> {
-        LaneWriter::start(bytes, "t", schema(), max_rejected).unwrap()
+        LaneWriter::start(bytes, "t", schema(), max_rejected, vec![], None).unwrap()
     }
 
     fn put(rows: &mut Rows<&mut Vec<u8>>, id: i64, v: &str) -> Result<()> {
@@ -348,7 +376,9 @@ mod tests {
         let fields = types.into_iter().enumerate();
         let fields = fields.map(|(i, t)| Field::new(format!("c{i}"), t, true)).collect();
         let mut bytes = vec![];
-        let mut out = LaneWriter::start(&mut bytes, "t", to_arrow(&Schema { fields }), 0).unwrap();
+        let mut out =
+            LaneWriter::start(&mut bytes, "t", to_arrow(&Schema { fields }), 0, vec![], None)
+                .unwrap();
         // Two batches, because builders are remade after the first.
         let mut rows = out.rows().limits(1, 1 << 20);
         for _ in 0..2 {

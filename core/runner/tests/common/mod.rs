@@ -1,7 +1,7 @@
 //! What all tests share.
 #![allow(dead_code, unused_imports)]
 
-pub use elver_config::{Endpoint, Options, Pipeline, Profile, Read, Stream};
+pub use elver_config::{Endpoint, Limit, Options, Pipeline, Profile, Read, Stream};
 pub use elver_protocol::*;
 pub use elver_runner::{Cancel, Changed, Event, Failure, Report, Runner, Store, Tuning};
 pub use serde_json::{json, Value};
@@ -35,8 +35,13 @@ pub fn runner(dir: &Path) -> Runner {
     let mut runner = Runner::new(dir.join("state.db"));
     let programs = programs();
     runner.find = Box::new(move |name| {
+        // The table connector, but without the ability to commit several targets together.
+        let (name, apart) = if name == "apart" { ("table", true) } else { (name, false) };
         let dir = if name == "table" { programs.join("examples") } else { programs.into() };
         let mut command = Command::new(dir.join(format!("elver-connector-{name}")));
+        if apart {
+            command.env("TABLE_APART", "1");
+        }
         command.stderr(std::process::Stdio::null());
         Ok(command)
     });
@@ -64,7 +69,8 @@ pub fn stream(name: &str) -> Stream {
         write: None,
         key: None,
         columns: None,
-        max_rejected: 0,
+        max_rejected: Limit::NONE,
+        errors: None,
     }
 }
 pub fn pipeline(from: &str, a: &Path, to: &str, b: &Path, streams: &[&str]) -> Pipeline {

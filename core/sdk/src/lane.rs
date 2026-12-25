@@ -1,6 +1,8 @@
+use crate::reject::{json_row, Kept, Raw, Reject};
 use crate::serve::contain;
 use crate::{protocol, Cancel, Error, ErrorClass, Result, Rows};
-use arrow::datatypes::SchemaRef;
+use arrow::compute::filter_record_batch;
+use arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use arrow::record_batch::RecordBatch;
@@ -24,21 +26,56 @@ pub(crate) static MOVED: AtomicU64 = AtomicU64::new(0);
 /// Where a source sends one partition's rows. Blocks while the sink is behind.
 pub struct LaneWriter<W: Write = UnixStream> {
     out: StreamWriter<BufWriter<W>>,
+    /// Of the batches the source builds.
     schema: SchemaRef,
+    /// What the sink gets, which differs only where [`required`](Self::required) says so.
+    complete: SchemaRef,
     rows: u64,
     rejected: Rejected,
     max_rejected: u64,
+    /// Columns that need a value although the source may not have one.
+    pub(crate) required: Vec<usize>,
+    kept: Option<Arc<Kept>>,
     /// Rows were built but dropped before they were sent.
     pub(crate) lost_rows: bool,
 }
 
 impl<W: Write> LaneWriter<W> {
-    pub(crate) fn start(out: W, token: &str, schema: SchemaRef, max_rejected: u64) -> Result<Self> {
+    pub(crate) fn start(
+        out: W,
+        token: &str,
+        schema: SchemaRef,
+        max_rejected: u64,
+        required: Vec<usize>,
+        kept: Option<Arc<Kept>>,
+    ) -> Result<Self> {
         let mut out = BufWriter::with_capacity(BUFFER, out);
         frame::write_header(&mut out, token).map_err(frame::broken)?;
-        let out = StreamWriter::try_new(out, &schema).map_err(unsent)?;
+        let complete = match &required[..] {
+            [] => schema.clone(),
+            _ => {
+                let field = |(i, f): (usize, &FieldRef)| match required.contains(&i) {
+                    true => Arc::new(f.as_ref().clone().with_nullable(false)),
+                    false => f.clone(),
+                };
+                Arc::new(Schema::new(
+                    schema.fields().iter().enumerate().map(field).collect::<Vec<_>>(),
+                ))
+            }
+        };
+        let out = StreamWriter::try_new(out, &complete).map_err(unsent)?;
         let rejected = Rejected::default();
-        Ok(Self { out, schema, rows: 0, rejected, max_rejected, lost_rows: false })
+        Ok(Self {
+            out,
+            schema,
+            complete,
+            rows: 0,
+            rejected,
+            max_rejected,
+            required,
+            kept,
+            lost_rows: false,
+        })
     }
 
     /// Builds and sends batches row by row, for sources that do not get whole columns.
@@ -46,22 +83,78 @@ impl<W: Write> LaneWriter<W> {
         Rows::new(self.schema.clone(), self)
     }
 
-    /// The batch must match the planned schema exactly.
+    /// The batch must match the planned schema exactly, except that a column whose values are only
+    /// needed by the target may contain nulls. Those rows are rejected.
     pub fn send(&mut self, batch: &RecordBatch) -> Result<()> {
         same_schema(&self.schema, &batch.schema())?;
+        if !self.required.is_empty() {
+            return self.send_complete(batch);
+        }
+        self.write(batch)
+    }
+
+    fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         self.out.write(batch).map_err(unsent)?;
         self.rows += batch.num_rows() as u64;
         MOVED.fetch_add(batch.num_rows() as u64, Relaxed);
         Ok(())
     }
 
+    /// Sends the rows that have all values they need.
+    fn send_complete(&mut self, batch: &RecordBatch) -> Result<()> {
+        let failed = |e: ArrowError| Error::fatal(format!("building a batch: {e}"));
+        let mut keep = vec![];
+        for column in self.required.clone() {
+            let array = batch.column(column);
+            if array.null_count() == 0 {
+                continue;
+            }
+            keep.resize(batch.num_rows(), true);
+            for (row, keep) in keep.iter_mut().enumerate().filter(|(row, _)| array.is_null(*row)) {
+                if std::mem::take(keep) {
+                    let reject = missing(self.schema.field(column).name());
+                    self.reject(self.with_row(reject, batch, row))?;
+                }
+            }
+        }
+        let columns = match &keep[..] {
+            [] => batch.columns().to_vec(),
+            _ => filter_record_batch(batch, &keep.into()).map_err(failed)?.columns().to_vec(),
+        };
+        let batch = RecordBatch::try_new(self.complete.clone(), columns).map_err(failed)?;
+        if batch.num_rows() > 0 {
+            self.write(&batch)?;
+        }
+        Ok(())
+    }
+
+    /// Adds the row as JSON, if rejected rows are kept.
+    pub fn with_row<'r>(&self, reject: Reject<'r>, batch: &RecordBatch, row: usize) -> Reject<'r> {
+        if !self.keeps_rejected() {
+            return reject;
+        }
+        let schema = batch.schema();
+        let names = schema.fields().iter().map(|f| f.name().as_str());
+        let bytes = json_row(names.zip(batch.columns()), row).into();
+        reject.raw(Raw { format: "json", bytes, header: None })
+    }
+
+    /// Whether a rejected row is saved, so that [`Reject::raw`] is of use.
+    pub fn keeps_rejected(&self) -> bool {
+        self.kept.is_some()
+    }
+
     /// Skips a row that cannot be represented, saying where it is and why. Fails once more rows
     /// were rejected than the user allowed, which by default is none.
-    pub fn reject(&mut self, why: impl Into<String>) -> Result<()> {
-        let why: String = why.into().chars().take(200).collect();
+    pub fn reject<'r>(&mut self, reject: impl Into<Reject<'r>>) -> Result<()> {
+        let reject = reject.into();
+        let why: String = reject.message().chars().take(200).collect();
         self.rejected.count += 1;
         if self.rejected.count > self.max_rejected {
-            return Err(Error::new(ErrorClass::BadData, why));
+            return Err(Error::new(ErrorClass::BadRows, why));
+        }
+        if let Some(kept) = &self.kept {
+            kept.add(reject)?;
         }
         if self.rejected.samples.len() < SAMPLES {
             self.rejected.samples.push(why);
@@ -79,6 +172,11 @@ impl<W: Write> LaneWriter<W> {
         frame::write_trailer(out, self.rows).and_then(|()| out.flush()).map_err(frame::broken)?;
         Ok((self.rows, self.rejected))
     }
+}
+
+/// A null where the target needs a value.
+pub(crate) fn missing(column: &str) -> Reject<'static> {
+    Reject::new("null, but this column needs a value").column(column)
 }
 
 pub(crate) fn connect(lane: &LaneSpec) -> Result<UnixStream> {
@@ -312,7 +410,8 @@ mod tests {
     /// Everything a source sends, whole.
     fn lane(batches: &[RecordBatch]) -> Vec<u8> {
         let mut bytes = vec![];
-        let mut lane = LaneWriter::start(&mut bytes, "t", batches[0].schema(), 0).unwrap();
+        let mut lane =
+            LaneWriter::start(&mut bytes, "t", batches[0].schema(), 0, vec![], None).unwrap();
         batches.iter().for_each(|b| lane.send(b).unwrap());
         lane.finish().unwrap();
         bytes
@@ -461,7 +560,7 @@ mod tests {
     fn schema_mismatch_is_refused() {
         let schema =
             |n| -> SchemaRef { Arc::new(Schema::new(vec![Field::new(n, DataType::Int64, false)])) };
-        let mut lane = LaneWriter::start(vec![], "t", schema("a"), 0).unwrap();
+        let mut lane = LaneWriter::start(vec![], "t", schema("a"), 0, vec![], None).unwrap();
         let wrong = RecordBatch::new_empty(schema("b"));
         assert_eq!(lane.send(&wrong).unwrap_err().class, ErrorClass::Schema);
     }
@@ -469,9 +568,9 @@ mod tests {
     #[test]
     fn rejects_are_counted_sampled_and_limited() {
         let schema: SchemaRef = Arc::new(Schema::empty());
-        let mut lane = LaneWriter::start(vec![], "t", schema, 12).unwrap();
+        let mut lane = LaneWriter::start(vec![], "t", schema, 12, vec![], None).unwrap();
         (0..12).for_each(|i| lane.reject(format!("line {i}")).unwrap());
         assert_eq!((lane.rejected.count, lane.rejected.samples.len()), (12, SAMPLES));
-        assert_eq!(lane.reject("line 12").unwrap_err().class, ErrorClass::BadData);
+        assert_eq!(lane.reject("line 12").unwrap_err().class, ErrorClass::BadRows);
     }
 }

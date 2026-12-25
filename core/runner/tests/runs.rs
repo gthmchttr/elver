@@ -266,21 +266,195 @@ fn bad_rows_are_counted_over_the_whole_stream() {
     }
     set_source(d.path(), &all);
     let mut p = table(d.path(), Some(Read::Full), None);
-    p.streams[0].max_rejected = 4;
+    p.streams[0].max_rejected = Limit::Rows(4);
     let f = bad(d.path(), &p);
-    assert!(f.class == ErrorClass::BadData && target(d.path()).is_empty(), "{f}");
+    assert!(f.class == ErrorClass::BadRows && target(d.path()).is_empty(), "{f}");
 
     p.streams[0] = Stream { read: Some(cursor("at")), write: append(), ..p.streams[0].clone() };
     p.options.profile = Profile::Large;
     let f = bad(d.path(), &p);
-    assert_eq!(f.class, ErrorClass::BadData);
+    assert_eq!(f.class, ErrorClass::BadRows);
     assert!(matches!(f.changed, Changed::Yes(_)), "{f}");
 
-    p.streams[0].max_rejected = 5;
+    p.streams[0].max_rejected = Limit::Rows(5);
     let mut p = p.clone();
     p.streams[0].target.name = "t2".into();
     let report = good(d.path(), &p);
     assert_eq!((report.streams[0].rejected.count, report.streams[0].rows), (5, 55));
+}
+
+/// `ids` of the rows `with_bad` makes bad.
+fn with_bad(ids: std::ops::Range<i64>, bad: &[i64]) -> Vec<Row> {
+    let mut all = rows(ids);
+    all.iter_mut().filter(|r| bad.contains(&r.0)).for_each(|r| r.2 = "BAD".into());
+    all
+}
+fn without(ids: std::ops::Range<i64>, bad: &[i64]) -> Vec<Row> {
+    rows(ids).into_iter().filter(|r| !bad.contains(&r.0)).collect()
+}
+/// The numbers of the rows that were saved as bad, sorted.
+fn saved(dir: &std::path::Path) -> Vec<i64> {
+    let all = read(dir, "target.json");
+    let rows: Vec<Row> = serde_json::from_value(all["t_errors"]["rows"].clone()).unwrap();
+    assert!(rows.iter().all(|r| r.2 == format!("{{\"id\":{}}}", r.1.unwrap())), "{rows:?}");
+    let mut ids: Vec<_> = rows.iter().map(|r| r.1.unwrap()).collect();
+    ids.sort();
+    ids
+}
+fn saving(mut p: Pipeline, apart: bool) -> Pipeline {
+    p.streams[0].errors = Some(id("{stream}_errors"));
+    p.streams[0].max_rejected = Limit::SAVED;
+    if apart {
+        p.sink.connector = "apart".into();
+    }
+    p
+}
+
+#[test]
+fn bad_rows_are_saved_with_every_way_to_write() {
+    for apart in [false, true] {
+        // Those of a replace are of the table as it is now.
+        let d = dir();
+        let p = saving(table(d.path(), None, None), apart);
+        for (n, bad) in [(20, &[3, 7][..]), (30, &[7, 25]), (30, &[])] {
+            set_source(d.path(), &with_bad(0..n, bad));
+            let report = good(d.path(), &p);
+            assert_eq!((target(d.path()), saved(d.path())), (without(0..n, bad), bad.to_vec()));
+            assert_eq!(report.streams[0].errors.as_deref(), Some("t_errors"));
+        }
+
+        // Everything else adds them. A load with nothing but bad rows must also move on.
+        let d = dir();
+        let p = saving(table(d.path(), Some(cursor("at")), append()), apart);
+        let bad = [3, 7, 20, 21];
+        for (n, commits) in [(20, 1), (22, 1), (22, 0), (24, 1)] {
+            set_source(d.path(), &with_bad(0..n, &bad));
+            assert_eq!(good(d.path(), &p).streams[0].commits, commits, "{n}");
+            assert_eq!(target(d.path()), without(0..n, &bad));
+            let expected: Vec<_> = bad.iter().copied().filter(|b| *b < n).collect();
+            assert_eq!(saved(d.path()), expected, "{n}");
+        }
+    }
+    // Looking back reads the same bad row again.
+    let d = dir();
+    let p = saving(table(d.path(), Some(cursor("at")), Some(WriteMode::Merge)), false);
+    for n in [20, 21, 22] {
+        set_source(d.path(), &with_bad(0..n, &[18]));
+        good(d.path(), &p);
+        assert_eq!((target(d.path()), saved(d.path())), (without(0..n, &[18]), vec![18]));
+    }
+}
+
+#[test]
+fn bad_rows_are_never_lost_whatever_crashes() {
+    let bad: Vec<i64> = (0..60).filter(|i| i % 7 == 0).collect();
+    for apart in [false, true] {
+        for (read, write) in [(None, None), (Some(cursor("at")), append())] {
+            for name in ["read_exit", "write_exit", "commit_exit_before", "commit_exit_after"] {
+                let d = dir();
+                set_source(d.path(), &with_bad(0..60, &bad));
+                let mut p = saving(table(d.path(), read.clone(), write), apart);
+                p.options.profile = Profile::Large;
+                fault(d.path(), name, 1);
+                let mut commits = 0;
+                let report = runner(d.path())
+                    .run(&p, &Cancel::default(), &mut |e| {
+                        if let Event::Committed { .. } = e {
+                            commits += 1;
+                            fault(d.path(), name, 1);
+                        }
+                    })
+                    .unwrap();
+                assert!(report.succeeded() && (commits > 1 || apart), "{name}: {report:?}");
+                assert_eq!(target(d.path()), without(0..60, &bad), "{name} {apart}");
+                let mut saved = saved(d.path());
+                if apart && write.is_some() {
+                    saved.dedup(); // Files cannot be merged into.
+                }
+                assert_eq!(saved, bad, "{name} {apart} {write:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_limit_holds_for_the_whole_table_even_if_the_load_is_continued() {
+    let d = dir();
+    let mut p = table(d.path(), None, None);
+    p.options.profile = Profile::Large;
+    set_source(d.path(), &with_bad(0..95, &[1, 2, 80, 81]));
+    p.streams[0].max_rejected = Limit::Rows(3);
+    for _ in 0..3 {
+        // Continuing must not begin to count again.
+        assert_eq!(bad(d.path(), &p).class, ErrorClass::BadRows);
+        assert_eq!(target(d.path()), []);
+    }
+    p.streams[0].max_rejected = Limit::Rows(4);
+    good(d.path(), &p);
+    assert_eq!(target(d.path()), without(0..95, &[1, 2, 80, 81]));
+}
+
+#[test]
+fn a_percentage_is_of_all_rows_and_all_means_all() {
+    let d = dir();
+    set_source(d.path(), &with_bad(0..50, &[4, 5]));
+    let mut p = table(d.path(), None, None);
+    p.streams[0].max_rejected = Limit::Percent(3.9);
+    assert_eq!(bad(d.path(), &p).class, ErrorClass::BadRows);
+    p.streams[0].max_rejected = Limit::Percent(4.0);
+    good(d.path(), &p);
+
+    // A table that suddenly has only bad rows must not empty the target.
+    set_source(d.path(), &with_bad(0..2, &[0, 1]));
+    for limit in [Limit::Rows(9), Limit::SAVED] {
+        p.streams[0].max_rejected = limit;
+        let f = bad(d.path(), &p);
+        assert!(f.class == ErrorClass::BadRows && f.what.contains("every row is bad"), "{f}");
+        assert_eq!(target(d.path()), without(0..50, &[4, 5]));
+    }
+    p.streams[0].max_rejected = Limit::All;
+    good(d.path(), &p);
+    assert_eq!(target(d.path()), []);
+}
+
+#[test]
+fn bad_rows_never_go_into_a_table_that_is_something_else() {
+    for apart in [false, true] {
+        let d = dir();
+        let mut other = table(d.path(), None, None);
+        set_source(d.path(), &rows(0..5));
+        other.streams[0].target = id("t_errors");
+        good(d.path(), &other);
+        set_source(d.path(), &with_bad(0..5, &[1]));
+        let p = saving(table(d.path(), None, None), apart);
+        let why = match run(d.path(), &p) {
+            Ok(mut report) => report.streams.remove(0).failure.unwrap(),
+            Err(mut early) => early.remove(0),
+        };
+        assert!(why.what.contains("holds something else"), "{why}");
+        assert_eq!(target(d.path()), []);
+    }
+}
+
+/// The user's own rule, which the source knows nothing about.
+#[test]
+fn a_column_that_forbids_nulls_keeps_doing_so() {
+    let d = dir();
+    set_source(d.path(), &rows(0..5));
+    let mut p = table(d.path(), Some(Read::Full), append());
+    good(d.path(), &p);
+    let mut all = read(d.path(), "target.json");
+    assert_eq!(all["t"]["schema"]["fields"][1]["name"], "at");
+    all["t"]["schema"]["fields"][1]["nullable"] = false.into();
+    write(d.path(), "target.json", &all);
+
+    set_source(d.path(), &[(7, None, "x".into()), (8, Some(8), "y".into())]);
+    let f = bad(d.path(), &p);
+    assert!(f.class == ErrorClass::BadRows && f.what.contains("needs a value"), "{f}");
+    p.streams[0].max_rejected = Limit::Rows(1);
+    let report = good(d.path(), &p);
+    assert_eq!((report.streams[0].rows, report.streams[0].rejected.count), (1, 1));
+    assert_eq!(target(d.path()).last().unwrap().0, 8);
 }
 
 #[test]

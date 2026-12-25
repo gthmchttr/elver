@@ -648,7 +648,10 @@ impl<F: Format> Target for Locked<F> {
         let (state, pending) = (self.state.lock().unwrap(), self.pending.lock().unwrap());
         let chunk = pending.as_ref().and_then(|p| p.receipts.last());
         let last_commit = chunk.or(state.receipts.last()).cloned();
-        Ok(vec![TargetStatus { schema: state.schema.clone(), last_commit }])
+        // Nobody can forbid nulls in a file, so they are always possible.
+        let mut schema = state.schema.clone();
+        schema.iter_mut().flat_map(|s| &mut s.fields).for_each(|f| f.nullable = true);
+        Ok(vec![TargetStatus { schema, last_commit }])
     }
 
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {

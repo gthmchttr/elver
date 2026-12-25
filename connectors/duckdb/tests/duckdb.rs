@@ -76,7 +76,7 @@ fn open(source: &Client, name: &str, cursor: Option<&str>) -> Result<Vec<Option<
 }
 
 fn spec(partitions: u32) -> ReadSpec {
-    ReadSpec { columns: None, window: None, target_partitions: partitions, max_rejected: 0 }
+    ReadSpec { columns: None, window: None, target_partitions: partitions, max_rejected: 0, required: vec![], keep_rejected: false }
 }
 
 fn plan(source: &Client, spec: ReadSpec) -> Result<StreamPlan> {
@@ -157,7 +157,7 @@ fn put(
         key: table.key.clone(),
         changes: false,
         alter,
-        dedup_cursor: dedup.map(Into::into),
+        dedup_cursor: dedup.map(Into::into), errors: false
     };
     sink.call(Request::Prepare { streams: vec![load] })?;
     let lane = lane(files)?;
@@ -524,7 +524,7 @@ fn a_first_append_survives_a_kill_in_any_commit() {
                 key: vec![],
                 changes: false,
                 alter: vec![],
-                dedup_cursor: None,
+                dedup_cursor: None, errors: false
             };
             sink.call(Request::Prepare { streams: names.map(load).to_vec() }).unwrap();
             let mut died = false;

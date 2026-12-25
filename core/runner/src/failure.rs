@@ -63,7 +63,11 @@ pub(crate) fn advice(class: ErrorClass) -> &'static str {
     match class {
         ErrorClass::Transient => "wait a little and run again; this kind of problem often passes",
         ErrorClass::BadData => {
-            "correct the data in the source, or raise `max_rejected` to skip rows like this one"
+            "correct the data in the source. This cannot be skipped with `max_rejected`"
+        }
+        ErrorClass::BadRows => {
+            "correct the data in the source, or raise `max_rejected` to skip rows like this one. \
+             With `errors: true`, skipped rows are saved"
         }
         ErrorClass::Config => "correct the pipeline and run again",
         ErrorClass::Schema => {

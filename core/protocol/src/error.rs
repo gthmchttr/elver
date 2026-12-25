@@ -8,6 +8,8 @@ pub enum ErrorClass {
     Transient,
     /// The data broke a rule. Retrying gives the same result.
     BadData,
+    /// The source could not read more rows than the user allowed.
+    BadRows,
     Config,
     Schema,
     /// The source can no longer continue from the given position: a log was trimmed, a token

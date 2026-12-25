@@ -57,6 +57,14 @@ pub enum Request {
         partition: Partition,
         lane: LaneSpec,
     },
+    /// Source: send the rows of a stream that were rejected since it was planned, and forget them.
+    /// The lane has the columns of [`crate::errors_schema`]. Comes after the last partition.
+    ReadRejected {
+        stream: u32,
+        lane: LaneSpec,
+        /// Written into every row.
+        run_id: String,
+    },
     /// Source: where the next read continues. Refused until every planned partition was read.
     FinishRead,
     /// Source: everything up to `position` is committed in the destination and may be released.
@@ -138,6 +146,9 @@ pub enum Response {
 pub enum Role {
     Source,
     Sink,
+    /// A sink for nothing but rejected rows, next to the one for the data. Only used if that cannot
+    /// commit several targets together.
+    Errors,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,6 +384,11 @@ pub struct ReadSpec {
     pub target_partitions: u32,
     /// Bad rows each partition may skip. Zero fails on the first one.
     pub max_rejected: u64,
+    /// Columns that must have a value, whatever the source allows. A row without one is bad. Names
+    /// the source does not have mean nothing.
+    pub required: Vec<String>,
+    /// Remember rejected rows for [`Request::ReadRejected`].
+    pub keep_rejected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +433,8 @@ pub struct StreamLoad {
     pub alter: Vec<SchemaChange>,
     /// Among rows sharing a key, the highest value here wins, then the latest position.
     pub dedup_cursor: Option<String>,
+    /// These are the rejected rows of other streams, which arrive after all of theirs.
+    pub errors: bool,
 }
 
 impl StreamLoad {
@@ -548,6 +566,7 @@ mod tests {
             changes,
             alter: vec![],
             dedup_cursor: None,
+            errors: false,
         };
         let e = load(WriteMode::Merge, false, &["id"]).check(&csv).unwrap_err();
         assert_eq!(e.message, "cannot merge: files have no keys");

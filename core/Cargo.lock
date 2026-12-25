@@ -521,6 +521,7 @@ dependencies = [
  "arrow",
  "elver-protocol",
  "rusqlite",
+ "serde",
  "serde_json",
 ]
 

@@ -3,7 +3,7 @@
 
 use crate::failure::Failure;
 use crate::Tuning;
-use elver_config::{Pipeline, Profile, Read, Stream};
+use elver_config::{Limit, Pipeline, Profile, Read, Stream};
 use elver_protocol::settings::distance;
 use elver_protocol::*;
 use std::collections::HashMap;
@@ -27,10 +27,21 @@ pub struct Plan {
 #[derive(Debug, Clone)]
 pub struct Unit {
     pub streams: Vec<StreamPlan>,
+    /// Targets for bad rows that commit together with the streams. Empty if the sink cannot do
+    /// that, and they are saved on their own.
+    pub errors: Vec<ErrorsTarget>,
     /// May be committed in several chunks.
     pub large: bool,
     /// A full read is only divided if the user asked for it: this is the key it goes by.
     pub divide_by: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ErrorsTarget {
+    /// Whose bad rows, as an index into the streams.
+    pub of: usize,
+    pub target: StreamId,
+    pub write: WriteMode,
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +54,9 @@ pub struct StreamPlan {
     /// The user chose the key, rather than the source.
     pub own_key: bool,
     pub columns: Option<Vec<String>>,
-    pub max_rejected: u64,
+    pub max_rejected: Limit,
+    /// Where bad rows are saved.
+    pub errors: Option<StreamId>,
     pub est_rows: Option<u64>,
     /// What the source said the stream looks like, after choosing columns.
     pub schema: Schema,
@@ -78,6 +91,10 @@ pub(crate) fn label(id: &StreamId) -> String {
 }
 
 impl Unit {
+    /// Everything that is locked and committed: first the streams, then the bad rows.
+    pub(crate) fn targets(&self) -> impl Iterator<Item = &StreamId> {
+        self.streams.iter().map(|s| &s.target).chain(self.errors.iter().map(|e| &e.target))
+    }
     pub(crate) fn label(&self) -> String {
         self.streams.iter().map(|s| label(&s.target)).collect::<Vec<_>>().join(", ")
     }
@@ -117,6 +134,20 @@ pub(crate) fn plan(
             let (a, b) = (label(other), label(&s.source));
             let e = Error::config(format!("{a:?} and {b:?} would both be loaded into this target"));
             let next = "give each stream its own target; upper and lower case count as the same";
+            problems.push(Failure::early(Some(&label(&s.target)), e).next(next));
+        }
+    }
+
+    for (s, _) in &streams {
+        let Some(errors) = s.errors_target() else { continue };
+        let taken = targets.insert(label(&errors).to_lowercase(), &s.source);
+        if let Some(other) = taken {
+            let e = Error::config(format!(
+                "its bad rows would be saved in {:?}, where {:?} is loaded already",
+                label(&errors),
+                label(other)
+            ));
+            let next = "give each its own name, as in `errors: \"{stream}_errors\"`";
             problems.push(Failure::early(Some(&label(&s.target)), e).next(next));
         }
     }
@@ -354,6 +385,14 @@ impl Planner<'_> {
             let why = if own_key { YOU } else { "the source's primary key" };
             choices.push(choice("key", key.join(", "), why));
         }
+        let errors = s.errors_target();
+        if let Some(errors) = &errors {
+            let why = match s.max_rejected {
+                Limit::All => "all of them, however many".into(),
+                limit => format!("up to {limit}, then the load fails"),
+            };
+            choices.push(choice("bad rows", label(errors), &why));
+        }
 
         Ok(StreamPlan {
             source: s.source.clone(),
@@ -364,6 +403,7 @@ impl Planner<'_> {
             own_key,
             columns: s.columns.clone(),
             max_rejected: s.max_rejected,
+            errors,
             est_rows: info.est_rows,
             schema,
             alter: None,
@@ -525,7 +565,17 @@ impl Planner<'_> {
         streams.iter_mut().for_each(|s| s.choices.push(choice("commits", chosen, &why)));
         let full = large && streams[0].read == Read::Full;
         let divide_by = full.then(|| streams[0].key[0].clone());
-        Ok(Unit { streams, large, divide_by })
+        let together = self.sink.can(Feature::CommitTogether).is_ok();
+        let errors = streams.iter().enumerate().filter(|_| together).filter_map(|(of, s)| {
+            let write = match s.write {
+                WriteMode::Replace => WriteMode::Replace,
+                // The same bad row may be read again.
+                _ if self.sink.can(Feature::Merge).is_ok() => WriteMode::Merge,
+                _ => WriteMode::Append,
+            };
+            Some(ErrorsTarget { of, target: s.errors.clone()?, write })
+        });
+        Ok(Unit { errors: errors.collect(), streams, large, divide_by })
     }
 
     /// Can a full read go in key order, with a commit after each part?
@@ -537,6 +587,10 @@ impl Planner<'_> {
         self.sink.can(Feature::Chunks)?;
         if s.write != WriteMode::Replace {
             return Err(Error::config("only a replace stays invisible until its last commit"));
+        }
+        if s.errors.is_some() && self.sink.can(Feature::CommitTogether).is_err() {
+            let why = "bad rows are saved apart from the data here, which takes a single commit";
+            return Err(Error::config(why));
         }
         let ty = |k: &String| s.schema.fields.iter().find(|f| f.name == *k).map(|f| &f.ty);
         match &s.key[..] {
@@ -633,7 +687,8 @@ mod tests {
             write: None,
             key: None,
             columns: None,
-            max_rejected: 0,
+            max_rejected: Limit::NONE,
+            errors: None,
         }
     }
     fn pipeline(streams: Vec<Stream>) -> Pipeline {
@@ -792,10 +847,10 @@ mod tests {
         let found =
             [("a", "x"), ("a", "y"), ("b", "x")].map(|(ns, n)| table(id(Some(ns), n), &["id"]));
         let names = |p: &Plan| p.units.iter().map(Unit::label).collect::<Vec<_>>();
-        let named = Stream { max_rejected: 5, ..wanted(id(Some("a"), "x")) };
+        let named = Stream { max_rejected: Limit::Rows(5), ..wanted(id(Some("a"), "x")) };
         let p = go(&pipeline(vec![wanted(id(None, ALL)), named]), &[], &[], &found).unwrap();
         assert_eq!(names(&p), ["a.y", "b.x", "a.x"]);
-        assert_eq!(p.units[2].streams[0].max_rejected, 5);
+        assert_eq!(p.units[2].streams[0].max_rejected, Limit::Rows(5));
 
         let moved = Stream { target: id(Some("raw"), ALL), ..wanted(id(Some("a"), ALL)) };
         let p = go(&pipeline(vec![moved.clone()]), &[], &[], &found).unwrap();

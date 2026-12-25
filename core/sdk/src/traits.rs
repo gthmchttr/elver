@@ -14,6 +14,11 @@ pub trait Connector: Send + Sync {
     fn source(&self, config: Value) -> Result<Box<dyn Source>>;
     /// `config` has been validated against `sink_settings`, with defaults filled in.
     fn sink(&self, config: Value) -> Result<Box<dyn Sink>>;
+    /// A sink for rejected rows, configured like the one for the data beside it. Only needed if a
+    /// sink may have a place for just one stream.
+    fn errors(&self, config: Value) -> Result<Box<dyn Sink>> {
+        self.sink(config)
+    }
 }
 
 pub trait Source: Send + Sync {

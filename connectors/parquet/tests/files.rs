@@ -43,7 +43,7 @@ fn open(source: &Client, stream: &str, mode: ReadMode) -> Result<()> {
 }
 
 fn plan(source: &Client, target_partitions: u32, max_rejected: u64) -> Result<StreamPlan> {
-    let spec = ReadSpec { columns: None, window: None, target_partitions, max_rejected };
+    let spec = ReadSpec { columns: None, window: None, target_partitions, max_rejected, required: vec![], keep_rejected: false };
     match source.call(Request::PlanRead { stream: 0, spec })? {
         Response::ReadPlan(plan) => Ok(plan),
         other => panic!("{other:?}"),
@@ -218,7 +218,7 @@ fn windows_use_statistics() {
             include_nulls: false,
         };
         let spec =
-            ReadSpec { columns: None, window: Some(window), target_partitions: 2, max_rejected: 0 };
+            ReadSpec { columns: None, window: Some(window), target_partitions: 2, max_rejected: 0, required: vec![], keep_rejected: false };
         let request = Request::PlanRead { stream: 0, spec };
         let Response::ReadPlan(plan) = source.call(request).unwrap() else { panic!() };
         let mut got = read(&source, plan).unwrap().rows;
@@ -272,7 +272,7 @@ impl Loader {
         let alter = status.schema.as_ref().map(|s| schema.changes_for(s)).transpose()?;
         let alter = alter.unwrap_or_default();
         let load =
-            StreamLoad { schema, mode, key: vec![], changes: false, alter, dedup_cursor: None };
+            StreamLoad { schema, mode, key: vec![], changes: false, alter, dedup_cursor: None, errors: false };
         self.client.call(Request::Prepare { streams: vec![load] }).map(drop)
     }
     fn write(&self, table: &TableDef, chunk: u32, rows: &[Row]) -> Result<()> {

@@ -89,7 +89,14 @@ impl Load<'_> {
         for stream in 0..self.streams.len() as u32 {
             let target_partitions = self.partitions;
             let max_rejected = self.max_rejected;
-            let spec = ReadSpec { columns: None, window: None, target_partitions, max_rejected };
+            let spec = ReadSpec {
+                columns: None,
+                window: None,
+                target_partitions,
+                max_rejected,
+                required: vec![],
+                keep_rejected: false,
+            };
             match self.source.call(Request::PlanRead { stream, spec })? {
                 Response::ReadPlan(plan) => plans.push(plan),
                 other => return unexpected(other),
@@ -103,7 +110,15 @@ impl Load<'_> {
             };
             let (schema, key) = (plan.schema.clone(), plan.key.clone());
             let (mode, changes) = (self.mode, plan.changes);
-            loads.push(StreamLoad { schema, mode, key, changes, alter, dedup_cursor: None });
+            loads.push(StreamLoad {
+                schema,
+                mode,
+                key,
+                changes,
+                alter,
+                dedup_cursor: None,
+                errors: false,
+            });
         }
         self.sink.call(Request::Prepare { streams: loads })?;
 

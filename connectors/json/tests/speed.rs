@@ -55,7 +55,7 @@ fn read() {
     let began = Instant::now();
     let streams = vec![StreamOpen { stream: streams.remove(0).id, cursor: None }];
     source.call(Request::OpenRead(OpenSpec { streams, mode: ReadMode::Table })).unwrap();
-    let spec = ReadSpec { columns: None, window: None, target_partitions: lanes, max_rejected: 0 };
+    let spec = ReadSpec { columns: None, window: None, target_partitions: lanes, max_rejected: 0, required: vec![], keep_rejected: false };
     let Ok(Response::ReadPlan(plan)) = source.call(Request::PlanRead { stream: 0, spec }) else {
         panic!()
     };

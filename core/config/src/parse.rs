@@ -3,14 +3,16 @@
 use crate::env::{self, Lookup};
 use crate::error::{nearest, shown, Pos, Problems};
 use crate::yaml::{self, Key, Kind, Node};
-use crate::{Endpoint, Error, Options, Pipeline, Problem, Profile, Read, Stream};
+use crate::{
+    Endpoint, Error, Limit, Options, Pipeline, Problem, Profile, Read, Stream, STREAM_NAME,
+};
 use elver_protocol::{StreamId, WriteMode};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const TOP: &[&str] = &["name", "from", "to", "streams", "settings"];
-const STREAM: &[&str] = &["as", "read", "write", "key", "columns", "max_rejected"];
+const STREAM: &[&str] = &["as", "read", "write", "key", "columns", "max_rejected", "errors"];
 /// What applies to the whole load, so that a stream cannot set it.
 const LOAD: &[&str] = &["profile", "parallelism", "together"];
 
@@ -53,7 +55,8 @@ struct Choices {
     write: Option<WriteMode>,
     key: Option<Vec<String>>,
     columns: Option<Vec<String>>,
-    max_rejected: Option<u64>,
+    max_rejected: Option<Limit>,
+    errors: Option<Option<StreamId>>,
 }
 
 struct File<'a, 'p> {
@@ -245,14 +248,24 @@ impl File<'_, '_> {
             self.add(at, "as: cannot rename many streams to one name; list the stream by itself");
         }
         let d = shared.clone();
+        let target = own.target.map_or_else(|| source.clone(), |t| t.1);
+        let errors = own.errors.or(d.errors).flatten();
+        let limit = own.max_rejected.or(d.max_rejected);
+        if errors.is_some() && limit == Some(Limit::NONE) {
+            let why = "max_rejected: 0 stops at the first bad row, so `errors` could never save \
+                       one; leave out one of them";
+            self.add(pos, why);
+        }
+        let limit = limit.unwrap_or(if errors.is_some() { Limit::SAVED } else { Limit::NONE });
         let stream = Stream {
-            target: own.target.map_or_else(|| source.clone(), |t| t.1),
+            target,
+            errors,
             source,
             read: own.read.or(d.read),
             write: own.write.or(d.write),
             key: own.key.or(d.key),
             columns: own.columns.or(d.columns),
-            max_rejected: own.max_rejected.or(d.max_rejected).unwrap_or(0),
+            max_rejected: limit,
         };
         Some((pos, stream))
     }
@@ -349,10 +362,45 @@ impl File<'_, '_> {
                 }
                 "key" => c.key = self.names(value, "key"),
                 "columns" => c.columns = self.names(value, "columns"),
-                _ => c.max_rejected = self.number(value, "max_rejected", 0),
+                "errors" => c.errors = self.errors(value),
+                _ => c.max_rejected = self.limit(value),
             }
         }
         c
+    }
+
+    fn limit(&mut self, node: Node) -> Option<Limit> {
+        let text = match &node.kind {
+            Kind::Scalar(s) => s.text.trim(),
+            Kind::Bad => return None,
+            _ => "",
+        };
+        let limit = match text.strip_suffix('%') {
+            _ if text == "all" => Some(Limit::All),
+            Some(p) => p.trim().parse().ok().filter(|p| *p > 0.0 && *p < 100.0).map(Limit::Percent),
+            None => text.parse().ok().map(Limit::Rows),
+        };
+        if limit.is_none() {
+            self.add(node.pos, "max_rejected must be a number of rows, a percentage or all");
+        }
+        limit
+    }
+
+    /// Whether bad rows are saved, and where.
+    fn errors(&mut self, node: Node) -> Option<Option<StreamId>> {
+        let pos = node.pos;
+        let name = match &node.kind {
+            Kind::Scalar(s) if s.value == Value::Bool(false) => return Some(None),
+            Kind::Scalar(s) if s.value == Value::Bool(true) => format!("{STREAM_NAME}_errors"),
+            Kind::Bad => return None,
+            _ => self.text(node, "errors")?,
+        };
+        let id = self.stream_id(pos, &name)?;
+        if id.name == "*" {
+            self.add(pos, "errors must be true, false or a name such as {stream}_errors");
+            return None;
+        }
+        Some(Some(id))
     }
 
     fn read_mode(&mut self, node: Node) -> Option<Read> {

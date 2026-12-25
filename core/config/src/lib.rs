@@ -49,8 +49,56 @@ pub struct Stream {
     pub key: Option<Vec<String>>,
     /// `None` loads every column.
     pub columns: Option<Vec<String>>,
-    /// Bad rows to tolerate in the whole stream. Zero by default.
-    pub max_rejected: u64,
+    /// Bad rows to tolerate in the whole stream. Zero by default, or more if they are saved.
+    pub max_rejected: Limit,
+    /// Where to save them. [`STREAM_NAME`] in it stands for the target's name.
+    pub errors: Option<StreamId>,
+}
+
+pub const STREAM_NAME: &str = "{stream}";
+
+impl Stream {
+    /// The target for the bad rows of this stream.
+    pub fn errors_target(&self) -> Option<StreamId> {
+        self.errors.as_ref().map(|e| StreamId {
+            namespace: e.namespace.clone().or_else(|| self.target.namespace.clone()),
+            name: e.name.replace(STREAM_NAME, &self.target.name),
+        })
+    }
+}
+
+/// How many bad rows a stream may have.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Limit {
+    Rows(u64),
+    /// Of all rows read.
+    Percent(f64),
+    All,
+}
+
+impl Limit {
+    pub const NONE: Self = Self::Rows(0);
+    /// If they are saved and the user did not say how many.
+    pub const SAVED: Self = Self::Rows(1000);
+
+    /// `rejected` of `read` rows are too many.
+    pub fn exceeded(self, rejected: u64, read: u64) -> bool {
+        match self {
+            Self::Rows(n) => rejected > n,
+            Self::Percent(p) => rejected as f64 * 100.0 > p * read as f64,
+            Self::All => false,
+        }
+    }
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rows(n) => n.fmt(f),
+            Self::Percent(p) => write!(f, "{p}%"),
+            Self::All => f.write_str("all"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

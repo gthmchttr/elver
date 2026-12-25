@@ -314,7 +314,7 @@ fn rejected_rows_are_counted_and_shown() {
     p.source(20, |i| if i % 4 == 0 { "BAD".into() } else { "fine".into() });
     p.pipeline(0, "streams: [t: { max_rejected: 9 }]");
     let said = p.elver(&["run", "p.yaml"]).code(0);
-    has(&said.out, &["15 rows in", "t: 5 rows rejected", "\n  row 4\n"]);
+    has(&said.out, &["15 rows in", "t: 5 rows rejected", "\n  row 4: bad\n"]);
     let said = p.elver(&["run", "p.yaml", "--json"]).code(0).json();
     assert_eq!(said["streams"][0]["rejected"]["count"], 5);
 

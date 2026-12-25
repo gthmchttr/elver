@@ -7,6 +7,7 @@
 pub mod cancel;
 pub mod convert;
 pub mod lane;
+pub mod reject;
 pub mod rows;
 mod serve;
 pub mod sql;
@@ -17,6 +18,7 @@ pub use cancel::Cancel;
 pub use elver_protocol as protocol;
 pub use lane::LaneWriter;
 pub use protocol::{Error, ErrorClass, Result};
+pub use reject::{Raw, Reject};
 pub use rows::Rows;
 pub use serve::serve;
 pub use traits::*;

@@ -343,8 +343,8 @@ fn bad_rows(ctx: &Ctx) -> CheckResult {
     match attempt(0) {
         Ok((got, _)) => ensure!(false, "a bad row did not fail the read, {} rows came", got.len()),
         Err(e) => ensure!(
-            e.class == ErrorClass::BadData,
-            "a bad row must fail as bad_data, not {:?}: {e}",
+            e.class == ErrorClass::BadRows,
+            "a bad row must fail as bad_rows, not {:?}: {e}",
             e.class
         ),
     }

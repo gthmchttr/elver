@@ -8,7 +8,7 @@ use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::TimestampMicrosecondType;
 use arrow::ipc::reader::StreamReader;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
-use elver_config::Pipeline;
+use elver_config::{Limit, Pipeline};
 use elver_protocol::client::InFlight;
 use elver_protocol::*;
 use elver_runner::{Cancel, Failure, LaneDir, ALL};
@@ -45,7 +45,7 @@ pub fn preview(
     let fail = |e: Error| {
         let next = match e.class {
             ErrorClass::Config => "correct `from` in the pipeline file and try again",
-            ErrorClass::BadData => {
+            ErrorClass::BadRows => {
                 "correct the data in the source, or set `max_rejected` to skip rows like this one"
             }
             ErrorClass::Cancelled => "run it again whenever you like",
@@ -132,7 +132,12 @@ fn read(
         columns: options.and_then(|s| s.columns.clone()),
         window: None,
         target_partitions: 1,
-        max_rejected: options.map_or(0, |s| s.max_rejected),
+        max_rejected: match options.map_or(Limit::NONE, |s| s.max_rejected) {
+            Limit::Rows(n) => n,
+            Limit::Percent(_) | Limit::All => u64::MAX,
+        },
+        required: vec![],
+        keep_rejected: false,
     };
     let plan = match source.call(Request::PlanRead { stream: 0, spec })? {
         Response::ReadPlan(plan) => plan,

@@ -50,4 +50,9 @@ impl Connector for Csv {
         let format = Text(format::Format::new(&config::Write::new(&config)?));
         Ok(Box::new(elver_files::sink::Files { place, format }))
     }
+    fn errors(&self, config: Value) -> Result<Box<dyn Sink>> {
+        let place = Place::new(&config, &config::ENDINGS)?;
+        let format = Text(format::Format::new(&config::Write::new(&config)?));
+        Ok(Box::new(elver_files::sink::Files { place: place.for_errors(), format }))
+    }
 }

@@ -5,12 +5,14 @@
 
 pub mod client;
 pub mod error;
+pub mod errors;
 pub mod lane;
 pub mod message;
 pub mod settings;
 pub mod types;
 
 pub use error::{Error, ErrorClass, Result};
+pub use errors::errors_schema;
 pub use message::*;
 pub use settings::{Setting, SettingKind};
 pub use types::{lane_schema, ColumnType, Field, Schema, SchemaChange, DELETED, SEQUENCE};

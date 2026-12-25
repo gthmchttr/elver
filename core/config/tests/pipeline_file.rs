@@ -1,4 +1,4 @@
-use elver_config::{Error, Pipeline, Profile, Read, Stream};
+use elver_config::{Error, Limit, Pipeline, Profile, Read, Stream};
 use elver_protocol::{StreamId, WriteMode};
 use serde_json::json;
 
@@ -48,7 +48,8 @@ fn plain(source: &str) -> Stream {
         write: None,
         key: None,
         columns: None,
-        max_rejected: 0,
+        max_rejected: Limit::NONE,
+        errors: None,
     }
 }
 
@@ -118,13 +119,16 @@ streams:
 
     let [a, b, c] = &p.streams[..] else { panic!() };
     let cursor = Some(Read::Cursor { column: "updated_at".into() });
-    assert_eq!((&a.read, a.write, a.max_rejected), (&cursor, Some(WriteMode::Merge), 5));
+    assert_eq!(
+        (&a.read, a.write, a.max_rejected),
+        (&cursor, Some(WriteMode::Merge), Limit::Rows(5))
+    );
     assert_eq!(a.key, Some(vec!["id".into()]));
     assert_eq!(b.target, id("crm.people"));
     assert_eq!(b.source, id("public.customers"));
     assert_eq!(
         (&b.read, b.write, b.max_rejected),
-        (&Some(Read::Full), Some(WriteMode::Replace), 0)
+        (&Some(Read::Full), Some(WriteMode::Replace), Limit::NONE)
     );
     assert_eq!(b.key, Some(vec!["tenant".into(), "id".into()]));
     assert_eq!(b.columns, Some(vec!["tenant".into(), "id".into(), "2024".into()]));
@@ -203,7 +207,7 @@ fn variables_are_text_and_options_still_accept_them() {
     let p = ok("from: x\nto: y\nstreams: [{a: {max_rejected: '${PORT}'}}]\n\
                 settings: {parallelism: ${NO:-8}, together: ${YES}}");
     assert_eq!((p.options.parallelism, p.options.together), (Some(8), true));
-    assert_eq!(p.streams[0].max_rejected, 5432);
+    assert_eq!(p.streams[0].max_rejected, Limit::Rows(5432));
 }
 
 #[test]
@@ -279,7 +283,10 @@ fn each_mistake_has_its_message() {
         (s("[a: { columns: [] }]"), "columns is empty"),
         (s("[a: { key: [x, x] }]"), "a column is listed twice in key"),
         (s("[a: { columns: [{}] }]"), "each column in columns must be a name"),
-        (s("[a: { max_rejected: -1 }]"), "max_rejected must be a whole number, 0 or more"),
+        (
+            s("[a: { max_rejected: -1 }]"),
+            "max_rejected must be a number of rows, a percentage or all",
+        ),
         (s("[a: { as: '*' }]"), "as: must be one name, not a pattern"),
         (s("[public.*: { as: x }]"), "cannot rename many streams to one name"),
         (s("[a.]"), "this stream name cannot be read"),

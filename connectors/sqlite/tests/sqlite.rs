@@ -86,7 +86,7 @@ fn open(source: &Client, name: &str, cursor: Option<&str>) -> Result<Vec<Option<
 }
 
 fn spec(partitions: u32) -> ReadSpec {
-    ReadSpec { columns: None, window: None, target_partitions: partitions, max_rejected: 0 }
+    ReadSpec { columns: None, window: None, target_partitions: partitions, max_rejected: 0, required: vec![], keep_rejected: false }
 }
 
 fn plan(source: &Client, spec: ReadSpec) -> Result<StreamPlan> {
@@ -171,7 +171,7 @@ fn put(files: &Files, path: &Path, table: &TableDef, mode: WriteMode, rows: &[Ro
         key: table.key.clone(),
         changes: false,
         alter,
-        dedup_cursor: None,
+        dedup_cursor: None, errors: false
     };
     sink.call(Request::Prepare { streams: vec![load] })?;
     let lane = files.lane();
@@ -774,7 +774,7 @@ fn a_file_can_be_both_source_and_destination() {
             key: vec![],
             changes: false,
             alter: vec![],
-            dedup_cursor: None,
+            dedup_cursor: None, errors: false
         };
         sink.call(Request::Prepare { streams: vec![load] }).unwrap();
         let lane = files.lane();

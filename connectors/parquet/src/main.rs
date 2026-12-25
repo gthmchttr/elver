@@ -47,6 +47,10 @@ impl Connector for Parquet {
         let (place, format) = config::sink(config)?;
         Ok(Box::new(elver_files::sink::Files { place, format }))
     }
+    fn errors(&self, config: Value) -> Result<Box<dyn Sink>> {
+        let (place, format) = config::sink(config)?;
+        Ok(Box::new(elver_files::sink::Files { place: place.for_errors(), format }))
+    }
 }
 
 /// An error of the Parquet library, which hides those of the system in it.

@@ -121,6 +121,8 @@ pub struct StreamReport {
     /// Committed by this run.
     pub rows: u64,
     pub rejected: Rejected,
+    /// Where the rejected rows are saved.
+    pub errors: Option<String>,
     /// Zero if there was nothing new.
     pub commits: u32,
     pub retries: u32,
@@ -209,6 +211,7 @@ impl Runner {
             cancel,
             events,
             pair: Some(pair),
+            apart: None,
             lanes: lanes.path(),
             counter: 0,
             moved: 0,
@@ -222,6 +225,7 @@ impl Runner {
                 streams.push(report);
             }
         }
+        run.apart = None;
         if let Some(pair) = run.pair.take() {
             pair.close();
         }
@@ -327,7 +331,8 @@ fn look_at_targets(
     let locked = load::former_names(store, pipeline, unit, ask)
         .and_then(|former| Ok((former, ask(load::lock_request(&pipeline.name, unit, &session))?)));
     let (former, targets) = match locked {
-        Ok((former, Response::Locked { streams })) if streams.len() == unit.streams.len() => {
+        Ok((former, Response::Locked { streams })) if streams.len() == unit.targets().count() => {
+            load::errors_are_ours(unit, &streams)?;
             (former, streams)
         }
         Ok((_, other)) => return pair.sink.unexpected(&other),
@@ -340,10 +345,9 @@ fn look_at_targets(
     };
     let mut starts = load::starts(store, pipeline, unit, &targets, &former)?;
     let part = load::unfinished(pipeline, unit, &session, &targets);
-    let alters =
-        unit.streams.iter().zip(&targets).map(|(s, target)| {
-            load::alter(&s.schema, target).map_err(|e| load::of_target(unit, s, e))
-        });
+    let alters = unit.streams.iter().zip(&targets).map(|(s, target)| {
+        load::alter(&s.schema, target, s.write).map_err(|e| load::of_target(unit, s, e))
+    });
     let alters = alters.collect::<Result<Vec<_>>>()?;
     for ((s, start), alter) in unit.streams.iter_mut().zip(&mut starts).zip(alters) {
         if part.is_some() {
@@ -406,6 +410,7 @@ fn report(s: &StreamPlan, tally: &Tally, i: usize, failure: Option<&Failure>) ->
         target: label(&s.target),
         rows: tally.rows[i],
         rejected: tally.rejected[i].clone(),
+        errors: s.errors.as_ref().map(label),
         commits: tally.commits,
         retries: tally.retries,
         waiting: tally.waiting[i].clone().map(Box::new),
