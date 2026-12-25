@@ -9,9 +9,10 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-const TOP: &[&str] = &["name", "from", "to", "streams", "defaults", "options"];
+const TOP: &[&str] = &["name", "from", "to", "streams", "settings"];
 const STREAM: &[&str] = &["as", "read", "write", "key", "columns", "max_rejected"];
-const OPTIONS: &[&str] = &["profile", "parallelism", "together"];
+/// What applies to the whole load, so that a stream cannot set it.
+const LOAD: &[&str] = &["profile", "parallelism", "together"];
 
 impl Pipeline {
     /// Reads a pipeline file, taking `${VAR}` from the environment.
@@ -44,7 +45,7 @@ impl Pipeline {
     }
 }
 
-/// The per-stream options, from a stream or from `defaults`.
+/// What a stream can set for itself, or `settings` for all of them.
 #[derive(Default, Clone)]
 struct Choices {
     target: Option<(Pos, StreamId)>,
@@ -75,16 +76,15 @@ impl File<'_, '_> {
             }
         };
         let (mut name, mut from, mut to, mut streams) = (None, None, None, None);
-        let (mut defaults, mut options) = (None, None);
+        let mut settings = None;
         for (key, value) in entries {
             match key.text.as_str() {
                 "name" => name = Some(value),
                 "from" => from = Some(value),
                 "to" => to = Some(value),
                 "streams" => streams = Some(value),
-                "defaults" => defaults = Some(value),
-                "options" => options = Some(value),
-                _ => self.unknown(&key, "option", TOP),
+                "settings" => settings = Some(value),
+                _ => self.unknown(&key, "setting", TOP),
             }
         }
         for (key, value) in [("from", &from), ("to", &to), ("streams", &streams)] {
@@ -98,9 +98,8 @@ impl File<'_, '_> {
         };
         let source = from.and_then(|n| self.endpoint(n, "from"));
         let sink = to.and_then(|n| self.endpoint(n, "to"));
-        let defaults = defaults.map(|n| self.defaults(n)).unwrap_or_default();
-        let streams = streams.map(|n| self.streams(n, &defaults));
-        let options = options.map(|n| self.options(n)).unwrap_or_default();
+        let (shared, options) = settings.map(|n| self.settings(n)).unwrap_or_default();
+        let streams = streams.map(|n| self.streams(n, &shared));
         Some(Pipeline { name: name?, source: source?, sink: sink?, streams: streams?, options })
     }
 
@@ -169,7 +168,7 @@ impl File<'_, '_> {
         Some(Endpoint { connector, settings })
     }
 
-    fn streams(&mut self, node: Node, defaults: &Choices) -> Vec<Stream> {
+    fn streams(&mut self, node: Node, shared: &Choices) -> Vec<Stream> {
         let items = match node.kind {
             Kind::List(items) if items.is_empty() => {
                 self.add(node.pos, "streams is empty: list at least one, or write streams: all");
@@ -187,7 +186,7 @@ impl File<'_, '_> {
         let mut out = vec![];
         let mut targets = HashMap::new();
         for item in items {
-            let Some((pos, stream)) = self.stream(item, defaults) else { continue };
+            let Some((pos, stream)) = self.stream(item, shared) else { continue };
             match targets.get(&(stream.target.namespace.clone(), stream.target.name.clone())) {
                 Some(&Some((line, _))) => {
                     let why = format!(
@@ -206,10 +205,10 @@ impl File<'_, '_> {
         out
     }
 
-    /// One entry of `streams`: a name, or `name: {options}`.
-    fn stream(&mut self, node: Node, defaults: &Choices) -> Option<(Pos, Stream)> {
-        let shape = "a stream is a name, or `name: { options }`";
-        let (pos, name, options) = match node.kind {
+    /// One entry of `streams`: a name, or `name: {settings}`.
+    fn stream(&mut self, node: Node, shared: &Choices) -> Option<(Pos, Stream)> {
+        let shape = "a stream is a name, or `name: { settings }`";
+        let (pos, name, settings) = match node.kind {
             Kind::Scalar(s) if !s.value.is_null() => (node.pos, s.text, None),
             Kind::Map(mut entries) if !entries.is_empty() => {
                 let (key, value) = entries.remove(0);
@@ -217,7 +216,7 @@ impl File<'_, '_> {
                     let dented = is_null(&value)
                         && entries.iter().all(|(k, _)| STREAM.contains(&k.text.as_str()));
                     let why = if dented {
-                        "indent the options further than the stream name"
+                        "indent the settings further than the stream name"
                     } else {
                         "each stream needs its own `-`"
                     };
@@ -239,13 +238,13 @@ impl File<'_, '_> {
             }
         };
         let source = self.stream_id(pos, &name);
-        let own = options.map(|n| self.choices(n, STREAM)).unwrap_or_default();
+        let own = settings.map(|n| self.stream_settings(n)).unwrap_or_default();
         let source = source?;
         if source.name == "*" && own.target.is_some() {
             let at = own.target.as_ref().and_then(|t| t.0);
             self.add(at, "as: cannot rename many streams to one name; list the stream by itself");
         }
-        let d = defaults.clone();
+        let d = shared.clone();
         let stream = Stream {
             target: own.target.map_or_else(|| source.clone(), |t| t.1),
             source,
@@ -287,18 +286,45 @@ impl File<'_, '_> {
         Some(StreamId { namespace: namespace.map(|n| n.0), name })
     }
 
-    fn defaults(&mut self, node: Node) -> Choices {
-        self.choices(node, &STREAM[1..])
+    /// `settings`: those of every stream that does not set its own, and those of the whole load.
+    fn settings(&mut self, node: Node) -> (Choices, Options) {
+        let entries = self.entries(node, "settings").unwrap_or_default();
+        let (load, shared): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|(key, _)| LOAD.contains(&key.text.as_str()));
+        let known = [&STREAM[1..], LOAD].concat();
+        let mut kept = vec![];
+        for (key, value) in shared {
+            match key.text.as_str() {
+                "as" => {
+                    let why = "`as` gives one stream another name, so it belongs to a stream";
+                    self.add(key.pos, why);
+                }
+                text if known.contains(&text) => kept.push((key, value)),
+                _ => self.unknown(&key, "setting", &known),
+            }
+        }
+        (self.choices(kept), self.options(load))
     }
 
-    fn choices(&mut self, node: Node, known: &[&str]) -> Choices {
-        let mut c = Choices::default();
-        let Some(entries) = self.entries(node, "stream options") else { return c };
+    fn stream_settings(&mut self, node: Node) -> Choices {
+        let entries = self.entries(node, "stream settings").unwrap_or_default();
+        let mut kept = vec![];
         for (key, value) in entries {
-            if !known.contains(&key.text.as_str()) {
-                self.unknown(&key, "stream option", known);
-                continue;
+            match key.text.as_str() {
+                text if STREAM.contains(&text) => kept.push((key, value)),
+                text if LOAD.contains(&text) => {
+                    let why = "applies to the whole load, so it belongs under `settings`";
+                    self.add(key.pos, format!("`{text}` {why}"));
+                }
+                _ => self.unknown(&key, "stream setting", STREAM),
             }
+        }
+        self.choices(kept)
+    }
+
+    fn choices(&mut self, entries: Vec<(Key, Node)>) -> Choices {
+        let mut c = Choices::default();
+        for (key, value) in entries {
             // `write:` with nothing after it is the same as leaving it out.
             if is_null(&value) {
                 continue;
@@ -416,14 +442,9 @@ impl File<'_, '_> {
         None
     }
 
-    fn options(&mut self, node: Node) -> Options {
+    fn options(&mut self, entries: Vec<(Key, Node)>) -> Options {
         let mut o = Options::default();
-        let Some(entries) = self.entries(node, "options") else { return o };
         for (key, value) in entries {
-            if !OPTIONS.contains(&key.text.as_str()) {
-                self.unknown(&key, "option", OPTIONS);
-                continue;
-            }
             if is_null(&value) {
                 continue;
             }

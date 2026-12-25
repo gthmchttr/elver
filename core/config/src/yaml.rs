@@ -190,7 +190,7 @@ impl<'a> Reader<'a, '_> {
             }
         };
         if anchor != 0 {
-            self.problems.add(at, "YAML anchors (&name) are not supported; use `defaults:`");
+            self.problems.add(at, "YAML anchors (&name) are not supported; use `settings:`");
         }
         if tag {
             self.problems.add(at, "YAML tags (!name) are not supported");

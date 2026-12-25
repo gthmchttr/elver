@@ -86,8 +86,14 @@ from:
     tls: { verify: true }
     nothing:
 to: duckdb
-defaults: { write: merge, read: { cursor: updated_at }, max_rejected: 5, key: id }
-options: { profile: large, parallelism: 8, together: true }
+settings:
+  write: merge
+  read: { cursor: updated_at }
+  max_rejected: 5
+  key: id
+  profile: large
+  parallelism: 8
+  together: true
 streams:
   - public.orders
   - public.customers:
@@ -129,7 +135,7 @@ streams:
 #[test]
 fn an_empty_option_means_not_set() {
     let p = ok(&format!(
-        "{ENDS}name:\ndefaults: {{ write: append }}\noptions:\nstreams:\n  - a: {{ write: }}\n  - b:\n"
+        "{ENDS}name:\nsettings: {{ write: append, profile: }}\nstreams:\n  - a: {{ write: }}\n  - b:\n"
     ));
     assert_eq!(p.name, "orders");
     assert!(p.streams.iter().all(|s| s.write == Some(WriteMode::Append)));
@@ -195,7 +201,7 @@ fn variables_are_text_and_options_still_accept_them() {
         assert_eq!(settings(&format!("a: {body}"))["a"], want, "{body}");
     }
     let p = ok("from: x\nto: y\nstreams: [{a: {max_rejected: '${PORT}'}}]\n\
-                options: {parallelism: ${NO:-8}, together: ${YES}}");
+                settings: {parallelism: ${NO:-8}, together: ${YES}}");
     assert_eq!((p.options.parallelism, p.options.together), (Some(8), true));
     assert_eq!(p.streams[0].max_rejected, 5432);
 }
@@ -237,9 +243,9 @@ fn each_mistake_has_its_message() {
         ("to: x\nstreams: [a]".into(), "missing from:"),
         ("from: x\nstreams: [a]".into(), "missing to:"),
         (ends(""), "missing streams:"),
-        (ends("streams: [a]\nstreems: 1"), r#"unknown option "streems", did you mean "streams"?"#),
-        (ends("source: x"), r#"unknown option "source", did you mean "from"?"#),
-        (ends("zzz: x"), r#"unknown option "zzz", expected one of: name, from"#),
+        (ends("streams: [a]\nstreems: 1"), r#"unknown setting "streems", did you mean "streams"?"#),
+        (ends("source: x"), r#"unknown setting "source", did you mean "from"?"#),
+        (ends("zzz: x"), r#"unknown setting "zzz", expected one of: name, from"#),
         (ends("streams: [a]\nname: [x]"), "name must be a name"),
         ("from: { a: {}, b: {} }".into(), "from: takes one connector"),
         ("to: []".into(), "to: takes one connector"),
@@ -252,10 +258,10 @@ fn each_mistake_has_its_message() {
         (s("{ a: 1 }"), "streams must be a list"),
         (s("[[a]]"), "a stream is a name, or"),
         (s("[~]"), "a stream is a name, or"),
-        (s("\n  - a:\n    write: merge"), "indent the options further"),
+        (s("\n  - a:\n    write: merge"), "indent the settings further"),
         (s("[{ a: {}, b: {} }]"), "each stream needs its own `-`"),
-        (s("[a: merge]"), "stream options must be `name: value`"),
-        (s("[a: { wrte: merge }]"), r#"unknown stream option "wrte", did you mean "write"?"#),
+        (s("[a: merge]"), "stream settings must be `name: value`"),
+        (s("[a: { wrte: merge }]"), r#"unknown stream setting "wrte", did you mean "write"?"#),
         (s("[a: { mode: merge }]"), r#"did you mean "write"?"#),
         (
             s("[a: { write: apend }]"),
@@ -288,14 +294,22 @@ fn each_mistake_has_its_message() {
         (s("*"), r#"write "*" in quotes"#),
         (s("[a, a]"), "two streams load into the same target (the other is on line 3)"),
         (s("[x.a, { x.b: { as: x.a } }]"), "two streams load into the same target"),
-        (ends("defaults: { as: x }"), r#"unknown stream option "as""#),
-        (ends("defaults: [x]"), "stream options must be"),
-        (ends("options: { profil: small }"), r#"did you mean "profile"?"#),
-        (ends("options: { profile: big }"), "profile must be one of: auto, small, large"),
-        (ends("options: { parallelism: 0 }"), "parallelism must be a whole number, 1 or more"),
-        (ends("options: { parallelism: 4294967296 }"), "parallelism is too large"),
-        (ends("options: { together: yes }"), "together must be true or false"),
-        (ends("options: small"), "options must be `name: value`"),
+        (
+            ends("settings: { as: x }"),
+            "`as` gives one stream another name, so it belongs to a stream",
+        ),
+        (ends("settings: [x]"), "settings must be `name: value`"),
+        (
+            s("[a: { together: true }]"),
+            "`together` applies to the whole load, so it belongs under `settings`",
+        ),
+        (ends("settings: { wirte: merge }"), r#"unknown setting "wirte", did you mean "write"?"#),
+        (ends("settings: { profil: small }"), r#"did you mean "profile"?"#),
+        (ends("settings: { profile: big }"), "profile must be one of: auto, small, large"),
+        (ends("settings: { parallelism: 0 }"), "parallelism must be a whole number, 1 or more"),
+        (ends("settings: { parallelism: 4294967296 }"), "parallelism is too large"),
+        (ends("settings: { together: yes }"), "together must be true or false"),
+        (ends("settings: small"), "settings must be `name: value`"),
         (ends("streams: [a]\nstreams: [b]"), r#"key "streams" is written twice"#),
         ("from: { x: { p: 1, p: 2 } }".into(), r#"key "p" is written twice"#),
         ("from: { x: { [a]: 1 } }".into(), "a key must be a name"),
@@ -328,7 +342,7 @@ streams:
       write: upsert
       colums: [a]
   - public.orders
-optins: {}
+setings: {}
 ");
     let got: Vec<_> = e.problems.iter().map(|p| (p.line, p.column)).collect();
     let at = |l, c| (Some(l), Some(c));
@@ -355,7 +369,7 @@ fn no_value_appears_in_an_error_or_debug_output() {
         format!("'{url}': 1"),
         format!("streams: [a: {{ '{url}': 1 }}]"),
         format!("streams: [a: {{ write: {SECRET}, read: ${{SECRET}}, key: {{ {SECRET}: 1 }} }}]"),
-        format!("options: {{ profile: ${{SECRET}}, parallelism: {SECRET}, together: {SECRET} }}"),
+        format!("settings: {{ profile: ${{SECRET}}, parallelism: {SECRET}, together: {SECRET} }}"),
         format!("streams: {SECRET}"),
         format!("from: {{ x: {{ p: ${{A:-{SECRET}${{B}} }} }} }}"),
         format!("from: {{ x: {{ p: \"{SECRET}\\q\" }} }}"),

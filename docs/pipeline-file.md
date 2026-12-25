@@ -21,7 +21,7 @@ its name: `to: duckdb`.
 ```yaml
 streams:
   - public.orders                 # a name
-  - public.customers:             # a name with options, indented further
+  - public.customers:             # a name with settings, indented further
       as: crm.people              # the name in the destination (the whole name)
       read: { cursor: updated_at }  # or full (everything), or resume (what changed since last run)
       write: merge                # or append, or replace
@@ -30,7 +30,7 @@ streams:
       max_rejected: 100           # bad rows tolerated; 0 unless you say otherwise
 ```
 To take many streams, write `streams: all` (or `"*"`, **with** the quotes), or `public.*` for one
-schema. Options work there too (`- "*": { write: append }`), except `as`.
+schema. Settings work there too (`- "*": { write: append }`), except `as`.
 
 A cursor is a column that only grows, such as an increasing id or the time of the last change. Each
 run reads the rows above the highest value loaded so far.
@@ -50,17 +50,14 @@ The first dot splits schema from table. Put double quotes around a part that its
 `public."odd.name"`. If the whole line starts with a double quote, wrap it in single quotes:
 `'"odd.schema".orders'`. No two streams may have the same destination name.
 
-## `defaults`
-Any stream option except `as`, for every stream that does not set its own.
-```yaml
-defaults: { write: merge, read: { cursor: updated_at } }
-```
-
-## `options` and `name`
+## `settings` and `name`
 ```yaml
 name: nightly      # which saved state to use; the file name (without .yaml) if left out
-options:
-  profile: large   # auto, small (one commit per stream) or large (resumes after a failure)
+settings:
+  write: merge                  # for every stream that does not set its own:
+  read: { cursor: updated_at }  # read, write, key, columns and max_rejected
+  profile: large   # for the whole load: auto, small (one commit per stream)
+                   # or large (resumes after a failure)
   parallelism: 8   # lanes at a time
   together: true   # read all streams from one moment and commit them at once
 ```

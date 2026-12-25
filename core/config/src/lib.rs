@@ -20,6 +20,7 @@ pub struct Pipeline {
     pub sink: Endpoint,
     /// Never empty.
     pub streams: Vec<Stream>,
+    /// The part of `settings` that applies to the whole load.
     pub options: Options,
 }
 

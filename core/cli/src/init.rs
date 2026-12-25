@@ -149,7 +149,7 @@ fn starter(from: &Side, to: &Side) -> String {
         }
         out.push('\n');
     }
-    out += "# Every table the source has. Or name them, with options where the defaults do not suit:\n\
+    out += "# Every table the source has. Or name them, with settings of their own:\n\
             #   streams:\n\
             #     - orders\n\
             #     - customers: { read: { cursor: updated_at }, write: merge }\n\
