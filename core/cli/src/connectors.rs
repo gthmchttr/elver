@@ -176,6 +176,8 @@ impl Scrub {
     pub fn new(ends: &[&Endpoint]) -> Self {
         fn collect(name: &str, v: &serde_json::Value, out: &mut Vec<(String, String)>) {
             match v {
+                // Files are what messages are about. An address in the wrong place is not one.
+                serde_json::Value::String(s) if name == "path" && !s.contains("://") => {}
                 serde_json::Value::String(s) => {
                     out.push((s.clone(), format!("<{name}>")));
                     // As it looks in messages that quote it.
@@ -194,12 +196,35 @@ impl Scrub {
         Self(values)
     }
     pub fn apply(&self, text: &str) -> String {
-        self.0.iter().fold(text.into(), |text: String, (value, name)| text.replace(value, name))
+        self.0.iter().fold(text.into(), |text: String, (value, name)| {
+            if value.chars().all(char::is_alphabetic) {
+                replace_word(&text, value, name)
+            } else {
+                text.replace(value, name)
+            }
+        })
     }
     pub fn failure(&self, mut f: Failure) -> Failure {
         f.what = self.apply(&f.what);
         f
     }
+}
+
+/// Replaces a word where it stands alone, so that "base" does not change "database".
+fn replace_word(text: &str, word: &str, with: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (at, _) in text.match_indices(word) {
+        let end = at + word.len();
+        let before = text[..at].chars().next_back().is_some_and(char::is_alphanumeric);
+        let after = text[end..].chars().next().is_some_and(char::is_alphanumeric);
+        if !before && !after {
+            out.push_str(&text[done..at]);
+            out.push_str(with);
+            done = end;
+        }
+    }
+    out + &text[done..]
 }
 
 /// One running connector. Dropping it kills the process.
@@ -251,6 +276,26 @@ impl Connector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scrub(settings: serde_json::Value) -> Scrub {
+        Scrub::new(&[&Endpoint { connector: "test".into(), settings }])
+    }
+
+    #[test]
+    fn files_are_named_and_words_stay_whole() {
+        let s = scrub(serde_json::json!({"path": "data", "schema": "base"}));
+        assert_eq!(s.apply("the database data/a.csv is open"), "the database data/a.csv is open");
+        assert_eq!(s.apply("no schema base, or \"base\""), "no schema <schema>, or \"<schema>\"");
+    }
+
+    #[test]
+    fn a_password_in_the_wrong_place_is_hidden() {
+        let s = scrub(
+            serde_json::json!({"path": "pg://ann:hunter2@db/x", "user": "hunter2", "host": "swordfish"}),
+        );
+        assert_eq!(s.apply("cannot open pg://ann:hunter2@db/x"), "cannot open <path>");
+        assert_eq!(s.apply("xhunter2x and swordfish@db"), "x<user>x and <host>@db");
+    }
 
     /// Otherwise every command would wait for nothing before it ends.
     #[test]
