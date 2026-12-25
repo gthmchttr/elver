@@ -7,6 +7,7 @@ mod parse;
 mod source;
 
 use elver_files::settings::{Find, Place};
+use elver_files::text::Text;
 use elver_sdk::protocol::{Capabilities, Feature};
 use elver_sdk::{serve, Connector, Result, Sink, Source};
 use serde_json::Value;
@@ -44,7 +45,7 @@ impl Connector for Json {
     }
     fn sink(&self, config: Value) -> Result<Box<dyn Sink>> {
         let place = Place::new(&config, &config::ENDINGS)?;
-        let format = format::Format { shape: config::shape(&config)? };
+        let format = Text(format::Format { shape: config::shape(&config)? });
         Ok(Box::new(elver_files::sink::Files { place, format }))
     }
 }

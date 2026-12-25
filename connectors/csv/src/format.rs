@@ -1,7 +1,7 @@
 //! Writes batches as CSV text that reads back to exactly the same values.
 
 use crate::config::{Write as Settings, ENDINGS};
-use elver_files::sink;
+use elver_files::text;
 use elver_files::write::{Cells, Target};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::Result;
@@ -71,8 +71,7 @@ impl Format {
     }
 }
 
-impl sink::Format for Format {
-    const NAME: &'static str = "CSV";
+impl text::Format for Format {
     const ENDINGS: &'static [&'static str] = &ENDINGS;
     const HEADER: bool = true;
 

@@ -22,6 +22,10 @@ name = "json"
 path = "connectors/json"
 
 [[connector]]
+name = "parquet"
+path = "connectors/parquet"
+
+[[connector]]
 name = "postgres"
 path = "connectors/postgres"
 

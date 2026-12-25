@@ -1,0 +1,39 @@
+# An independent project: it is not part of core/'s workspace, and has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "elver-connector-parquet"
+description = "Reads and writes Parquet files"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+bytes = "1"
+elver-files = { path = "../../core/files" }
+elver-sdk = { path = "../../core/sdk" }
+# The same version as Arrow in the SDK.
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "brotli", "crc", "flate2-zlib-rs", "lz4", "simdutf8", "snap", "zstd"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+
+# The tests move a lot of rows, and these are slow at it without.
+[profile.dev.package.elver-connector-parquet]
+opt-level = 1
+[profile.dev.package.parquet]
+opt-level = 1
+
+[dev-dependencies]
+elver-testkit = { path = "../../core/testkit" }
+tempfile = "3.27.0"
+
+[profile.release]
+# Panics are caught and reported as errors; never switch this to "abort".
+panic = "unwind"
+lto = "thin"
+strip = true

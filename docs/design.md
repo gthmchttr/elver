@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Postgres, SQLite and DuckDB each have a connector that is both source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Postgres, SQLite and DuckDB each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, object storage, Windows.
 
@@ -71,8 +71,8 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 | Sink | Replace | Append | Merge |
 |---|---|---|---|
 | Postgres, DuckDB, SQLite | yes | yes | yes |
-| CSV/JSON directory | yes | yes, as new files | refused |
-| CSV/JSON single file | yes | refused | refused |
+| CSV/JSON/Parquet directory | yes | yes, as new files | refused |
+| CSV/JSON/Parquet single file | yes | refused | refused |
 
 **Known gap:** a row that commits late with an older cursor value can be missed. Merge re-reads a lookback (default 5 minutes). Only a full refresh closes the gap completely.
 
@@ -92,6 +92,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 ## Connector notes
 - **CSV:** many files and globs, gzip and zstd. Resume keeps the list of files already loaded.
 - **CSV:** own tokenizer, because `""` and an empty field must differ. Parallel splitting by quote parity, verified at each boundary.
+- **Parquet:** a connector of its own, so every source can write it without having it built in, and it can be read as well. Writing in a second process costs at most about 0.2 s for each GB in memory. Each lane encodes whole row groups; joining chunks copies them. Reading skips row groups by their statistics.
 - **Postgres (15–19, direct connection):** binary `COPY`. Append is one direct `COPY` in the committing transaction. Replace loads a logged table and swaps it by rename, unless views, grants or foreign keys depend on the target (a rename leaves views reading the old table); then truncate and insert. Merge uses unlogged staging, whose count is checked inside the commit because it is emptied by a server crash.
 - **Postgres change capture:** logical replication with `pgoutput`; the slot advances on acknowledge. Needs `wal_level=logical`.
 - **SQLite:** one writer, one transaction.
@@ -116,7 +117,7 @@ Everything is 0.1.0 and nothing promises compatibility: change whatever is wrong
 ## State of the work
 | Exists | Next |
 |---|---|
-| Protocol, SDK with a shared SQL sink, conformance suite, runner, `elver` command, connectors for CSV, JSON, Postgres (with change capture), SQLite and DuckDB, release workflow | First release |
+| Protocol, SDK with a shared SQL sink, conformance suite, runner, `elver` command, connectors for CSV, JSON, Parquet, Postgres (with change capture), SQLite and DuckDB, release workflow | First release |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.1M CSV → SQLite on a 4-core machine; process overhead under 5%.
 

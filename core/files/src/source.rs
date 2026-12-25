@@ -2,7 +2,8 @@
 
 use crate::cursor::{self, Filter, Key};
 use crate::input::{Compression, Head, Part};
-use crate::list::{list, Entry, Streams};
+use crate::list::Entry;
+use crate::open::{self, Opening, HELD};
 use crate::settings::Find;
 use crate::value::{Bad, Reader, NULL_KEY, UTF8};
 use elver_sdk::arrow::datatypes::SchemaRef;
@@ -11,17 +12,13 @@ use elver_sdk::rows::Column;
 use elver_sdk::{Cancel, LaneWriter, Snapshot, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Smaller pieces are not worth a lane.
 const MIN_PIECE: u64 = 1 << 20;
-/// Files kept open for a view. The rest are opened when their turn comes, and must not have
-/// changed by then. Systems commonly allow 1024 open files.
-const HELD: usize = 500;
 /// Looked at in every file, however many there are.
 const MIN_SAMPLE: u64 = 100;
 
@@ -172,39 +169,11 @@ struct View<F> {
     end: ReadEnd,
 }
 
-/// Where a resumed read continues: the files that are done, and the columns they had.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Done {
-    columns: Vec<Field>,
-    /// Name, size and time of last change.
-    files: Vec<(String, u64, i64)>,
-}
-type Position = BTreeMap<String, Done>;
-
 fn schema_error(why: String) -> Error {
     Error::new(ErrorClass::Schema, why)
 }
 
 impl<F: Format> Files<F> {
-    fn nothing(&self) -> Error {
-        Error::config(format!("no {} files found at {}", F::NAME, self.find.path))
-    }
-
-    fn list(&self) -> Result<Streams> {
-        let streams = list(&self.find, F::ENDINGS)?;
-        if streams.is_empty() {
-            return Err(self.nothing());
-        }
-        let named = self.find.types.one.keys().chain(self.find.key.one.keys());
-        if let Some(name) = named.into_iter().find(|n| !streams.contains_key(*n)) {
-            let known: Vec<_> = streams.keys().take(10).map(String::as_str).collect();
-            let known = known.join(", ");
-            let why = format!("types or key is set for {name:?}, but the streams are {known}");
-            return Err(Error::config(why));
-        }
-        Ok(streams)
-    }
-
     /// Looks at all files of a stream and works out its columns. `known` are columns of earlier
     /// reads, which come first and keep their types.
     fn view(
@@ -320,108 +289,28 @@ impl<F: Format> Files<F> {
             bounds: None,
         })
     }
-
-    /// One attempt at a view. Listing twice, with everything opened in between, proves that all
-    /// files were in this state at one moment.
-    fn attempt(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Option<View<F>>> {
-        let (position, max_rows) = match &spec.mode {
-            ReadMode::Table => (None, None),
-            ReadMode::Resume { position, max_rows } => {
-                let position = match position {
-                    None => Position::new(),
-                    Some(p) => serde_json::from_value(p.clone()).map_err(|_| {
-                        let why = "the saved position was not made by this connector";
-                        Error::new(ErrorClass::PositionLost, why)
-                    })?,
-                };
-                (Some(position), *max_rows)
-            }
-        };
-        // Files that were loaded may have been moved away since, even all of them.
-        let listing = || match &position {
-            Some(p) if !p.is_empty() => list(&self.find, F::ENDINGS),
-            _ => self.list(),
-        };
-        let before = listing()?;
-        let mut held = 0;
-        let mut streams = vec![];
-        for open in &spec.streams {
-            let name = &open.stream.name;
-            let done = position.as_ref().and_then(|p| p.get(name));
-            let mut entries = match (before.get(name), done) {
-                (Some(entries), _) => entries.clone(),
-                (None, Some(_)) => vec![],
-                (None, None) => {
-                    let known: Vec<_> = before.keys().take(10).map(String::as_str).collect();
-                    let known = known.join(", ");
-                    let why = format!("there is no stream {name:?}; there are {known}");
-                    return Err(Error::config(why));
-                }
-            };
-            if let Some(done) = done {
-                entries = new_files(entries, done)?;
-            }
-            let known = done.map_or(&[][..], |d| &d.columns);
-            let only = before.len() == 1;
-            streams.push(self.view(name, entries, known, only, &mut held, cancel)?);
-        }
-        if listing()? != before {
-            return Ok(None);
-        }
-
-        let mut end = ReadEnd::default();
-        if let Some(mut position) = position {
-            let mut left = max_rows.unwrap_or(u64::MAX);
-            for stream in &mut streams {
-                // Whole files only, and always at least one, or it would never get further.
-                let mut take = 0;
-                while take < stream.files.len() && left > 0 {
-                    left = left.saturating_sub(stream.files[take].rows.max(1));
-                    take += 1;
-                }
-                end.more |= take < stream.files.len();
-                stream.files.truncate(take);
-                let done = position.entry(stream.id.name.clone()).or_default();
-                done.columns = stream.schema.fields.clone();
-                let entries = stream.files.iter().map(|f| &f.entry);
-                done.files.extend(entries.map(|e| (e.name.clone(), e.size, e.modified)));
-            }
-            end.position = Some(json!(position));
-        }
-        let (format, cancel) = (self.format.clone(), cancel.clone());
-        Ok(Some(View { format, cancel, streams, end }))
-    }
 }
 
-fn new_files(entries: Vec<Entry>, done: &Done) -> Result<Vec<Entry>> {
-    let loaded: HashMap<&str, (u64, i64)> =
-        done.files.iter().map(|(n, size, time)| (n.as_str(), (*size, *time))).collect();
-    let mut new = vec![];
-    for entry in entries {
-        match loaded.get(entry.name.as_str()) {
-            None => new.push(entry),
-            Some(then) if *then == (entry.size, entry.modified) => {}
-            Some(_) => {
-                let why = format!(
-                    "{} changed after it was loaded, and which of its rows are new cannot be told; \
-                     put new rows in new files, or load everything again",
-                    entry.name
-                );
-                return Err(Error::new(ErrorClass::PositionLost, why));
-            }
-        }
+impl Opening for ViewStream {
+    fn fields(&self) -> &[Field] {
+        &self.schema.fields
     }
-    Ok(new)
+    fn files(&self) -> impl Iterator<Item = (&Entry, u64)> {
+        self.files.iter().map(|f| (&f.entry, f.rows))
+    }
+    fn truncate(&mut self, files: usize) {
+        self.files.truncate(files);
+    }
 }
 
 impl<F: Format> Source for Files<F> {
     fn check(&self, _: &Cancel) -> Result<()> {
-        let streams = self.list()?;
+        let streams = open::streams(&self.find, F::NAME, F::ENDINGS)?;
         streams.values().flatten().take(1).try_for_each(|f| f.open().map(drop))
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
-        let streams = self.list()?;
+        let streams = open::streams(&self.find, F::NAME, F::ENDINGS)?;
         let only = streams.len() == 1;
         let mut out: Vec<StreamInfo> = vec![];
         // An empty folder has no columns, so there is nothing to say about it.
@@ -438,7 +327,7 @@ impl<F: Format> Source for Files<F> {
             });
         }
         if out.is_empty() {
-            return Err(self.nothing());
+            return Err(open::nothing(&self.find, F::NAME));
         }
         let set = self.find.types.all.iter().map(|(c, _)| c);
         let mut set = set.chain(self.find.key.all.iter().map(|(c, ())| c));
@@ -451,21 +340,20 @@ impl<F: Format> Source for Files<F> {
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
-        for _ in 0..10 {
-            let Some(mut view) = self.attempt(spec, cancel)? else {
-                cancel.check()?;
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            };
-            for (i, open) in spec.streams.iter().enumerate() {
-                if let Some(cursor) = &open.cursor {
-                    view.streams[i].bounds = Some(view.find_bounds(i, cursor)?);
-                }
+        let mut held = 0;
+        let (streams, end) = open::open(&self.find, F::NAME, F::ENDINGS, spec, cancel, |stream| {
+            if stream.first {
+                held = 0;
             }
-            return Ok(Box::new(view));
+            self.view(stream.name, stream.entries, stream.known, stream.only, &mut held, cancel)
+        })?;
+        let mut view = View { format: self.format.clone(), cancel: cancel.clone(), streams, end };
+        for (i, open) in spec.streams.iter().enumerate() {
+            if let Some(cursor) = &open.cursor {
+                view.streams[i].bounds = Some(view.find_bounds(i, cursor)?);
+            }
         }
-        let why = "the files keep changing; wait until whatever writes them is done";
-        Err(Error::new(ErrorClass::Transient, why))
+        Ok(Box::new(view))
     }
 }
 
@@ -573,17 +461,7 @@ impl<F: Format> View<F> {
             let cuts = cuts.map_err(|e| e.context(&file.entry.name))?;
             pieces.extend(cuts.into_iter().map(|r| (r.end - r.start, Piece(i, r.start, r.end))));
         }
-        // The largest first, each to whoever has least so far.
-        pieces.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
-        let count = pieces.len().clamp(1, lanes as usize);
-        let mut out = vec![(0u64, vec![]); count];
-        for (size, piece) in pieces {
-            if let Some(least) = out.iter_mut().min_by_key(|(sum, _)| *sum) {
-                least.0 += size;
-                least.1.push(piece);
-            }
-        }
-        Ok(out.into_iter().map(|(_, pieces)| pieces).collect())
+        Ok(open::share(pieces, lanes as usize))
     }
 
     fn column(&self, stream: usize, name: &str) -> Result<usize> {

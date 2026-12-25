@@ -3,7 +3,7 @@
 use crate::config::{Shape, ENDINGS};
 use crate::parse::{special, valid, Kind, Parser};
 use elver_files::input::bad;
-use elver_files::sink;
+use elver_files::text;
 use elver_files::write::{Cells, Target};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::ColumnType;
@@ -91,8 +91,7 @@ fn value(cells: &Cells, ty: &ColumnType, row: usize, out: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-impl sink::Format for Format {
-    const NAME: &'static str = "JSON";
+impl text::Format for Format {
     const ENDINGS: &'static [&'static str] = &ENDINGS;
     const HEADER: bool = false;
 

@@ -22,7 +22,7 @@
 //! folder that swaps places with the old one.
 
 use crate::settings::{uncompressed, Compress, Place};
-use crate::write::{compress, Target as Column};
+use crate::write::Target as Column;
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::*;
@@ -31,53 +31,59 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
-/// Text collected by a lane before it is written.
-const BLOCK: usize = 1 << 20;
 /// Receipts kept. Only the outcome of the latest commits is ever in doubt.
 const RECEIPTS: usize = 20;
 const HOME: &str = ".elver";
 
-/// How rows are written in one format. All of it is text, or can at least be cut anywhere between
-/// two rows, because lanes write blocks of rows in any order.
+/// How files of one format are written.
 pub trait Format: Clone + Send + Sync + 'static {
-    /// For messages, like `CSV`.
-    const NAME: &'static str;
     /// The endings of such files, like `.csv`.
     const ENDINGS: &'static [&'static str];
     /// A file says once which columns all its rows have.
     const HEADER: bool;
+    type Body: Body;
 
     /// The ending of new files in a folder, one of [`ENDINGS`](Self::ENDINGS).
     fn ending(&self) -> &'static str;
 
-    /// Appends what comes before the first row.
-    fn start(&self, names: &[String], out: &mut Vec<u8>);
+    /// Begins the empty file `out`, which all lanes will share.
+    fn begin(&self, out: File, part: Part) -> Result<Self::Body>;
 
-    /// What stands between two rows, apart from what every row ends with.
-    fn between(&self) -> &'static [u8] {
-        b""
-    }
+    /// Writes one file with the rows of all `parts`, in this order. Each part followed the one
+    /// before, and only the last was completed.
+    fn join(&self, parts: &[PathBuf], whole: &mut File) -> Result<()>;
+}
 
-    /// What comes after the last row.
-    fn end(&self) -> &'static [u8] {
-        b""
-    }
+/// What a format has to know about a file before the first row.
+pub struct Part {
+    /// All columns, with those that say what happened to a row if the load has changes.
+    pub fields: Vec<Field>,
+    /// Where the lanes have them.
+    pub columns: Vec<Column>,
+    pub compression: Compress,
+    /// Nothing comes before this in the file it will be joined to, and if something does, whether
+    /// that has rows.
+    pub first: bool,
+    pub rows_before: bool,
+}
 
-    /// Appends all rows of a batch, with [`between`](Self::between) in front of each unless `out`
-    /// is empty. Calls `full` after each row, which may take what is there.
-    fn rows(
-        &self,
-        names: &[String],
-        batch: &RecordBatch,
-        columns: &[Column],
-        out: &mut Vec<u8>,
-        full: impl FnMut(&mut Vec<u8>) -> Result<()>,
-    ) -> Result<()>;
+/// A file while its rows are written.
+pub trait Body: Send + Sync + 'static {
+    type Lane: Lane;
+    fn lane(self: &Arc<Self>) -> Result<Self::Lane>;
+    /// Called when all lanes are finished, and again if the commit is tried again. Returns the size
+    /// that the file must have now. Unless `complete`, another part follows.
+    fn end(&self, complete: bool) -> Result<u64>;
+}
+
+/// The rows of one lane. They need not be in the file before [`finish`](Self::finish).
+pub trait Lane: Send + 'static {
+    fn write(&mut self, batch: &RecordBatch) -> Result<()>;
+    fn finish(&mut self) -> Result<()>;
 }
 
 /// A sink for files of one format.
@@ -113,34 +119,23 @@ struct Pending {
 struct Load {
     mode: WriteMode,
     schema: Schema,
-    names: Arc<Vec<String>>,
-    columns: Arc<Vec<Column>>,
+    /// Of the files, which may have more than the stream.
+    fields: Vec<Field>,
+    columns: Vec<Column>,
     altered: bool,
 }
 
-/// The file one chunk is staged in. All lanes share it, each writing whole blocks of rows.
-struct Stage {
+/// The file one chunk is staged in. All lanes share it.
+struct Stage<B> {
     path: PathBuf,
     file: File,
-    end: Mutex<End>,
+    body: Arc<B>,
     rows: AtomicU64,
     /// A lane gave up, and its rows are somewhere in the file.
     broken: AtomicBool,
-    compression: Compress,
-    /// What stands between two blocks, compressed.
-    between: Vec<u8>,
 }
 
-/// Where the next block goes.
-struct End {
-    at: u64,
-    /// Rows come before it, in this file or in one that it will be joined to.
-    rows: bool,
-    /// The end of the file is written.
-    complete: bool,
-}
-
-struct Locked<F> {
+struct Locked<F: Format> {
     config: Place,
     format: F,
     run_id: String,
@@ -152,7 +147,7 @@ struct Locked<F> {
     state: Mutex<State>,
     pending: Mutex<Option<Pending>>,
     load: Mutex<Option<Load>>,
-    stages: Mutex<HashMap<u32, Arc<Stage>>>,
+    stages: Mutex<HashMap<u32, Arc<Stage<F::Body>>>>,
     _lock: File,
 }
 
@@ -442,7 +437,7 @@ impl<F: Format> Locked<F> {
     }
 
     /// The staging file of a chunk, made for the first lane that needs it.
-    fn chunk(&self, chunk: u32) -> Result<Arc<Stage>> {
+    fn chunk(&self, chunk: u32) -> Result<Arc<Stage<F::Body>>> {
         let mut stages = self.stages.lock().unwrap();
         if let Some(stage) = stages.get(&chunk) {
             return Ok(stage.clone());
@@ -479,26 +474,25 @@ impl<F: Format> Locked<F> {
                 path = folder.join(self.numbered(sequence + 1 + u64::from(chunk)));
             }
         }
-        let compression = self.config.compression;
-        let between = match self.format.between() {
-            b"" => vec![], // which a compressed file would still give a size
-            some => compress(compression, some)?,
+        let part = Part {
+            fields: load.fields.clone(),
+            columns: load.columns.clone(),
+            compression: self.config.compression,
+            first,
+            rows_before: rows,
         };
-        let file = File::create(&path).at(&path)?;
+        // A format may look at what it wrote.
+        let mut how = OpenOptions::new();
+        how.create(true).truncate(true).read(true).write(true);
+        let file = how.open(&path).at(&path)?;
+        let body = file.try_clone().at(&path).and_then(|out| self.format.begin(out, part));
         let stage = Arc::new(Stage {
+            body: Arc::new(body.map_err(|e| e.context(path.display()))?),
             path,
             file,
-            end: Mutex::new(End { at: 0, rows, complete: false }),
             rows: AtomicU64::new(0),
             broken: AtomicBool::new(false),
-            compression,
-            between,
         });
-        if first {
-            let mut out = vec![];
-            self.format.start(&load.names, &mut out);
-            stage.append(&out, false)?;
-        }
         stages.insert(chunk, stage.clone());
         Ok(stage)
     }
@@ -533,7 +527,7 @@ impl<F: Format> Locked<F> {
         Ok(next)
     }
 
-    fn append(&self, load: &Load, stage: &Stage, receipt: CommitReceipt) -> Result<State> {
+    fn append(&self, load: &Load, stage: &Stage<F::Body>, receipt: CommitReceipt) -> Result<State> {
         let mut next = self.state.lock().unwrap().clone();
         let news = next.schema.is_none() || load.altered;
         next.receipts.push(receipt);
@@ -557,7 +551,7 @@ impl<F: Format> Locked<F> {
     fn replace(
         &self,
         load: &Load,
-        stage: &Stage,
+        stage: &Stage<F::Body>,
         receipt: CommitReceipt,
     ) -> Result<(Option<State>, Option<Pending>)> {
         let mut pending = self.pending.lock().unwrap().clone().unwrap_or_default();
@@ -613,11 +607,8 @@ impl<F: Format> Locked<F> {
         }
         let path = stage.join("whole");
         let mut whole = File::create(&path).at(&path)?;
-        for file in files {
-            let file = stage.join(file);
-            let mut from = File::open(&file).at(&file)?;
-            std::io::copy(&mut from, &mut whole).at(&path)?;
-        }
+        let files: Vec<_> = files.iter().map(|f| stage.join(f)).collect();
+        self.format.join(&files, &mut whole).map_err(|e| e.context(path.display()))?;
         whole.sync_all().at(&path)?;
         Ok(path)
     }
@@ -685,23 +676,18 @@ impl<F: Format> Target for Locked<F> {
         }
         let schema = altered(self.state.lock().unwrap().schema.as_ref(), load);
         let find = |name: &str| lane.fields().iter().position(|f| f.name() == name);
-        let mut names: Vec<String> = schema.fields.iter().map(|f| f.name.clone()).collect();
-        let mut columns: Vec<Column> = schema
-            .fields
-            .iter()
-            .map(|f| Column { from: find(&f.name), ty: f.ty.clone() })
-            .collect();
+        let mut fields = schema.fields.clone();
         if load.changes {
-            for (name, ty) in [(DELETED, ColumnType::Bool), (SEQUENCE, ColumnType::Int64)] {
-                names.push(name.into());
-                columns.push(Column { from: find(name), ty });
-            }
+            fields.push(Field::new(DELETED, ColumnType::Bool, false));
+            fields.push(Field::new(SEQUENCE, ColumnType::Int64, false));
         }
+        let columns =
+            fields.iter().map(|f| Column { from: find(&f.name), ty: f.ty.clone() }).collect();
         *self.load.lock().unwrap() = Some(Load {
             mode: load.mode,
             schema,
-            names: Arc::new(names),
-            columns: Arc::new(columns),
+            fields,
+            columns,
             altered: !load.alter.is_empty(),
         });
         Ok(())
@@ -709,11 +695,8 @@ impl<F: Format> Target for Locked<F> {
 
     fn writer(&self, slot: Slot, _: &Cancel) -> Result<Box<dyn StageWriter>> {
         let stage = self.chunk(slot.chunk)?;
-        let load = self.load.lock().unwrap();
-        let load = load.as_ref().ok_or_else(|| Error::fatal("write before prepare"))?;
-        let (names, columns) = (load.names.clone(), load.columns.clone());
-        let (format, text) = (self.format.clone(), Vec::with_capacity(BLOCK + BLOCK / 4));
-        Ok(Box::new(Lane { stage, format, names, columns, text, rows: 0, finished: false }))
+        let lane = stage.body.lane().map_err(|e| e.context(stage.path.display()))?;
+        Ok(Box::new(Writer { stage, lane, rows: 0, finished: false }))
     }
 
     fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
@@ -729,11 +712,7 @@ impl<F: Format> Target for Locked<F> {
             return refuse(format!("{} rows expected, {rows} staged", receipt.rows));
         }
         let ends = spec.last || !self.config.one_file;
-        // A commit that failed may be tried again.
-        if ends && !std::mem::replace(&mut stage.end.lock().unwrap().complete, true) {
-            stage.append(self.format.end(), false)?;
-        }
-        let end = stage.end.lock().unwrap().at;
+        let end = stage.body.end(ends).map_err(|e| e.context(stage.path.display()))?;
         stage.file.sync_all().at(&stage.path)?;
         if stage.file.metadata().at(&stage.path)?.len() != end {
             return refuse("the staged file does not have the size that was written".into());
@@ -762,67 +741,29 @@ impl<F: Format> Target for Locked<F> {
     }
 }
 
-impl Stage {
-    /// Whole rows only, or what comes before or after all rows. Lanes may do this at the same
-    /// time: each gets its own place in the file.
-    fn append(&self, text: &[u8], rows: bool) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let packed;
-        let bytes = match self.compression {
-            Compress::None => text,
-            how => {
-                packed = compress(how, text)?;
-                &packed
-            }
-        };
-        let (at, between) = {
-            let mut end = self.end.lock().unwrap();
-            let between: &[u8] = if rows && end.rows { &self.between } else { b"" };
-            let at = end.at;
-            end.at += (between.len() + bytes.len()) as u64;
-            end.rows |= rows;
-            (at, between)
-        };
-        self.file.write_all_at(between, at).at(&self.path)?;
-        self.file.write_all_at(bytes, at + between.len() as u64).at(&self.path)
-    }
-}
-
-struct Lane<F> {
-    stage: Arc<Stage>,
-    format: F,
-    names: Arc<Vec<String>>,
-    columns: Arc<Vec<Column>>,
-    text: Vec<u8>,
+struct Writer<B: Body> {
+    stage: Arc<Stage<B>>,
+    lane: B::Lane,
     rows: u64,
     finished: bool,
 }
 
-impl<F: Format> StageWriter for Lane<F> {
+impl<B: Body> StageWriter for Writer<B> {
     fn write(&mut self, batch: RecordBatch) -> Result<()> {
-        let stage = &self.stage;
-        self.format.rows(&self.names, &batch, &self.columns, &mut self.text, |text| {
-            if text.len() >= BLOCK {
-                stage.append(text, true)?;
-                text.clear();
-            }
-            Ok(())
-        })?;
+        self.lane.write(&batch).map_err(|e| e.context(self.stage.path.display()))?;
         self.rows += batch.num_rows() as u64;
         Ok(())
     }
 
     fn finish(mut self: Box<Self>) -> Result<u64> {
-        self.stage.append(&self.text, true)?;
+        self.lane.finish().map_err(|e| e.context(self.stage.path.display()))?;
         self.stage.rows.fetch_add(self.rows, SeqCst);
         self.finished = true;
         Ok(self.rows)
     }
 }
 
-impl<F> Drop for Lane<F> {
+impl<B: Body> Drop for Writer<B> {
     fn drop(&mut self) {
         if !self.finished {
             self.stage.broken.store(true, SeqCst);

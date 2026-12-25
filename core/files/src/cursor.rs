@@ -128,6 +128,21 @@ impl<'a> Filter<'a> {
         Ok(Self { column, reader, lower, upper, nulls: window.include_nulls })
     }
 
+    /// Can a row be inside whose cursor is not null and lies between these two?
+    pub fn reaches(&self, min: Key, max: Key) -> bool {
+        let beyond = |edge: &Option<(Key, bool)>, near: Key, side: Ordering| {
+            edge.as_ref().is_some_and(|(edge, inclusive)| match near.compare(edge) {
+                Some(Ordering::Equal) => !inclusive,
+                order => order == Some(side),
+            })
+        };
+        !beyond(&self.lower, max, Ordering::Less) && !beyond(&self.upper, min, Ordering::Greater)
+    }
+
+    pub fn keeps_nulls(&self) -> bool {
+        self.nulls
+    }
+
     /// `key` is what the row has in the cursor column, `None` for null.
     pub fn keeps(&self, key: Option<Key>) -> bool {
         let Some(key) = key else { return self.nulls };

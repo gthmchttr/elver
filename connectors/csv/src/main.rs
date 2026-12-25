@@ -9,6 +9,7 @@ mod token;
 mod value;
 
 use elver_files::settings::{Find, Place};
+use elver_files::text::Text;
 use elver_sdk::protocol::{Capabilities, Feature};
 use elver_sdk::{serve, Connector, Result, Sink, Source};
 use serde_json::Value;
@@ -46,7 +47,7 @@ impl Connector for Csv {
     }
     fn sink(&self, config: Value) -> Result<Box<dyn Sink>> {
         let place = Place::new(&config, &config::ENDINGS)?;
-        let format = format::Format::new(&config::Write::new(&config)?);
+        let format = Text(format::Format::new(&config::Write::new(&config)?));
         Ok(Box::new(elver_files::sink::Files { place, format }))
     }
 }

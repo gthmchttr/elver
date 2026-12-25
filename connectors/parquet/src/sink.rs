@@ -1,0 +1,215 @@
+//! Writing. Each lane encodes whole row groups by itself, and all lanes put theirs into one file.
+
+use crate::config::ENDINGS;
+use crate::failed;
+use elver_files::sink::{self, Part};
+use elver_files::write::Target;
+use elver_sdk::arrow::array::{new_null_array, ArrayRef};
+use elver_sdk::arrow::compute::{cast_with_options, CastOptions};
+use elver_sdk::arrow::datatypes::{DataType, Schema as ArrowSchema, SchemaRef};
+use elver_sdk::arrow::record_batch::RecordBatch;
+use elver_sdk::convert::to_arrow;
+use elver_sdk::protocol::Schema;
+use elver_sdk::{Error, Result};
+use parquet::arrow::arrow_writer::{
+    compute_leaves, ArrowColumnWriter, ArrowRowGroupWriterFactory, ArrowWriter,
+};
+use parquet::basic::Compression;
+use parquet::column::writer::ColumnCloseResult;
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+use parquet::file::properties::WriterProperties;
+use parquet::file::writer::SerializedFileWriter;
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// A lane holds an encoded row group in memory until it is complete.
+const GROUP_BYTES: usize = 128 << 20;
+const PROGRAM: &str = concat!("elver-connector-parquet ", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Clone)]
+pub struct Format {
+    pub compression: Compression,
+    pub row_group_rows: usize,
+}
+
+/// The types as Arrow has them. The library makes a JSON column of one that says so completely.
+fn arrow(fields: Vec<elver_sdk::protocol::Field>) -> SchemaRef {
+    let schema = to_arrow(&Schema { fields });
+    let fields = schema.fields().iter().map(|f| {
+        let mut metadata = f.metadata().clone();
+        if f.extension_type_name() == Some("arrow.json") {
+            metadata.insert("ARROW:extension:metadata", String::new());
+        }
+        f.as_ref().clone().with_metadata(metadata)
+    });
+    Arc::new(ArrowSchema::new(fields.collect::<Vec<_>>()))
+}
+
+impl sink::Format for Format {
+    const ENDINGS: &'static [&'static str] = &ENDINGS;
+    const HEADER: bool = true;
+    type Body = Body;
+
+    fn ending(&self) -> &'static str {
+        ".parquet"
+    }
+
+    fn begin(&self, out: File, part: Part) -> Result<Body> {
+        let schema = arrow(part.fields);
+        let properties = WriterProperties::builder()
+            .set_compression(self.compression)
+            .set_created_by(PROGRAM.into())
+            .build();
+        let writer = ArrowWriter::try_new(out, schema.clone(), Some(properties)).map_err(failed)?;
+        let (file, groups) = writer.into_serialized_writer().map_err(failed)?;
+        let file = Mutex::new((file, false));
+        Ok(Body { schema, columns: part.columns, limit: self.row_group_rows, groups, file })
+    }
+
+    /// Copies the row groups as they are.
+    fn join(&self, parts: &[PathBuf], whole: &mut File) -> Result<()> {
+        let mut out = None;
+        for path in parts {
+            let at = |e: Error| e.context(path.display());
+            let part = File::open(path).map_err(|e| at(e.into()))?;
+            let metadata = ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Optional)
+                .parse_and_finish(&part)
+                .map_err(|e| at(failed(e)))?;
+            let file = metadata.file_metadata();
+            let out = match &mut out {
+                Some(out) => out,
+                none => {
+                    let properties = WriterProperties::builder()
+                        .set_created_by(PROGRAM.into())
+                        .set_key_value_metadata(file.key_value_metadata().cloned())
+                        .build();
+                    let schema = file.schema_descr().root_schema_ptr();
+                    let to = whole.try_clone()?;
+                    let new = SerializedFileWriter::new(to, schema, Arc::new(properties));
+                    none.insert(new.map_err(failed)?)
+                }
+            };
+            for (i, group) in metadata.row_groups().iter().enumerate() {
+                let mut to = out.next_row_group().map_err(failed)?;
+                for (c, column) in group.columns().iter().enumerate() {
+                    let index = metadata.page_index();
+                    let close = ColumnCloseResult {
+                        bytes_written: column.compressed_size() as u64,
+                        rows_written: group.num_rows() as u64,
+                        metadata: column.clone(),
+                        bloom_filter: None,
+                        column_index: index.and_then(|p| p.column_index(i, c)).cloned(),
+                        offset_index: index.and_then(|p| p.offset_index(i, c)).cloned(),
+                    };
+                    to.append_column(&part, close).map_err(|e| at(failed(e)))?;
+                }
+                to.close().map_err(failed)?;
+            }
+        }
+        if let Some(out) = out {
+            out.close().map_err(failed)?;
+        }
+        Ok(())
+    }
+}
+
+pub struct Body {
+    schema: SchemaRef,
+    columns: Vec<Target>,
+    limit: usize,
+    groups: ArrowRowGroupWriterFactory,
+    /// And whether its end is written.
+    file: Mutex<(SerializedFileWriter<File>, bool)>,
+}
+
+impl sink::Body for Body {
+    type Lane = Lane;
+
+    fn lane(self: &Arc<Self>) -> Result<Lane> {
+        Ok(Lane { body: self.clone(), group: vec![], rows: 0 })
+    }
+
+    /// Every part is a complete file, or it could not be read to join it.
+    fn end(&self, _: bool) -> Result<u64> {
+        let mut file = self.file.lock().unwrap();
+        if !file.1 {
+            file.0.finish().map_err(failed)?;
+            file.1 = true;
+        }
+        Ok(file.0.bytes_written() as u64)
+    }
+}
+
+pub struct Lane {
+    body: Arc<Body>,
+    /// The writers of the current row group, if it has rows.
+    group: Vec<ArrowColumnWriter>,
+    rows: usize,
+}
+
+impl Lane {
+    fn flush(&mut self) -> Result<()> {
+        if self.rows == 0 {
+            return Ok(());
+        }
+        self.rows = 0;
+        let columns = std::mem::take(&mut self.group);
+        let columns: Vec<_> =
+            columns.into_iter().map(|c| c.close()).collect::<Result<_, _>>().map_err(failed)?;
+        let mut file = self.body.file.lock().unwrap();
+        let mut group = file.0.next_row_group().map_err(failed)?;
+        for column in columns {
+            column.append_to_row_group(&mut group).map_err(failed)?;
+        }
+        group.close().map_err(failed)?;
+        Ok(())
+    }
+}
+
+/// A column as the file has it, which may be wider than what arrives, or not arrive at all.
+fn fill(target: &Target, to: &DataType, batch: &RecordBatch) -> Result<ArrayRef> {
+    let Some(i) = target.from else { return Ok(new_null_array(to, batch.num_rows())) };
+    let column = batch.column(i);
+    if column.data_type() == to {
+        return Ok(column.clone());
+    }
+    let options = CastOptions { safe: false, ..CastOptions::default() };
+    cast_with_options(column, to, &options).map_err(|e| Error::fatal(e.to_string()))
+}
+
+impl sink::Lane for Lane {
+    fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        let body = self.body.clone();
+        let fields = body.schema.fields();
+        let columns = body.columns.iter().zip(fields);
+        let columns: Vec<_> =
+            columns.map(|(c, f)| fill(c, f.data_type(), batch)).collect::<Result<_>>()?;
+        let mut at = 0;
+        while at < batch.num_rows() {
+            if self.rows == 0 {
+                self.group = body.groups.create_column_writers(0).map_err(failed)?;
+            }
+            let rows = (batch.num_rows() - at).min(body.limit - self.rows);
+            let mut writers = self.group.iter_mut();
+            for (column, field) in columns.iter().zip(fields) {
+                for leaf in compute_leaves(field, &column.slice(at, rows)).map_err(failed)? {
+                    let writer = writers.next().ok_or_else(|| Error::fatal("lost a column"))?;
+                    writer.write(&leaf).map_err(failed)?;
+                }
+            }
+            at += rows;
+            self.rows += rows;
+            let bytes: usize = self.group.iter().map(|c| c.get_estimated_total_bytes()).sum();
+            if self.rows >= body.limit || bytes >= GROUP_BYTES {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.flush()
+    }
+}

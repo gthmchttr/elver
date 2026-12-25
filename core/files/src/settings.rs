@@ -33,6 +33,7 @@ struct RawFind {
     types: Option<Value>,
     #[serde(default = "yes")]
     infer_types: bool,
+    #[serde(default)]
     sample_rows: i64,
     key: Option<Value>,
 }

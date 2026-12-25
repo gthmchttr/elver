@@ -17,7 +17,7 @@ done
 
 printf 'id,total\n1,9.50\n2,20.00\n' >"$work/orders.csv"
 from="csv: { path: orders.csv }"
-for to in "duckdb: { path: orders.duckdb }" "sqlite: { path: orders.sqlite }" "json: { path: orders.json }"; do
+for to in "duckdb: { path: orders.duckdb }" "sqlite: { path: orders.sqlite }" "json: { path: orders.json }" "parquet: { path: orders.parquet }"; do
     printf 'from: { %s }\nto: { %s }\nstreams: [orders]\n' "$from" "$to" >"$work/${to%%:*}.yaml"
     elver run "${to%%:*}.yaml"
 done
