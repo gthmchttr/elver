@@ -4,7 +4,7 @@ resolver = "2"
 members = ["protocol", "sdk", "files", "testkit", "config", "runner", "cli"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"

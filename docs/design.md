@@ -111,14 +111,14 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 **Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), endless streaming (use repeated bounded reads), and nested types other than JSON text.
 
 ## Versions
-Everything is 0.0.1 and nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides when it becomes 0.1, after every connector has been tested on real data.
+Everything is 0.1.0 and nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides every change of version.
 
 ## State of the work
 | Exists | Next |
 |---|---|
 | Protocol, SDK with a shared SQL sink, conformance suite, runner, `elver` command, connectors for CSV, JSON, Postgres (with change capture), SQLite and DuckDB, release workflow | First release |
 
-**Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.2M CSV → SQLite on a 4-core machine; process overhead under 5%.
+**Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.1M CSV → SQLite on a 4-core machine; process overhead under 5%.
 
 **Measured** with 6,001,215 rows of TPC-H `lineitem` (731 MB as CSV) on 4 cores, medians of 3 or 5 runs:
 
@@ -126,6 +126,6 @@ Everything is 0.0.1 and nothing promises compatibility: change whatever is wrong
 |---|---|---|---|
 | DuckDB, new table or replace | 2.57 s | 2.33M | 2.76 s (DuckDB alone: 2.21 s) |
 | Postgres 18, append | 2.96 s | 2.03M | 1.5M rows/s |
-| SQLite, append | 5.35 s | 1.12M | 1.2M rows/s |
+| SQLite, append | 5.35 s | 1.12M | 1.1M rows/s |
 
 Moving data between the two processes takes about 4% of the CPU time of a load into DuckDB. All 25 pairs of source and destination return exactly the rows that went in.

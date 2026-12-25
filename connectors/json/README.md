@@ -33,7 +33,6 @@ pipeline file, a stream name containing a dot needs double quotes: `'"report.202
 | `stream` | | load everything as one stream with this name |
 | `records` | | the keys that lead to the list of records, like `data.items` |
 | `types` | | column types, see below |
-| `infer_types` | `true` | work out the types that are not set; if `false` they are text |
 | `sample_rows` | `10000` | rows of each stream looked at for that; `0` for all |
 | `key` | | the columns that identify a row, needed to merge into a destination |
 

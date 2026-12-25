@@ -2,7 +2,7 @@
 
 A fast, reliable tool for loading data from A to B. No server, no scheduler, no containers.
 
-**Status:** early, version 0.0.1. It loads CSV and JSON files, and DuckDB, Postgres and SQLite databases, in any direction. From Postgres it can also follow changes.
+**Status:** early, version 0.1.0. It loads CSV and JSON files, and DuckDB, Postgres and SQLite databases, in any direction. From Postgres it can also follow changes.
 
 ```yaml
 # orders.yaml

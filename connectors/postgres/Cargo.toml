@@ -4,7 +4,7 @@
 [package]
 name = "elver-connector-postgres"
 description = "Elver source and sink for PostgreSQL 15 to 19"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"

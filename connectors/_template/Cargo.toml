@@ -4,7 +4,7 @@
 [package]
 name = "elver-connector-example"
 description = "TODO: one line on the system this connector talks to"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"

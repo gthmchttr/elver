@@ -543,7 +543,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "elver-connector-postgres"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "elver-sdk",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "elver-protocol"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "elver-sdk"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow",
  "elver-protocol",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "elver-testkit"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "elver-protocol",
  "elver-sdk",

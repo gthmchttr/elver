@@ -4,7 +4,7 @@
 [package]
 name = "elver-connector-json"
 description = "Reads and writes JSON files: an object on each line, or one list of objects"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"

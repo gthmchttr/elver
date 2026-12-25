@@ -4,7 +4,7 @@
 [package]
 name = "elver-connector-csv"
 description = "Reads and writes CSV files, plain or compressed, alone or in folders"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"

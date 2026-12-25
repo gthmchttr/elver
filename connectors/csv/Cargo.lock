@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "elver-connector-csv"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "csv",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "elver-files"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "elver-sdk",
  "flate2",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "elver-protocol"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "elver-sdk"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow",
  "elver-protocol",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "elver-testkit"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "elver-protocol",
  "elver-sdk",

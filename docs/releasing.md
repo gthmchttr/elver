@@ -3,7 +3,7 @@
 ## Making a release
 1. Every `Cargo.toml` must already have the version. Only the project owner changes versions.
 2. Wait until **CI** and **Connectors** have passed on `main` for the commit to release.
-3. `git tag v0.0.1 <commit> && git push origin v0.0.1`
+3. `git tag v0.1.0 <commit> && git push origin v0.1.0`
 4. The **Release** workflow tests every connector, builds, and creates a **draft** release.
 5. Read the draft, then publish it. Until then nobody can download it, and `install.sh` still sees
    the previous release.
@@ -37,7 +37,7 @@ asks for anything newer.
 ```sh
 curl -fsSLO https://github.com/gthmchttr/elver/releases/latest/download/install.sh
 sh install.sh csv sqlite          # elver and two connectors into ~/.local/bin
-sh install.sh --dir DIR --version 0.0.1 duckdb
+sh install.sh --dir DIR --version 0.1.0 duckdb
 ```
 `ELVER_BASE_URL` names a mirror laid out like the releases page.
 
