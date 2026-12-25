@@ -236,6 +236,21 @@ fn columns(ctx: &Ctx) -> CheckResult {
     let got = fold(&chosen, &[], arrange(&chosen, &plan, parts)?)?;
     drive::finish(&source)?;
     same(&rows, &got, &chosen.schema, "three selected columns")?;
+    if ctx.has(ReadTable) {
+        // Without the key, which then says nothing about the rows.
+        let (table, rows) = seed(ctx, &pairs("keyless"), &many(0..20, "k"))?;
+        let source = Conn::source(ctx)?;
+        drive::open(&source, &[&table], None, ReadMode::Table)?;
+        let columns = Some(vec!["v".into()]);
+        let plan = drive::plan(&source, 0, ReadSpec { columns, ..read_spec(1) })?;
+        ensure!(plan.key.is_empty(), "a key of columns that were not selected: {:?}", plan.key);
+        let (parts, _) = drive::read_partitions(&source, 0, &plan)?;
+        let mut got = parts.concat();
+        got.sort();
+        let mut expected: Vec<Row> = rows.into_iter().map(|r| vec![r[1].clone()]).collect();
+        expected.sort();
+        ensure!(got == expected, "reading only a column that is not the key gave other rows");
+    }
     Ok(Done::Checked)
 }
 

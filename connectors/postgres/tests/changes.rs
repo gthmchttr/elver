@@ -4,6 +4,7 @@ mod support;
 
 use elver_sdk::protocol::{client::Client, *};
 use elver_testkit::data::{Cell, Row};
+use elver_testkit::errors::kept;
 use elver_testkit::Load;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -134,9 +135,9 @@ fn every_type_looks_the_same_as_in_the_first_copy() {
     copy.check("changes");
     // Bad values are bad here too.
     db.run("UPDATE t SET o = 'infinity' WHERE c = 1");
-    assert_eq!(copy.read(None).unwrap_err().class, ErrorClass::BadData);
+    assert_eq!(copy.read(None).unwrap_err().class, ErrorClass::BadRows);
     db.run("UPDATE t SET o = NULL, w = '[0:1]={1,2}' WHERE c = 1");
-    assert_eq!(copy.read(None).unwrap_err().class, ErrorClass::BadData);
+    assert_eq!(copy.read(None).unwrap_err().class, ErrorClass::BadRows);
 }
 
 const LARGE: &str = "(SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 400))";
@@ -798,4 +799,28 @@ fn a_pipeline_killed_at_random_ends_with_the_same_tables() {
     // One slot remains, and none of the runs that died before their first commit.
     let left = slots(&from);
     assert!(left.iter().filter(|s| !s.ends_with("_new")).count() == 1, "{left:?}");
+}
+
+#[test]
+fn rejected_changes_are_kept_with_the_new_row() {
+    let db = Database::new();
+    db.run(
+        "CREATE TABLE t (id int PRIMARY KEY, d date, ok bool, s text); \
+         INSERT INTO t VALUES (1, NULL, true, 'old')",
+    );
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    db.run("UPDATE t SET d = 'infinity', s = 'new' WHERE id = 1; INSERT INTO t VALUES (2)");
+    let source = connector(Role::Source, &copy.config);
+    let mode = ReadMode::Resume { position: copy.position.clone(), max_rows: None };
+    open(&source, &["t"], None, mode).unwrap();
+    let spec = ReadSpec { max_rejected: 9, keep_rejected: true, ..spec(1) };
+    let plan = plan(&source, 0, spec).unwrap();
+    let (rows, rejected) = read(&source, 0, &plan).unwrap();
+    assert_eq!((rows.len(), rejected.count), (1, 1));
+    let kept = kept(&source, Lanes::new().path()).unwrap();
+    assert_eq!(kept[0].column.as_deref(), Some("d"));
+    assert_eq!(kept[0].source.as_deref(), Some("public.t"));
+    let raw = r#"{"id":1,"d":"infinity","ok":true,"s":"new"}"#;
+    assert_eq!(kept[0].raw.as_deref(), Some(raw));
 }

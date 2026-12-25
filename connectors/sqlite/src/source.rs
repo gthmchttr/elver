@@ -9,9 +9,10 @@ use elver_sdk::protocol::{
     Bound, ColumnType as T, CursorBounds, CursorValue, Field, OpenSpec, Partition, ReadMode,
     ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
 };
+use elver_sdk::reject::json_object;
 use elver_sdk::rows::Column as Builder;
 use elver_sdk::sql::quote;
-use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Result, Snapshot, Source};
+use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source};
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -782,19 +783,49 @@ fn read(
                 break;
             }
         }
-        match wrong {
-            None => rows.end_row()?,
-            Some((found, column)) => rows.reject_row(format!(
-                "{}: column {:?} holds a value of SQLite type {found} that is not a valid {:?}; \
-                 the `types` setting can give the column another type",
-                quote(&relation.name),
-                column.name,
-                column.ty
-            ))?,
+        let reject = match wrong {
+            Some((found, column)) => Some(
+                Reject::new(format!(
+                    "a value of SQLite type {found} that is not a valid {:?}; the `types` setting \
+                     can give the column another type",
+                    column.ty
+                ))
+                .column(&column.name),
+            ),
+            None => rows.missing().map(|i| Reject::missing(&columns[i].0.name)),
+        };
+        let Some(mut reject) = reject else {
+            rows.end_row()?;
+            continue;
+        };
+        if rows.keeps_rejected() {
+            let mut fields = vec![];
+            for (i, (column, ..)) in columns.iter().enumerate() {
+                let value = row.get_ref(i).map_err(db::failed)?;
+                fields.push((column.name.as_str(), shown(value)));
+            }
+            let bytes = json_object(fields).into();
+            reject = reject.raw(Raw { format: "json", bytes, header: None });
         }
+        rows.reject_row(reject.of(&relation.name))?;
     }
     cancel.check()?;
     rows.finish()
+}
+
+/// A value of a rejected row. Those that are not text are written as in SQL.
+fn shown(value: ValueRef) -> Value {
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(v) => v.into(),
+        ValueRef::Real(v) => v.to_string().into(),
+        ValueRef::Text(v) => match std::str::from_utf8(v) {
+            Ok(text) => text.into(),
+            Err(_) => format!("CAST(x'{}' AS TEXT)", hex(v)).into(),
+        },
+        ValueRef::Blob(v) => format!("x'{}'", hex(v)).into(),
+    }
 }
 
 /// Adds one value, or returns `false` if it is not of the column's type. Nothing is ever changed to

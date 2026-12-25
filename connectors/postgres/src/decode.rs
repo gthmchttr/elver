@@ -12,7 +12,7 @@ pub const EPOCH_DAYS: i32 = 10_957;
 pub const EPOCH_MICROS: i64 = EPOCH_DAYS as i64 * 86_400_000_000;
 pub const DAY_MICROS: i64 = 86_400_000_000;
 
-/// Why a value cannot leave Postgres, or a failure that ends the read.
+/// What a value is that cannot leave Postgres, or a failure that ends the read.
 pub enum Bad {
     Value(&'static str),
     Read(Error),
@@ -26,14 +26,14 @@ impl From<Error> for Bad {
 
 pub type Decoded = Result<(), Bad>;
 
-pub const INFINITE_DATE: Bad = Bad::Value("is an infinite date");
-pub const INFINITE_TIMESTAMP: Bad = Bad::Value("is an infinite timestamp");
-pub const LATE_DATE: Bad = Bad::Value("is a date later than Elver can carry");
-pub const LATE_TIMESTAMP: Bad = Bad::Value("is a timestamp later than Elver can carry");
-pub const MIDNIGHT: Bad = Bad::Value("is the time 24:00:00, which most systems lack");
-pub const NOT_FINITE: Bad = Bad::Value("is NaN or infinite, which decimals elsewhere cannot be");
-pub const NOT_UTF8: Bad = Bad::Value("is not valid UTF-8 text");
-pub const ODD_ARRAY: Bad = Bad::Value("is an array whose indexes do not start at one");
+pub const INFINITE_DATE: Bad = Bad::Value("an infinite date");
+pub const INFINITE_TIMESTAMP: Bad = Bad::Value("an infinite timestamp");
+pub const LATE_DATE: Bad = Bad::Value("a date later than Elver can carry");
+pub const LATE_TIMESTAMP: Bad = Bad::Value("a timestamp later than Elver can carry");
+pub const MIDNIGHT: Bad = Bad::Value("the time 24:00:00, which most systems lack");
+pub const NOT_FINITE: Bad = Bad::Value("NaN or infinite, which decimals elsewhere cannot be");
+pub const NOT_UTF8: Bad = Bad::Value("not valid UTF-8 text");
+pub const ODD_ARRAY: Bad = Bad::Value("an array whose indexes do not start at one");
 
 /// How to read one column.
 #[derive(Debug, Clone, Copy)]

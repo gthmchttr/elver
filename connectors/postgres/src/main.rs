@@ -6,6 +6,7 @@ mod changes;
 mod decode;
 mod encode;
 mod numeric;
+mod raw;
 mod settings;
 mod sink;
 mod source;

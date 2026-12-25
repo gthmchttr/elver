@@ -2,6 +2,7 @@
 
 use elver_sdk::protocol::{client::Client, ColumnType as T, *};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::errors::{kept, Outside};
 use elver_testkit::peer::{Capture, Feed};
 use elver_testkit::{lock, Load};
 use rusqlite::Connection;
@@ -86,7 +87,14 @@ fn open(source: &Client, name: &str, cursor: Option<&str>) -> Result<Vec<Option<
 }
 
 fn spec(partitions: u32) -> ReadSpec {
-    ReadSpec { columns: None, window: None, target_partitions: partitions, max_rejected: 0, required: vec![], keep_rejected: false }
+    ReadSpec {
+        columns: None,
+        window: None,
+        target_partitions: partitions,
+        max_rejected: 0,
+        required: vec![],
+        keep_rejected: false,
+    }
 }
 
 fn plan(source: &Client, spec: ReadSpec) -> Result<StreamPlan> {
@@ -171,7 +179,8 @@ fn put(files: &Files, path: &Path, table: &TableDef, mode: WriteMode, rows: &[Ro
         key: table.key.clone(),
         changes: false,
         alter,
-        dedup_cursor: None, errors: false
+        dedup_cursor: None,
+        errors: false,
     };
     sink.call(Request::Prepare { streams: vec![load] })?;
     let lane = files.lane();
@@ -405,7 +414,7 @@ fn a_value_that_is_not_of_its_columns_type_is_a_bad_row_never_a_changed_one() {
         let source = connector(Role::Source, &files.db(&format!("{i}.db"), &sql));
         open(&source, "t", None).unwrap();
         let failed = read(&files, &source, &plan(&source, spec(1)).unwrap()).unwrap_err();
-        assert_eq!(failed.class, ErrorClass::BadData, "{ty} {value}: {failed}");
+        assert_eq!(failed.class, ErrorClass::BadRows, "{ty} {value}: {failed}");
         open(&source, "t", None).unwrap();
         let allowed = ReadSpec { max_rejected: 1, ..spec(1) };
         let (rows, rejected) = read(&files, &source, &plan(&source, allowed).unwrap()).unwrap();
@@ -774,7 +783,8 @@ fn a_file_can_be_both_source_and_destination() {
             key: vec![],
             changes: false,
             alter: vec![],
-            dedup_cursor: None, errors: false
+            dedup_cursor: None,
+            errors: false,
         };
         sink.call(Request::Prepare { streams: vec![load] }).unwrap();
         let lane = files.lane();
@@ -830,5 +840,70 @@ fn settings_and_missing_files_are_named() {
     for role in [Role::Source, Role::Sink] {
         let e = connector(role, &text).call(Request::Check).unwrap_err();
         assert_eq!(e.class, ErrorClass::Config, "{e}");
+    }
+}
+
+#[test]
+fn rejected_rows_are_kept_as_they_are_in_the_file() {
+    let files = Files::new();
+    let path = files.db(
+        "s.db",
+        "CREATE TABLE t (id INTEGER, n INTEGER, r REAL, b BLOB, s TEXT, v INTEGER);
+         INSERT INTO t VALUES (1, 'a \"b\"', 0.5, x'ff00', CAST(x'61ff' AS TEXT), 1),
+                              (2, NULL, NULL, NULL, NULL, NULL), (3, 3, 3.0, x'', 's', 3)",
+    );
+    let source = connector(Role::Source, &path);
+    open(&source, "t", None).unwrap();
+    let spec =
+        ReadSpec { max_rejected: 9, required: vec!["v".into()], keep_rejected: true, ..spec(1) };
+    let plan = plan(&source, spec).unwrap();
+    let (rows, rejected) = read(&files, &source, &plan).unwrap();
+    assert_eq!((rows.len(), rejected), (1, 2));
+    let kept = kept(&source, files.dir.path()).unwrap();
+    let raw: Vec<_> = kept.iter().map(|k| k.raw.as_deref().unwrap()).collect();
+    let first =
+        r#"{"id":1,"n":"a \"b\"","r":"0.5","b":"x'ff00'","s":"CAST(x'61ff' AS TEXT)","v":1}"#;
+    let second = r#"{"id":2,"n":null,"r":null,"b":null,"s":null,"v":null}"#;
+    assert_eq!(raw, [first, second]);
+    let columns: Vec<_> = kept.iter().map(|k| k.column.as_deref().unwrap()).collect();
+    assert_eq!(columns, ["n", "v"]);
+    assert!(kept.iter().all(|k| k.source.as_deref() == Some("t")), "{kept:?}");
+    assert!(!kept[0].reason.contains("a \"b"), "{kept:?}");
+}
+
+fn outside(check: impl Fn(&Outside)) {
+    let files = Files::new();
+    let path = files.db("to.db", "");
+    check(&Outside {
+        sink: &|| connector(Role::Sink, &path),
+        run: &|sql| Connection::open(&path).unwrap().execute_batch(sql).is_ok(),
+        number: &|sql| query(&path, sql)[0].parse().unwrap(),
+        lanes: files.dir.path(),
+    });
+}
+
+#[test]
+fn bad_rows_commit_with_the_data() {
+    outside(|db| db.check_errors_commit_with_the_data());
+}
+
+#[test]
+fn constraints_of_the_user_stay() {
+    outside(|db| db.check_constraints_stay());
+}
+
+#[test]
+fn a_refused_row_is_not_shown() {
+    let files = Files::new();
+    let path = files.db(
+        "to.db",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT CHECK (v <> 'secret'));
+         INSERT INTO t VALUES (70707, 'old')",
+    );
+    let t = table("t", &[("id", T::Int64), ("v", T::Text)], &["id"]);
+    for (id, v, says) in [(70707, "v", "t.id"), (1, "secret", "CHECK")] {
+        let row = vec![Cell::Int(id), Cell::text(v)];
+        let e = put(&files, &path, &t, WriteMode::Append, &[row]).unwrap_err();
+        assert!(e.message.contains(says) && !e.message.contains("707"), "{e}");
     }
 }

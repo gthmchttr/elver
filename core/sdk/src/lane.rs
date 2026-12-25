@@ -33,7 +33,6 @@ pub struct LaneWriter<W: Write = UnixStream> {
     rows: u64,
     rejected: Rejected,
     max_rejected: u64,
-    /// Columns that need a value although the source may not have one.
     pub(crate) required: Vec<usize>,
     kept: Option<Arc<Kept>>,
     /// Rows were built but dropped before they were sent.
@@ -112,7 +111,7 @@ impl<W: Write> LaneWriter<W> {
             keep.resize(batch.num_rows(), true);
             for (row, keep) in keep.iter_mut().enumerate().filter(|(row, _)| array.is_null(*row)) {
                 if std::mem::take(keep) {
-                    let reject = missing(self.schema.field(column).name());
+                    let reject = Reject::missing(self.schema.field(column).name());
                     self.reject(self.with_row(reject, batch, row))?;
                 }
             }
@@ -137,6 +136,12 @@ impl<W: Write> LaneWriter<W> {
         let names = schema.fields().iter().map(|f| f.name().as_str());
         let bytes = json_row(names.zip(batch.columns()), row).into();
         reject.raw(Raw { format: "json", bytes, header: None })
+    }
+
+    /// Columns, as places in the schema, that need a value although the source may not have one.
+    /// [`send`](Self::send) rejects rows without, but cannot say where they are.
+    pub fn required(&self) -> &[usize] {
+        &self.required
     }
 
     /// Whether a rejected row is saved, so that [`Reject::raw`] is of use.
@@ -172,11 +177,6 @@ impl<W: Write> LaneWriter<W> {
         frame::write_trailer(out, self.rows).and_then(|()| out.flush()).map_err(frame::broken)?;
         Ok((self.rows, self.rejected))
     }
-}
-
-/// A null where the target needs a value.
-pub(crate) fn missing(column: &str) -> Reject<'static> {
-    Reject::new("null, but this column needs a value").column(column)
 }
 
 pub(crate) fn connect(lane: &LaneSpec) -> Result<UnixStream> {

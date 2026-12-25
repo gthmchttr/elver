@@ -4,6 +4,7 @@
 
 pub mod conformance;
 pub mod data;
+pub mod errors;
 pub mod peer;
 
 use elver_protocol::{client::Client, *};

@@ -640,6 +640,11 @@ fn altered(old: Option<&Schema>, load: &StreamLoad) -> Schema {
             SchemaChange::AddColumn { field } => new.fields.push(field.clone()),
         }
     }
+    // Every file says for itself whether it has nulls, whatever the ones before it said.
+    for f in &mut new.fields {
+        let ours = load.schema.fields.iter().find(|l| l.name == f.name);
+        f.nullable = ours.is_none_or(|l| l.nullable);
+    }
     new
 }
 

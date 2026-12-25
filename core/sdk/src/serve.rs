@@ -317,6 +317,11 @@ impl<'a> Session<'a> {
                 if plan.changes && !reading.resume {
                     return Err(Error::fatal("only a resumed read may produce changes"));
                 }
+                // Only all of a key identifies a row, and not all of it may have been selected.
+                let there = |k: &String| plan.schema.fields.iter().any(|f| f.name == *k);
+                if !plan.changes && !plan.key.iter().all(there) {
+                    plan.key.clear();
+                }
                 // What the source works with. The sink gets the stricter one.
                 let schema = convert::to_arrow(&plan.lane_schema()?);
                 let mut required = vec![];

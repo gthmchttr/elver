@@ -6,6 +6,7 @@ use duckdb::types::Value;
 use duckdb::Connection;
 use elver_sdk::protocol::{client::Client, ColumnType as T, *};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::errors::{kept, Outside};
 use elver_testkit::peer::{Capture, Feed};
 use elver_testkit::{lock, Load};
 use serde_json::json;
@@ -76,7 +77,14 @@ fn open(source: &Client, name: &str, cursor: Option<&str>) -> Result<Vec<Option<
 }
 
 fn spec(partitions: u32) -> ReadSpec {
-    ReadSpec { columns: None, window: None, target_partitions: partitions, max_rejected: 0, required: vec![], keep_rejected: false }
+    ReadSpec {
+        columns: None,
+        window: None,
+        target_partitions: partitions,
+        max_rejected: 0,
+        required: vec![],
+        keep_rejected: false,
+    }
 }
 
 fn plan(source: &Client, spec: ReadSpec) -> Result<StreamPlan> {
@@ -157,7 +165,8 @@ fn put(
         key: table.key.clone(),
         changes: false,
         alter,
-        dedup_cursor: dedup.map(Into::into), errors: false
+        dedup_cursor: dedup.map(Into::into),
+        errors: false,
     };
     sink.call(Request::Prepare { streams: vec![load] })?;
     let lane = lane(files)?;
@@ -283,7 +292,7 @@ fn values_only_duckdb_has_are_bad_rows() {
         let source = connector(Role::Source, &files.db(&format!("{i}.db"), &sql));
         open(&source, "t", None).unwrap();
         let failed = read(&files, &source, &plan(&source, spec(1)).unwrap()).unwrap_err();
-        assert_eq!(failed.class, ErrorClass::BadData, "{ty} {value}: {failed}");
+        assert_eq!(failed.class, ErrorClass::BadRows, "{ty} {value}: {failed}");
         open(&source, "t", None).unwrap();
         let allowed = ReadSpec { max_rejected: 1, ..spec(1) };
         let (rows, rejected) = read(&files, &source, &plan(&source, allowed).unwrap()).unwrap();
@@ -524,7 +533,8 @@ fn a_first_append_survives_a_kill_in_any_commit() {
                 key: vec![],
                 changes: false,
                 alter: vec![],
-                dedup_cursor: None, errors: false
+                dedup_cursor: None,
+                errors: false,
             };
             sink.call(Request::Prepare { streams: names.map(load).to_vec() }).unwrap();
             let mut died = false;
@@ -707,4 +717,54 @@ fn check_creates_nothing() {
     assert!(!path.exists());
     let missing = connector(Role::Source, &path).call(Request::Check).unwrap_err();
     assert_eq!(missing.class, ErrorClass::Config);
+}
+
+#[test]
+fn a_rejected_row_is_kept_once_and_as_it_is_in_the_file() {
+    let files = Files::new();
+    let path = files.db(
+        "s.db",
+        "CREATE TABLE t (id INTEGER, d DATE, ts TIMESTAMP, j DOUBLE[], x DOUBLE, v VARCHAR);
+         INSERT INTO t VALUES (1, 'infinity', '-infinity', ['nan'::DOUBLE], 0.5, NULL),
+                              (2, NULL, '2001-02-03 04:05:06', NULL, NULL, NULL),
+                              (3, '2001-02-03', NULL, [1], 1, 'v')",
+    );
+    let source = connector(Role::Source, &path);
+    open(&source, "t", None).unwrap();
+    let spec =
+        ReadSpec { max_rejected: 9, required: vec!["v".into()], keep_rejected: true, ..spec(1) };
+    let (rows, rejected) = read(&files, &source, &plan(&source, spec).unwrap()).unwrap();
+    assert_eq!((rows.len(), rejected), (1, 2));
+    let kept = kept(&source, files.dir.path()).unwrap();
+    let raw: Vec<_> = kept.iter().map(|k| k.raw.as_deref().unwrap()).collect();
+    let first = r#"{"id":1,"d":"infinity","ts":"-infinity","j":"[NaN]","x":"0.5","v":null}"#;
+    let second = r#"{"id":2,"d":null,"ts":"2001-02-03T04:05:06","j":null,"x":null,"v":null}"#;
+    assert_eq!(raw, [first, second]);
+    let columns: Vec<_> = kept.iter().map(|k| k.column.as_deref().unwrap()).collect();
+    assert_eq!(columns, ["d", "v"]);
+    assert!(kept.iter().all(|k| k.source.as_deref() == Some("t")), "{kept:?}");
+}
+
+fn outside(check: impl Fn(&Outside)) {
+    let files = Files::new();
+    let path = files.db("to.db", "");
+    check(&Outside {
+        sink: &|| connector(Role::Sink, &path),
+        run: &|sql| support::write(&path, |c| c.execute_batch(sql)).is_ok(),
+        number: &|sql| {
+            let text = sql.replace("count(*)", "CAST(count(*) AS VARCHAR)");
+            query(&path, &text)[0].parse().unwrap()
+        },
+        lanes: files.dir.path(),
+    });
+}
+
+#[test]
+fn bad_rows_commit_with_the_data() {
+    outside(|db| db.check_errors_commit_with_the_data());
+}
+
+#[test]
+fn constraints_of_the_user_stay() {
+    outside(|db| db.check_constraints_stay());
 }

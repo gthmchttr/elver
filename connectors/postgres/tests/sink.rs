@@ -5,6 +5,7 @@ mod support;
 
 use elver_sdk::protocol::{client::Client, ColumnType as T, *};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::errors::{Both, Outside};
 use elver_testkit::{lock, lookup, Load};
 use serde_json::json;
 use std::io::{Read, Write};
@@ -47,7 +48,8 @@ fn stage(
         key: table.key.clone(),
         changes: false,
         alter,
-        dedup_cursor: None, errors: false
+        dedup_cursor: None,
+        errors: false,
     };
     sink.call(Request::Prepare { streams: vec![load] })?;
     write_lanes(sink, table, lanes, 0)
@@ -273,6 +275,9 @@ fn values_that_do_not_fit_the_users_columns_exactly_are_refused() {
             let e = load(3, bad).expect_err(&format!("{column} {mode:?} took {bad:?}"));
             let odd = column == "jsonb"; // malformed JSON never gets as far as the target
             assert!(e.class == ErrorClass::BadData || odd, "{column} {mode:?}: {e}");
+            let misleading = e.message.contains("for type integer") || e.message.contains('\u{1}');
+            // Of an array, it is an element that really is no integer.
+            assert!(!misleading || column == "int[]", "{column} {mode:?}: {e}");
             assert_eq!(db.value("SELECT v::text FROM x WHERE id = 1"), stored, "{column} {mode:?}");
         }
     }
@@ -492,7 +497,8 @@ fn a_server_crash_between_staging_and_commit_is_noticed() {
             key: vec![],
             changes: false,
             alter: vec![],
-            dedup_cursor: None, errors: false
+            dedup_cursor: None,
+            errors: false,
         };
         sink.call(Request::Prepare { streams: vec![load] }).unwrap();
         let e = commit(&sink, 100).unwrap_err();
@@ -748,4 +754,70 @@ fn a_connection_ended_by_the_server_loses_nothing_and_doubles_nothing() {
         assert_eq!(count, (before + if found { 2000 } else { 0 }).to_string());
     }
     println!("{unknown} of 30 commits were cut off in the middle");
+}
+
+fn outside(check: impl Fn(&Outside)) {
+    let (db, lanes) = (Database::new(), Lanes::new());
+    let config = db.settings();
+    check(&Outside {
+        sink: &|| connector(Role::Sink, &config),
+        run: &|sql| db.client().batch_execute(sql).is_ok(),
+        number: &|sql| {
+            let text = sql.replace("count(*)", "count(*)::text");
+            db.value(&text).unwrap().parse().unwrap()
+        },
+        lanes: lanes.path(),
+    });
+}
+
+#[test]
+fn bad_rows_commit_with_the_data() {
+    outside(|db| db.check_errors_commit_with_the_data());
+}
+
+#[test]
+fn constraints_of_the_user_stay() {
+    outside(|db| db.check_constraints_stay());
+}
+
+/// A second target for bad rows must not cost the first one its short way in.
+#[test]
+fn rows_go_straight_into_the_target_while_bad_rows_are_saved() {
+    let (db, lanes) = (Database::new(), Lanes::new());
+    // Which of the two names comes first must not matter: targets are locked in order of name.
+    for errors in ["a_errors", "z_errors"] {
+        db.run(
+            "DROP TABLE IF EXISTS t; CREATE TABLE t (id int8, v text); INSERT INTO t VALUES (0)",
+        );
+        let table = TableDef::new("t", &[("id", T::Int64), ("v", T::Text)], &[]);
+        let rows = [vec![Cell::Int(1), Cell::text("new")]];
+        let both = Both {
+            table: &table,
+            mode: WriteMode::Append,
+            rows: &rows,
+            errors,
+            errors_mode: WriteMode::Append,
+            bad: &["a"],
+        };
+        let sink = connector(Role::Sink, &db.settings());
+        let commit = both.stage(&sink, lanes.path(), errors).unwrap();
+        let writing = "SELECT count(*)::text FROM pg_locks \
+                       WHERE relation = 't'::regclass AND mode = 'RowExclusiveLock'";
+        assert_eq!(db.value(writing).unwrap(), "1", "{errors}: not written directly");
+        assert_eq!(db.value("SELECT count(*)::text FROM t").unwrap(), "1");
+        sink.call(Request::Commit(commit)).unwrap();
+        assert_eq!(db.value("SELECT count(*)::text FROM t").unwrap(), "2");
+        assert_eq!(db.value(&format!("SELECT count(*)::text FROM {errors}")).unwrap(), "1");
+    }
+}
+
+#[test]
+fn a_refused_row_is_not_shown() {
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int8 PRIMARY KEY, v text); INSERT INTO t VALUES (70707, 'old')");
+    let table = TableDef::new("t", &[("id", T::Int64), ("v", T::Text)], &["id"]);
+    let row = vec![Cell::Int(70707), Cell::text("new")];
+    let e = put(&db.settings(), &table, &[&[row]], WriteMode::Append, "1").unwrap_err();
+    assert!(e.message.contains("Key (id) already exists"), "{e}");
+    assert!(!e.message.contains("70707"), "{e}");
 }

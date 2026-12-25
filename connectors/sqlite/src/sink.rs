@@ -16,7 +16,7 @@ use elver_sdk::protocol::{
 use elver_sdk::sql::{quote, Apply, Dialect, SqlTarget, Stage, Table};
 use elver_sdk::{Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Statement};
+use rusqlite::{Connection, ErrorCode, Statement};
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -656,12 +656,7 @@ impl Dialect for Sqlite {
         shared.intact()?;
         shared.wait(shared.busy_timeout)?;
         if let Err(e) = shared.connection.execute_batch("COMMIT") {
-            let e = db::failed(e);
-            // Still in the transaction means it certainly did not commit.
-            return Err(match shared.connection.is_autocommit() {
-                false => e,
-                true => Error::new(ErrorClass::CommitUnknown, e.message),
-            });
+            return Err(uncommitted(e, !shared.connection.is_autocommit()));
         }
         (shared.open, shared.references) = (false, None);
         Ok(())
@@ -897,6 +892,18 @@ enum Values<'a> {
     Uuid(&'a FixedSizeBinaryArray),
 }
 
+/// What a failed `COMMIT` means. `open` says that the transaction is still there.
+fn uncommitted(e: rusqlite::Error, open: bool) -> Error {
+    // SQLite needs space only before the step that makes a commit final, so a full disk is as good
+    // a proof that nothing was committed as a transaction that is still open.
+    let certain = open || e.sqlite_error_code() == Some(ErrorCode::DiskFull);
+    let e = db::failed(e);
+    match certain {
+        true => e,
+        false => Error::new(ErrorClass::CommitUnknown, e.message),
+    }
+}
+
 fn unstorable(what: &str) -> Error {
     Error::new(ErrorClass::BadData, what)
 }
@@ -1002,5 +1009,23 @@ impl<'a> Values<'a> {
         };
         let bound = statement.raw_bind_parameter(parameter, value);
         bound.map_err(db::failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::ffi;
+
+    #[test]
+    fn only_a_commit_that_may_have_happened_is_unknown() {
+        let class = |code, open| {
+            let e = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+            uncommitted(e, open).class
+        };
+        assert_eq!(class(ffi::SQLITE_FULL, false), ErrorClass::Fatal);
+        assert_eq!(class(ffi::SQLITE_BUSY, true), ErrorClass::Transient);
+        // Such as when the journal cannot be deleted, which is what makes a commit final.
+        assert_eq!(class(ffi::SQLITE_IOERR_DELETE, false), ErrorClass::CommitUnknown);
     }
 }

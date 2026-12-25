@@ -7,6 +7,7 @@ mod sink;
 mod source;
 
 use elver_files::settings::Find;
+use elver_files::settings::Place;
 use elver_sdk::protocol::{Capabilities, Feature};
 use elver_sdk::{serve, Connector, Error, Result, Sink, Source};
 use parquet::errors::ParquetError;
