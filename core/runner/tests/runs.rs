@@ -348,33 +348,44 @@ fn bad_rows_are_saved_with_every_way_to_write() {
 #[test]
 fn bad_rows_are_never_lost_whatever_crashes() {
     let bad: Vec<i64> = (0..60).filter(|i| i % 7 == 0).collect();
-    for apart in [false, true] {
-        for (read, write) in [(None, None), (Some(cursor("at")), append())] {
-            for name in ["read_exit", "write_exit", "commit_exit_before", "commit_exit_after"] {
-                let d = dir();
-                set_source(d.path(), &with_bad(0..60, &bad));
-                let mut p = saving(table(d.path(), read.clone(), write), apart);
-                p.options.profile = Profile::Large;
-                fault(d.path(), name, 1);
-                let mut commits = 0;
-                let report = runner(d.path())
-                    .run(&p, &Cancel::default(), &mut |e| {
-                        if let Event::Committed { .. } = e {
-                            commits += 1;
-                            fault(d.path(), name, 1);
-                        }
-                    })
-                    .unwrap();
-                assert!(report.succeeded() && (commits > 1 || apart), "{name}: {report:?}");
-                assert_eq!(target(d.path()), without(0..60, &bad), "{name} {apart}");
-                let mut saved = saved(d.path());
-                if apart && write.is_some() {
-                    saved.dedup(); // Files cannot be merged into.
+    let crash = |apart, read: Option<elver_config::Read>, write: Option<WriteMode>, name| {
+        let d = dir();
+        set_source(d.path(), &with_bad(0..60, &bad));
+        let mut p = saving(table(d.path(), read, write), apart);
+        p.options.profile = Profile::Large;
+        fault(d.path(), name, 1);
+        let mut commits = 0;
+        let report = runner(d.path())
+            .run(&p, &Cancel::default(), &mut |e| {
+                if let Event::Committed { .. } = e {
+                    commits += 1;
+                    fault(d.path(), name, 1);
                 }
-                assert_eq!(saved, bad, "{name} {apart} {write:?}");
+            })
+            .unwrap();
+        assert!(report.succeeded() && (commits > 1 || apart), "{name}: {report:?}");
+        assert_eq!(target(d.path()), without(0..60, &bad), "{name} {apart}");
+        let mut saved = saved(d.path());
+        if apart && write.is_some() {
+            saved.dedup(); // Files cannot be merged into.
+        }
+        assert_eq!(saved, bad, "{name} {apart} {write:?}");
+    };
+    // Most of the time is spent waiting before the next attempt.
+    std::thread::scope(|s| {
+        for apart in [false, true] {
+            for (read, write) in [(None, None), (Some(cursor("at")), append())] {
+                let crash = &crash;
+                s.spawn(move || {
+                    for name in
+                        ["read_exit", "write_exit", "commit_exit_before", "commit_exit_after"]
+                    {
+                        crash(apart, read.clone(), write, name);
+                    }
+                });
             }
         }
-    }
+    });
 }
 
 #[test]
@@ -744,12 +755,23 @@ fn trying_to_connect_again_is_said() {
 fn the_same_pipeline_cannot_run_twice_but_others_can() {
     let d = dir();
     set_source(d.path(), &rows(0..200));
-    let mut p = table(d.path(), None, None);
-    p.source.settings["slow"] = 20.into();
+    let p = table(d.path(), None, None);
+    let (begun, has_begun) = std::sync::mpsc::channel();
+    let (end, may_end) = std::sync::mpsc::channel::<()>();
+    let (path, first) = (d.path(), &p);
     std::thread::scope(|s| {
-        let running = s.spawn(|| good(d.path(), &p));
-        wait_for(|| d.path().join("test.lock").exists());
-        std::thread::sleep(Duration::from_millis(50));
+        // The first run stops at its commit until the others are done, or have failed.
+        let running = s.spawn(move || {
+            let mut events = |e| {
+                if let Event::Committed { .. } = e {
+                    let _ = begun.send(());
+                    let _ = may_end.recv();
+                }
+            };
+            runner(path).run(first, &Cancel::default(), &mut events).unwrap()
+        });
+        let end = end; // Dropped if a check below fails, so that the run can end.
+        has_begun.recv_timeout(Duration::from_secs(60)).unwrap();
         let f = run(d.path(), &p).unwrap_err().remove(0);
         assert!(f.what.contains("already running"), "{f}");
 
@@ -758,7 +780,9 @@ fn the_same_pipeline_cannot_run_twice_but_others_can() {
         let mut q = table(other.path(), None, None);
         q.name = "other".into();
         good(d.path(), &q);
-        assert!(!running.is_finished(), "the test should overlap");
+        assert!(!running.is_finished());
+        drop(end);
+        assert!(running.join().unwrap().succeeded());
     });
     let store = Store::open(&d.path().join("state.db")).unwrap();
     assert_eq!(store.runs("test", 9).unwrap().len(), 1);
