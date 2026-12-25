@@ -844,15 +844,72 @@ pub fn server_error(body: &[u8]) -> Error {
         }
     }
     let class = classify(&code);
-    let mut why = message;
-    // That detail is a whole row of the user's data.
-    if !detail.is_empty() && !detail.starts_with("Failing row contains") {
+    let mut why = without_values(&code, message);
+    if let Some(detail) = safe_detail(&code, detail) {
         why += &format!(" ({detail})");
     }
     if !hint.is_empty() {
         why += &format!(". Hint: {hint}");
     }
     Error::new(class, format!("Postgres says: {why} [{code}]"))
+}
+
+/// Marks both ends of a reason that a statement of this program gives, see [`reason`].
+const REASON: char = '\u{1}';
+
+/// Text that explains itself if a statement fails to read it as a number: the error then says only
+/// this, instead of something about numbers.
+pub fn reason(why: &str) -> String {
+    literal(&format!("{REASON}{why}{REASON}"))
+}
+
+/// Errors end up in logs, where the user's data has no place. These rules do not depend on the
+/// language of the server: what class 22 quotes is the value that was wrong.
+fn without_values(code: &str, message: String) -> String {
+    if let Some((_, rest)) = message.split_once(REASON) {
+        return rest.split(REASON).next().unwrap_or_default().into();
+    }
+    match code {
+        // Names encodings, and then the bytes: `"UTF8": 0xff 0xfe`.
+        "22021" | "22P05" => {
+            let mut words: Vec<_> = message.split(' ').collect();
+            words.iter_mut().filter(|w| w.starts_with("0x")).for_each(|w| *w = "...");
+            words.dedup_by(|a, b| *a == "..." && a == b);
+            words.join(" ")
+        }
+        _ if code.starts_with("22") => unquoted(&message),
+        _ => message,
+    }
+}
+
+/// Replaces everything from the first quote to the last, because values may contain quotes.
+fn unquoted(text: &str) -> String {
+    let quote = |c: char| "\"„“”«»‹›「」『』‘’".contains(c);
+    match (text.find(quote), text.char_indices().rfind(|(_, c)| quote(*c))) {
+        (Some(from), Some((to, last))) if from < to => {
+            format!("{}...{}", &text[..from], &text[to + last.len_utf8()..])
+        }
+        // Without its pair, nobody knows where the value ends.
+        (Some(from), _) => format!("{}...", &text[..from]),
+        _ => text.into(),
+    }
+}
+
+/// `None` if the detail is nothing but data, or empty.
+fn safe_detail(code: &str, detail: String) -> Option<String> {
+    // `Key (a, b)=(1, x) already exists.`, and with spaces for keys of partitions. Expressions may
+    // be keys too, so the names end where the values begin.
+    let values = [")=(", ") = ("].iter().filter_map(|m| detail.find(m)).min();
+    if let Some(names) = values {
+        let after = detail.rfind(')').map_or("", |end| &detail[end + 1..]);
+        return Some(format!("{}){after}", &detail[..names]));
+    }
+    // The other details of a broken NOT NULL, CHECK or view rule show the whole row.
+    let row = matches!(code, "23502" | "23514" | "44000");
+    if detail.is_empty() || row || detail.starts_with("Failing row contains") {
+        return None;
+    }
+    Some(if code.starts_with("22") { unquoted(&detail) } else { detail })
 }
 
 fn classify(code: &str) -> ErrorClass {
@@ -909,4 +966,107 @@ pub fn array<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> String {
     }
     out.push('}');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn says(code: &str, message: &str, detail: &str) -> String {
+        let body = format!("SERROR\0C{code}\0M{message}\0D{detail}\0\0");
+        server_error(body.as_bytes()).message
+    }
+
+    #[test]
+    fn errors_name_columns_but_never_show_values() {
+        let unique = "duplicate key value violates unique constraint \"t_pkey\"";
+        for (code, message, detail, expected) in [
+            (
+                "23505",
+                unique,
+                "Key (id)=(1) already exists.",
+                "duplicate key value violates unique constraint \"t_pkey\" (Key (id) already exists.)",
+            ),
+            (
+                "23505",
+                "u",
+                "Key (lower(a), b)=(x)=(y, z) already exists.",
+                "u (Key (lower(a), b) already exists.)",
+            ),
+            (
+                "23503",
+                "f",
+                "Key (a)=(secret) is not present in table \"o\".",
+                "f (Key (a) is not present in table \"o\".)",
+            ),
+            ("23505", "u", "Schlüssel »(id)=(1)« existiert bereits.", "u (Schlüssel »(id)« existiert bereits.)"),
+            (
+                "23P01",
+                "e",
+                "Key (r)=([1,2)) conflicts with existing key (r)=([1,3)).",
+                "e (Key (r).)",
+            ),
+            (
+                "23514",
+                "no partition of relation \"t\" found for row",
+                "Partition key of the failing row contains (a) = (5).",
+                "no partition of relation \"t\" found for row (Partition key of the failing row contains (a).)",
+            ),
+            (
+                "23502",
+                "null value in column \"v\" violates not-null constraint",
+                "Fehlgeschlagene Zeile enthält (1, null).",
+                "null value in column \"v\" violates not-null constraint",
+            ),
+            (
+                "22P02",
+                "invalid input syntax for type integer: \"a\"b\"",
+                "",
+                "invalid input syntax for type integer: ...",
+            ),
+            (
+                "22P02",
+                "ungültige Eingabesyntax für Typ integer: »abc«",
+                "",
+                "ungültige Eingabesyntax für Typ integer: ...",
+            ),
+            (
+                "22003",
+                "value \"99999\" is out of range for type smallint",
+                "",
+                "value ... is out of range for type smallint",
+            ),
+            (
+                "22003",
+                "numeric field overflow",
+                "A field with precision 5, scale 2 must round to an absolute value less than 10^3.",
+                "numeric field overflow (A field with precision 5, scale 2 must round to an \
+                 absolute value less than 10^3.)",
+            ),
+            (
+                "22021",
+                "invalid byte sequence for encoding \"UTF8\": 0xc3 0x28",
+                "",
+                "invalid byte sequence for encoding \"UTF8\": ...",
+            ),
+            (
+                "22P02",
+                "invalid input syntax for type json",
+                "Token \"secret\" is invalid.",
+                "invalid input syntax for type json (Token ... is invalid.)",
+            ),
+            ("42703", "column \"v\" does not exist", "", "column \"v\" does not exist"),
+        ] {
+            assert_eq!(says(code, message, detail), format!("Postgres says: {expected} [{code}]"));
+        }
+    }
+
+    #[test]
+    fn a_reason_of_our_own_is_all_that_is_said() {
+        let why = reason("a value of column \"n\" does not fit \"char\"");
+        let message =
+            format!("invalid input syntax for type integer: \"{}\"", why.trim_matches('\''));
+        let e = says("22P02", &message, "");
+        assert_eq!(e, "Postgres says: a value of column \"n\" does not fit \"char\" [22P02]");
+    }
 }

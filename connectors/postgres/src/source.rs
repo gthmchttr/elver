@@ -3,6 +3,7 @@
 use crate::catalog::{self, Column, Relation};
 use crate::cdc;
 use crate::decode::{Bad, Fields, Reader, SIGNATURE};
+use crate::raw;
 use crate::settings::Settings;
 use crate::types::{BPCHAR, TEXT, VARCHAR};
 use crate::wire::{garbled, literal, Connection};
@@ -14,7 +15,7 @@ use elver_sdk::protocol::{
 };
 use elver_sdk::rows;
 use elver_sdk::sql::{quote, Table};
-use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Result, Snapshot, Source};
+use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source};
 use serde_json::{json, Value};
 use std::sync::{Mutex, MutexGuard};
 
@@ -412,13 +413,21 @@ impl View {
                     },
                 }
             }
-            match bad {
+            let reject = match bad {
+                Some((column, why)) => Some(Reject::new(why).column(column)),
                 None => {
                     extra(more);
-                    rows.end_row()?;
+                    rows.missing().map(|i| Reject::missing(fields[i].name()))
                 }
-                Some((column, why)) => rows.reject_row(rejection(&relation.table, column, why))?,
+            };
+            let Some(mut reject) = reject else {
+                rows.end_row()?;
+                continue;
+            };
+            if rows.keeps_rejected() {
+                reject = reject.raw(raw::copied(relation, fields, row)?);
             }
+            rows.reject_row(reject.of(relation.table.label()))?;
         }
         rows.finish()
     }
@@ -438,10 +447,6 @@ impl View {
         }
         Ok((db, guard))
     }
-}
-
-pub fn rejection(table: &Table, column: &str, why: &str) -> String {
-    format!("{}: a value in column {column:?} {why}", table.sql())
 }
 
 impl Snapshot for View {

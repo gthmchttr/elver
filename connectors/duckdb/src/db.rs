@@ -177,7 +177,34 @@ fn explain(message: String) -> Error {
     } else {
         (Fatal, "")
     };
+    let message = if class == BadData { without_values(&message) } else { message };
     Error::new(class, format!("{advice}{message}"))
+}
+
+/// Errors end up in logs, where the user's data has no place. DuckDB shows values in quotes or as
+/// bare numbers, and may repeat a part of the statement.
+fn without_values(message: &str) -> String {
+    let message = message.split("\n\nLINE ").next().unwrap_or_default();
+    // `duplicate key "id: 1, b: x"`: only the first name is certain, as values may hold anything.
+    let (from, to) = match (message.find(['"', '\'']), message.rfind(['"', '\''])) {
+        (Some(from), Some(to)) if from < to => (from, to),
+        _ => return without_numbers(message),
+    };
+    let name = message[from + 1..to].split_once(": ").map(|(name, _)| name);
+    let shown = match name.filter(|_| message[..from].ends_with("key ")) {
+        Some(name) => format!("\"{name}: ...\""),
+        None => "...".into(),
+    };
+    let (before, after) = (without_numbers(&message[..from]), without_numbers(&message[to + 1..]));
+    format!("{before}{shown}{after}")
+}
+
+fn without_numbers(text: &str) -> String {
+    let word = |w: &str| {
+        let number = w.trim_start_matches(['(', '-', '+', '.']);
+        if number.starts_with(|c: char| c.is_ascii_digit()) { "..." } else { w }.to_string()
+    };
+    text.split(' ').map(word).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -193,5 +220,35 @@ mod tests {
         assert_eq!(full.class, ErrorClass::Fatal);
         assert!(full.message.starts_with("the disk is full"));
         assert_eq!(class("Constraint Error: NOT NULL"), ErrorClass::BadData);
+    }
+
+    #[test]
+    fn errors_name_columns_but_never_show_values() {
+        let c = Connection::open_in_memory().unwrap();
+        let tables =
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR NOT NULL, d DECIMAL(4,2)); \
+             CREATE TABLE two (a INTEGER, b VARCHAR, PRIMARY KEY (a, b)); \
+             CREATE TABLE child (id INTEGER REFERENCES t (id)); \
+             CREATE TABLE small (n INTEGER CHECK (n < 10)); \
+             CREATE TABLE text (v VARCHAR); INSERT INTO text VALUES ('it''s 70707'); \
+             INSERT INTO t VALUES (70707, 'x', 1); INSERT INTO two VALUES (1, 'x, y: 70707')";
+        c.execute_batch(tables).unwrap();
+        for (sql, says) in [
+            ("INSERT INTO t VALUES (70707, 'y', 1)", "key \"id: ...\""),
+            ("INSERT INTO two VALUES (1, 'x, y: 70707')", "key \"a: ...\""),
+            ("INSERT INTO child VALUES (170707)", "key \"id: ...\""),
+            ("INSERT INTO t VALUES (1, NULL, 1)", "t.v"),
+            ("INSERT INTO small VALUES (70707)", "CHECK"),
+            ("INSERT INTO t SELECT v::INTEGER, v, 1 FROM text", "INT32"),
+            ("INSERT INTO t SELECT 1, 'x', id FROM t", "DECIMAL(4,2)"),
+            ("SELECT CAST(id AS TINYINT) FROM t", "INT8"),
+            ("SELECT CAST(v AS DATE) FROM text", "date"),
+            ("SELECT id * 7070770707707070::BIGINT * 1000 FROM t", "INT64"),
+        ] {
+            let e = failed(c.execute_batch(sql).unwrap_err());
+            assert_eq!(e.class, ErrorClass::BadData, "{e}");
+            assert!(e.message.contains(says), "{sql}: {e}");
+            assert!(!e.message.contains("707") && !e.message.contains("it's"), "{sql}: {e}");
+        }
     }
 }

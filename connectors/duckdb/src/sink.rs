@@ -120,8 +120,10 @@ impl DuckDb {
     /// The target has no rows, is nothing more than its columns, and the staged table has the same
     /// ones in the same order.
     fn can_take_place(&mut self, load: &Apply) -> Result<bool> {
-        let same = |a: &Column, b: &Column| {
-            (&a.name, &a.duck, &a.comment) == (&b.name, &b.duck, &b.comment)
+        let same = |now: &Column, new: &Column| {
+            // The user may have forbidden nulls, which the staged table would allow again.
+            let forbids = !now.nullable && new.nullable;
+            !forbids && (&now.name, &now.duck, &now.comment) == (&new.name, &new.duck, &new.comment)
         };
         let (now, staged) = (self.columns(&load.target)?, self.columns(&load.staged)?);
         if now.len() != staged.len() || !now.iter().zip(&staged).all(|(a, b)| same(a, b)) {
@@ -445,6 +447,11 @@ fn fit_decimals(batch: RecordBatch) -> Result<RecordBatch> {
     }
     let bad =
         |e: elver_sdk::arrow::error::ArrowError| Error::new(ErrorClass::Schema, e.to_string());
+    // Arrow's own error would show the value.
+    let too_long = |name: &str, ty: &DataType| {
+        let why = format!("column {name:?}: a number has too many digits for {ty} in DuckDB");
+        Error::new(ErrorClass::Schema, why)
+    };
     let options = CastOptions { safe: false, ..CastOptions::default() };
     let mut fields = vec![];
     let mut columns = vec![];
@@ -453,7 +460,8 @@ fn fit_decimals(batch: RecordBatch) -> Result<RecordBatch> {
         if let DataType::Decimal128(p, s) = field.data_type() {
             let (precision, scale) = types::decimal(*p, *s);
             let ty = DataType::Decimal128(precision, scale as i8);
-            column = cast_with_options(&column, &ty, &options).map_err(bad)?;
+            column = cast_with_options(&column, &ty, &options)
+                .map_err(|_| too_long(field.name(), &ty))?;
             field = field.with_data_type(ty);
         }
         fields.push(field);

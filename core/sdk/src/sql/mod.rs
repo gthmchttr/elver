@@ -73,7 +73,7 @@ impl Table {
     }
 
     /// Readable and unambiguous: `a.b` is always table b in a, never a table called "a.b".
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         let part = |s: &String| match s.contains(['.', '"']) {
             true => quote(s),
             false => s.clone(),

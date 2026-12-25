@@ -18,7 +18,6 @@
 //! # }
 //! ```
 
-use crate::lane::missing;
 use crate::{Error, LaneWriter, Reject, Result};
 use arrow::array::*;
 use arrow::compute::filter;
@@ -180,7 +179,7 @@ impl<'a, W: Write> Rows<'a, W> {
 
     pub fn end_row(&mut self) -> Result<()> {
         if let Some(column) = self.missing() {
-            let reject = missing(self.schema.field(column).name());
+            let reject = Reject::missing(self.schema.field(column).name());
             return self.reject_row(reject);
         }
         self.next_row()

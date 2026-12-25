@@ -4,7 +4,7 @@ use crate::catalog::{self, Column, Relation};
 use crate::encode;
 use crate::settings::Settings;
 use crate::types::{self, column_list, PgType, Shape, BPCHAR};
-use crate::wire::{code, literal, Canceller, Connection};
+use crate::wire::{code, literal, reason, Canceller, Connection};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::cancel::HookGuard;
 use elver_sdk::protocol::{ColumnType, Field, Schema, SchemaChange, Slot, StreamId, StreamLoad};
@@ -48,6 +48,7 @@ impl Sink for PostgresSink {
             json: self.json.clone(),
             cancel: cancel.clone(),
             targets: vec![],
+            data: None,
             direct: Mutex::new(None),
             created: vec![],
             tallies: HashMap::new(),
@@ -90,7 +91,10 @@ struct Db {
     settings: Settings,
     json: String,
     cancel: Cancel,
+    /// In the order in which they are locked.
     targets: Vec<Table>,
+    /// The first one asked for: if a load goes straight into its target, that is this one.
+    data: Option<Table>,
     /// How the append under way is done, once that was decided.
     direct: Mutex<Option<Direct>>,
     /// Staging tables made by this process, by the number that stays when they are renamed.
@@ -145,9 +149,9 @@ impl Db {
         Ok(tally.lock().map_err(|_| poisoned())?.rows())
     }
 
-    /// Decides how to append to the only target of this load.
+    /// Decides how to append to the target of this load. Another may take its rejected rows.
     fn choose(&self, load: &StreamLoad) -> Result<Direct> {
-        let [target] = &self.targets[..] else { return Ok(Direct::No) };
+        let Some(target) = &self.data else { return Ok(Direct::No) };
         let Some(relation) = self.look_for(target)? else { return Ok(Direct::Swap) };
         let rows = format!("SELECT 'true' FROM {} LIMIT 1", target.sql());
         if relation.kind == 'r' && !self.is(&rows, &[])? {
@@ -227,7 +231,7 @@ fn exactly(value: &str, relation: &Relation, column: &Column) -> String {
     };
     // A cast that fails is the only way to fail inside an expression. It names the reason, and
     // depends on the value so that it is not tried in advance.
-    let why = literal(&format!("a value of column {c} does not fit {name}"));
+    let why = reason(&format!("a value of column {c} does not fit {name}"));
     format!(
         "CASE WHEN {value} IS NULL THEN NULL WHEN {unchanged} THEN {cast} \
          ELSE ({why} || left({value}::text, 0))::int4::text::{name} END"
@@ -354,7 +358,9 @@ impl Dialect for Db {
         if !self.is(exists, &[&schema])? {
             self.execute(&format!("CREATE SCHEMA IF NOT EXISTS {}", quote(&schema)), &[])?;
         }
-        Ok(Table { namespace: Some(schema), name: stream.name.clone() })
+        let table = Table { namespace: Some(schema), name: stream.name.clone() };
+        self.data.get_or_insert_with(|| table.clone());
+        Ok(table)
     }
 
     fn max_name(&self) -> usize {
@@ -480,7 +486,7 @@ impl Dialect for Db {
         // is this one, and swapping locks it.
         let empty = format!("SELECT (NOT EXISTS (SELECT FROM {}))::text", load.target.sql());
         let swap = *self.direct.lock().map_err(|_| poisoned())? == Some(Direct::Swap);
-        if swap {
+        if swap && self.data.as_ref() == Some(&load.target) {
             self.execute(&format!("LOCK TABLE {}", load.target.sql()), &[])?;
             if self.is(&empty, &[])? && self.can_swap(&load.target)? {
                 return self.swap(&load.staged, &load.target);

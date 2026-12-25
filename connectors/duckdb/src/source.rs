@@ -16,9 +16,11 @@ use elver_sdk::protocol::{
     Bound, ColumnType as T, CursorBounds, CursorValue, Field, OpenSpec, Partition, ReadMode,
     ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
 };
+use elver_sdk::reject::{json_object, json_value};
 use elver_sdk::sql::{quote, Table};
-use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Result, Snapshot, Source};
+use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 /// A batch is sent once it has this many rows or bytes.
 const BATCH_ROWS: usize = 32_768;
@@ -454,7 +456,7 @@ impl Snapshot for View {
         for batch in statement.stream_arrow([]).map_err(db::failed)? {
             cancel.check()?;
             let batch = convert(batch.map_err(db::failed)?, &schema)?;
-            let batch = drop_unrepresentable(batch, &nested, relation, out)?;
+            let batch = drop_bad(batch, &nested, relation, out)?;
             rows += batch.num_rows();
             bytes += batch.get_array_memory_size();
             pending.push(batch);
@@ -482,57 +484,99 @@ fn send(schema: &SchemaRef, pending: &mut Vec<RecordBatch>, out: &mut LaneWriter
 }
 
 /// Gives DuckDB's columns the exact types the plan announced, failing rather than altering.
+/// Arrow's own errors would show the value.
 fn convert(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let options = CastOptions { safe: false, ..CastOptions::default() };
     let columns = batch.columns().iter().zip(schema.fields()).map(|(column, field)| {
-        cast_with_options(column, field.data_type(), &options).map_err(arrow_failed)
+        cast_with_options(column, field.data_type(), &options).map_err(|_| {
+            let (name, from, to) = (field.name(), column.data_type(), field.data_type());
+            Error::fatal(format!("column {name:?}: not every {from} of DuckDB is a {to}"))
+        })
     });
     let columns = columns.collect::<Result<Vec<ArrayRef>>>()?;
     RecordBatch::try_new(schema.clone(), columns).map_err(arrow_failed)
 }
 
+/// An infinite date or timestamp as DuckDB writes it. Arrow only has the number behind it.
+fn endless(column: &ArrayRef, row: usize) -> Option<&'static str> {
+    let positive = match column.data_type() {
+        DataType::Date32 => match column.as_primitive::<Date32Type>().value(row) {
+            i32::MAX => true,
+            v if v == -i32::MAX => false,
+            _ => return None,
+        },
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            match column.as_primitive::<TimestampMicrosecondType>().value(row) {
+                i64::MAX => true,
+                v if v == -i64::MAX => false,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(if positive { "infinity" } else { "-infinity" })
+}
+
 /// Rejects rows with values that only DuckDB has: infinite dates and timestamps, and JSON made of
-/// numbers JSON does not have.
-fn drop_unrepresentable(
+/// numbers JSON does not have. Also those without a value that the target needs. A row is rejected
+/// once, for the first of its columns that is bad.
+fn drop_bad(
     batch: RecordBatch,
     nested: &[bool],
     relation: &Relation,
     out: &mut LaneWriter,
 ) -> Result<RecordBatch> {
-    let mut bad: Vec<(usize, &str, &str)> = vec![];
-    let schema = batch.schema();
-    for ((column, field), &nested) in batch.columns().iter().zip(schema.fields()).zip(nested) {
-        let name = field.name().as_str();
+    let mut bad: BTreeMap<usize, (usize, Option<&str>)> = BTreeMap::new();
+    for (i, (column, &nested)) in batch.columns().iter().zip(nested).enumerate() {
+        let mut add = |row, why| {
+            bad.entry(row).or_insert((i, why));
+        };
+        let present = |row: &usize| column.is_valid(*row);
         match column.data_type() {
             DataType::Date32 => {
-                let values = column.as_primitive::<Date32Type>();
-                let infinite = |v: i32| v == i32::MAX || v == -i32::MAX;
-                let rows = values.iter().enumerate().filter(|(_, v)| v.is_some_and(infinite));
-                bad.extend(rows.map(|(i, _)| (i, name, "is an infinite date")));
+                let values = column.as_primitive::<Date32Type>().values();
+                let infinite = |(_, v): &(usize, &i32)| **v == i32::MAX || **v == -i32::MAX;
+                let rows = values.iter().enumerate().filter(infinite).map(|(row, _)| row);
+                rows.filter(present).for_each(|row| add(row, Some("an infinite date")));
             }
             DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                let values = column.as_primitive::<TimestampMicrosecondType>();
-                let infinite = |v: i64| v == i64::MAX || v == -i64::MAX;
-                let rows = values.iter().enumerate().filter(|(_, v)| v.is_some_and(infinite));
-                bad.extend(rows.map(|(i, _)| (i, name, "is an infinite timestamp")));
+                let values = column.as_primitive::<TimestampMicrosecondType>().values();
+                let infinite = |(_, v): &(usize, &i64)| **v == i64::MAX || **v == -i64::MAX;
+                let rows = values.iter().enumerate().filter(infinite).map(|(row, _)| row);
+                rows.filter(present).for_each(|row| add(row, Some("an infinite timestamp")));
             }
             DataType::Utf8 if nested => {
                 let values = column.as_string::<i32>().iter().enumerate();
                 let rows = values.filter(|(_, v)| v.is_some_and(|v| !is_json(v)));
-                bad.extend(rows.map(|(i, _)| (i, name, "holds NaN or infinity, which JSON lacks")));
+                rows.for_each(|(row, _)| add(row, Some("NaN or infinity, which JSON lacks")));
             }
             _ => {}
+        }
+        if column.null_count() > 0 && out.required().contains(&i) {
+            (0..batch.num_rows()).filter(|row| !present(row)).for_each(|row| add(row, None));
         }
     }
     if bad.is_empty() {
         return Ok(batch);
     }
-    bad.sort();
-    bad.dedup_by_key(|b| b.0);
+    let schema = batch.schema();
     let mut keep = vec![true; batch.num_rows()];
-    for (row, column, why) in bad {
+    for (row, (column, why)) in bad {
         keep[row] = false;
-        out.reject(format!("{}: a value in column {column:?} {why}", relation.table.sql()))?;
+        let name = schema.field(column).name();
+        let mut reject = match why {
+            Some(why) => Reject::new(why).column(name),
+            None => Reject::missing(name),
+        };
+        if out.keeps_rejected() {
+            let value = |column: &ArrayRef| {
+                endless(column, row).map_or_else(|| json_value(column, row), Value::from)
+            };
+            let names = schema.fields().iter().map(|f| f.name().as_str());
+            let bytes = json_object(names.zip(batch.columns().iter().map(value))).into();
+            reject = reject.raw(Raw { format: "json", bytes, header: None });
+        }
+        out.reject(reject.of(relation.table.label()))?;
     }
     filter_record_batch(&batch, &BooleanArray::from(keep)).map_err(arrow_failed)
 }

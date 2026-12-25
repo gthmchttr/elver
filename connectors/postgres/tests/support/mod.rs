@@ -146,7 +146,14 @@ pub fn open(
 }
 
 pub fn spec(partitions: u32) -> ReadSpec {
-    ReadSpec { columns: None, window: None, target_partitions: partitions, max_rejected: 0, required: vec![], keep_rejected: false }
+    ReadSpec {
+        columns: None,
+        window: None,
+        target_partitions: partitions,
+        max_rejected: 0,
+        required: vec![],
+        keep_rejected: false,
+    }
 }
 
 pub fn plan(source: &Client, stream: u32, spec: ReadSpec) -> Result<StreamPlan> {

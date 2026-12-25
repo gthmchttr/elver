@@ -13,7 +13,8 @@ use elver_sdk::arrow::datatypes::*;
 use elver_sdk::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use elver_sdk::convert::to_arrow;
 use elver_sdk::protocol::{self, *};
-use elver_sdk::{Cancel, LaneWriter, Snapshot, Source};
+use elver_sdk::reject::{json_object, json_value};
+use elver_sdk::{Cancel, LaneWriter, Raw, Reject, Snapshot, Source};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
@@ -24,7 +25,7 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::reader::{ChunkReader, Length};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -366,7 +367,7 @@ impl Keys {
                 let text = a.as_string::<i32>().value(i);
                 let number = Number::parse(text.as_bytes());
                 Key::Number(number.ok_or_else(|| {
-                    let why = format!("{text:?} cannot be compared, so it cannot be a cursor");
+                    let why = "a value is not a number, so this column cannot be a cursor";
                     Error::new(ErrorClass::BadData, why)
                 })?)
             }
@@ -399,8 +400,20 @@ struct Found<'a> {
     first: u64,
     rows: usize,
     columns: Vec<ArrayRef>,
+    /// What the file has for each of them, if it has the column.
+    raw: Vec<Option<ArrayRef>>,
     /// By row: the column, and why its value cannot be loaded.
     bad: BTreeMap<usize, (usize, &'static str)>,
+}
+
+impl Found<'_> {
+    /// One row, with the file's own value where it has none that a lane can carry.
+    fn values(&self, row: usize) -> impl Iterator<Item = Value> + '_ {
+        self.columns.iter().zip(&self.raw).map(move |(array, raw)| match raw {
+            Some(raw) if array.is_null(row) => json_value(raw, row),
+            _ => json_value(array, row),
+        })
+    }
 }
 
 impl Work<'_> {
@@ -459,12 +472,14 @@ impl Work<'_> {
                 first,
                 rows: batch.num_rows(),
                 columns: Vec::with_capacity(columns.len()),
+                raw: Vec::with_capacity(columns.len()),
                 bad: BTreeMap::new(),
             };
             for &column in columns {
                 let to = self.stream.lane.field(column);
                 let Some(root) = file.roots[column] else {
                     out.columns.push(new_null_array(to.data_type(), out.rows));
+                    out.raw.push(None);
                     continue;
                 };
                 let at = roots.partition_point(|r| *r < root);
@@ -481,6 +496,7 @@ impl Work<'_> {
                     }
                 }
                 out.columns.push(array);
+                out.raw.push(Some(batch.column(at).clone()));
             }
             first += out.rows as u64;
             left = left.saturating_sub(out.rows as u64);
@@ -757,13 +773,36 @@ impl Snapshot for View {
                     *keep = bad || filter.keeps(keys.get(i)?);
                 }
             }
-            for (row, (column, why)) in &found.bad {
-                if std::mem::replace(&mut keep[*row], false) {
-                    let name = &work.stream.schema.fields[*column].name;
-                    let at = found.first + *row as u64 + 1;
-                    let file = &found.file.entry.name;
-                    out.reject(format!("{file}, row {at}, column {name:?}: {why}"))?;
+            let mut bad: BTreeMap<_, _> = found
+                .bad
+                .iter()
+                .map(|(row, (column, why))| (*row, (*column, Some(*why))))
+                .collect();
+            // Only now, because a null alone does not hide whether the row is inside the window.
+            for i in out.required() {
+                if found.columns[*i].null_count() > 0 {
+                    let nulls = (0..found.rows).filter(|row| found.columns[*i].is_null(*row));
+                    for row in nulls {
+                        bad.entry(row).or_insert((wanted[*i], None));
+                    }
                 }
+            }
+            for (row, (column, why)) in bad {
+                if !std::mem::replace(&mut keep[row], false) {
+                    continue;
+                }
+                let name = |column: usize| work.stream.schema.fields[column].name.as_str();
+                let mut reject = match why {
+                    Some(why) => Reject::new(why).column(name(column)),
+                    None => Reject::missing(name(column)),
+                };
+                if out.keeps_rejected() {
+                    let names = wanted.iter().map(|c| name(*c));
+                    let bytes = json_object(names.zip(found.values(row))).into();
+                    reject = reject.raw(Raw { format: "json", bytes, header: None });
+                }
+                let at = found.first + row as u64 + 1;
+                out.reject(reject.of(&found.file.entry.name).at("row", at))?;
             }
             found.columns.truncate(columns.len());
             let all = keep.iter().all(|k| *k);

@@ -9,6 +9,7 @@ use elver_sdk::arrow::datatypes as arrow;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{client::Client, *};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::errors::{kept, Kept};
 use elver_testkit::lock;
 use elver_testkit::lookup;
 use elver_testkit::peer::{Capture, Feed};
@@ -43,7 +44,14 @@ fn open(source: &Client, stream: &str, mode: ReadMode) -> Result<()> {
 }
 
 fn plan(source: &Client, target_partitions: u32, max_rejected: u64) -> Result<StreamPlan> {
-    let spec = ReadSpec { columns: None, window: None, target_partitions, max_rejected, required: vec![], keep_rejected: false };
+    let spec = ReadSpec {
+        columns: None,
+        window: None,
+        target_partitions,
+        max_rejected,
+        required: vec![],
+        keep_rejected: false,
+    };
     match source.call(Request::PlanRead { stream: 0, spec })? {
         Response::ReadPlan(plan) => Ok(plan),
         other => panic!("{other:?}"),
@@ -103,7 +111,7 @@ fn times_finer_than_microseconds() {
         read_columns(columns, json!({"nanoseconds": how}), rejected)
     };
     let refused = read("error", 0).err().unwrap();
-    assert_eq!(refused.class, ErrorClass::BadData);
+    assert_eq!(refused.class, ErrorClass::BadRows);
     assert!(refused.message.starts_with("t.parquet, row 2, column \"at\""), "{refused}");
     let some = read("error", 1).unwrap();
     assert_eq!(some.rows, [vec![int(1), int(2)], vec![int(3), Cell::Null]]);
@@ -217,8 +225,14 @@ fn windows_use_statistics() {
             upper: Some(Bound { value: value(35), inclusive: true }),
             include_nulls: false,
         };
-        let spec =
-            ReadSpec { columns: None, window: Some(window), target_partitions: 2, max_rejected: 0, required: vec![], keep_rejected: false };
+        let spec = ReadSpec {
+            columns: None,
+            window: Some(window),
+            target_partitions: 2,
+            max_rejected: 0,
+            required: vec![],
+            keep_rejected: false,
+        };
         let request = Request::PlanRead { stream: 0, spec };
         let Response::ReadPlan(plan) = source.call(request).unwrap() else { panic!() };
         let mut got = read(&source, plan).unwrap().rows;
@@ -271,8 +285,15 @@ impl Loader {
         let schema = table.schema.clone();
         let alter = status.schema.as_ref().map(|s| schema.changes_for(s)).transpose()?;
         let alter = alter.unwrap_or_default();
-        let load =
-            StreamLoad { schema, mode, key: vec![], changes: false, alter, dedup_cursor: None, errors: false };
+        let load = StreamLoad {
+            schema,
+            mode,
+            key: vec![],
+            changes: false,
+            alter,
+            dedup_cursor: None,
+            errors: false,
+        };
         self.client.call(Request::Prepare { streams: vec![load] }).map(drop)
     }
     fn write(&self, table: &TableDef, chunk: u32, rows: &[Row]) -> Result<()> {
@@ -448,4 +469,58 @@ fn settings_are_checked() {
         let message = start(role, config).err().expect("refused").message;
         assert!(message.contains(part), "{message}");
     }
+}
+
+#[test]
+fn a_rejected_row_is_kept_once_with_what_the_file_has() {
+    let dir = tempdir().unwrap();
+    let times = TimestampNanosecondArray::from(vec![Some(2000), Some(-1), Some(1), Some(3000)]);
+    let nan = Float64Array::from(vec![1.0, f64::NAN, 2.0, 3.0]);
+    let list = ListArray::new(
+        Arc::new(arrow::Field::new("item", arrow::DataType::Float64, true)),
+        OffsetBuffer::from_lengths([1, 1, 1, 1]),
+        Arc::new(nan),
+        None,
+    );
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4]))),
+        ("at", Arc::new(times)),
+        ("l", Arc::new(list)),
+        ("v", Arc::new(StringArray::from(vec![Some("a"), Some("b"), None, None]))),
+    ];
+    let path = dir.path().join("t.parquet");
+    put(&path, &encode(&[RecordBatch::try_from_iter(columns).unwrap()], 1000).unwrap()).unwrap();
+    let source = start(Role::Source, json!({"path": path, "nanoseconds": "error"})).unwrap();
+    open(&source, "t", ReadMode::Table).unwrap();
+    let spec = ReadSpec {
+        columns: None,
+        window: None,
+        target_partitions: 1,
+        max_rejected: 9,
+        required: vec!["v".into()],
+        keep_rejected: true,
+    };
+    let Response::ReadPlan(plan) = source.call(Request::PlanRead { stream: 0, spec }).unwrap()
+    else {
+        panic!()
+    };
+    let lane = LaneSpec::new(dir.path(), "0").unwrap();
+    let capture = Capture::bind(&lane).unwrap();
+    let (schema, partition) = (plan.lane_schema().unwrap(), plan.partitions[0].clone());
+    let waiting = source.send(Request::ReadPartition { stream: 0, partition, lane }).unwrap();
+    let rows = capture.accept(|| None).and_then(|s| capture.read(s, &schema)).unwrap();
+    let Response::Read { rejected, .. } = waiting.wait().unwrap() else { panic!() };
+    assert_eq!((rows.len(), rejected.count), (1, 3));
+    let kept = kept(&source, dir.path()).unwrap();
+    let place = |k: &Kept| (k.source.clone().unwrap(), k.line, k.column.clone().unwrap());
+    let at = |row, column: &str| ("t.parquet".to_string(), Some(row), column.to_string());
+    let places: Vec<_> = kept.iter().map(place).collect();
+    assert_eq!(places, [at(2, "at"), at(3, "at"), at(4, "v")]);
+    let raw: Vec<_> = kept.iter().map(|k| k.raw.as_deref().unwrap()).collect();
+    let expected = [
+        r#"{"id":2,"at":"1969-12-31T23:59:59.999999999","l":"[NaN]","v":"b"}"#,
+        r#"{"id":3,"at":"1970-01-01T00:00:00.000000001","l":"[2.0]","v":null}"#,
+        r#"{"id":4,"at":"1970-01-01T00:00:00.000003","l":"[3.0]","v":null}"#,
+    ];
+    assert_eq!(raw, expected);
 }

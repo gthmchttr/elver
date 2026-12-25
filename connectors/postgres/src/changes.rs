@@ -13,7 +13,7 @@
 use crate::catalog::Relation;
 use crate::cdc::{end_of_log, position_lost, Lsn, Tracked};
 use crate::decode::{Bad, Fields, Reader, SIGNATURE};
-use crate::source::rejection;
+use crate::raw;
 use crate::text;
 use crate::types::Shape;
 use crate::wire::{array, garbled, literal, Connection};
@@ -21,7 +21,7 @@ use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::ColumnType;
 use elver_sdk::rows::{Column as Builder, Rows};
 use elver_sdk::sql::quote;
-use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Result};
+use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
@@ -710,7 +710,7 @@ impl Changes {
                     Ok(()) => {}
                     Err(Bad::Read(e)) => return Err(e),
                     Err(Bad::Value(why)) => {
-                        bad = Some(rejection(&relation.table, column.name, why));
+                        bad = Some(Reject::new(why).column(column.name));
                         break;
                     }
                 }
@@ -718,7 +718,14 @@ impl Changes {
             end_change(extra, change.deleted, change.sequence);
             match bad {
                 None => rows.end_row()?,
-                Some(why) => rows.reject_row(why)?,
+                Some(mut reject) => {
+                    if rows.keeps_rejected() {
+                        let names = columns.iter().map(|c| c.name);
+                        let values = change.values.iter().map(Option::as_deref);
+                        reject = reject.raw(raw::printed(relation, names.zip(values))?);
+                    }
+                    rows.reject_row(reject.of(relation.table.label()))?;
+                }
             }
         }
         Ok(())
@@ -740,7 +747,8 @@ impl Changes {
             for (all, value) in keys.iter_mut().zip(values(packed)?) {
                 let text = value.map(|v| String::from_utf8(v.to_vec()));
                 let bad = |_| {
-                    let why = rejection(&relation.table, &key[0], "is not valid UTF-8 text");
+                    let table = relation.table.label();
+                    let why = format!("{table}: a value of its key is not valid UTF-8 text");
                     Error::new(ErrorClass::BadData, why)
                 };
                 all.push(text.transpose().map_err(bad)?);
@@ -803,7 +811,7 @@ impl Changes {
                         Ok(()) => {}
                         Err(Bad::Read(e)) => return Err(e),
                         Err(Bad::Value(why)) => {
-                            bad = Some(rejection(&relation.table, f.name(), why));
+                            bad = Some(Reject::new(why).column(f.name()));
                         }
                     },
                 }
@@ -813,7 +821,13 @@ impl Changes {
             end_change(extra, false, sequence);
             match bad {
                 None => rows.end_row()?,
-                Some(why) => rows.reject_row(why)?,
+                Some(mut reject) => {
+                    if rows.keeps_rejected() {
+                        let lane = &schema.fields()[..columns];
+                        reject = reject.raw(raw::copied(relation, lane, row)?);
+                    }
+                    rows.reject_row(reject.of(relation.table.label()))?;
+                }
             }
         }
         if found != partial.len() {

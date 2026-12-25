@@ -4,6 +4,7 @@ mod support;
 
 use elver_sdk::protocol::{ColumnType as T, *};
 use elver_testkit::data::Cell;
+use elver_testkit::errors::kept;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use support::*;
 
@@ -445,4 +446,64 @@ fn errors_say_what_to_do_and_keep_the_password() {
     let source = connector(Role::Source, &db.settings());
     let e = open(&source, &["nope"], None, ReadMode::Table).unwrap_err();
     assert_eq!(e.class, ErrorClass::Config, "{e}");
+}
+
+#[test]
+fn rejected_rows_are_kept_as_postgres_prints_them() {
+    let db = Database::new();
+    let columns = [
+        ("id", "int4", "2"),
+        ("d", "date", "infinity"),
+        ("ok", "bool", "true"),
+        ("big", "int8", "-9000000000"),
+        ("r", "float4", "0.1"),
+        ("f", "float8", "-Infinity"),
+        ("n", "numeric", "12345678901234567890.0500"),
+        ("m", "numeric(5,2)", "NaN"),
+        ("s", "text", "a \"b\"\\"),
+        ("b", "bytea", "\\x00ff"),
+        ("old", "date", "0044-03-15 BC"),
+        ("t", "time", "24:00:00"),
+        ("at", "timestamp", "0001-01-01 00:00:00.05 BC"),
+        ("z", "timestamptz", "2024-02-29 23:59:59.999999+00"),
+        ("u", "uuid", "0a1b2c3d-0000-4000-8000-0123456789ab"),
+        ("j", "jsonb", "{\"a\": [1, null]}"),
+        ("l", "int4[]", "{1,NULL}"),
+        ("e", "text", ""),
+    ];
+    let types: Vec<_> = columns.iter().map(|(n, ty, _)| format!("{n} {ty}")).collect();
+    let values: Vec<_> = columns.iter().map(|(_, ty, v)| format!("'{v}'::{ty}")).collect();
+    db.run(&format!(
+        "CREATE TABLE t ({types}, w text); INSERT INTO t VALUES ({}, 'w'); \
+         INSERT INTO t (id, w) VALUES (3, NULL), (4, 'w')",
+        values.join(", "),
+        types = types.join(", ")
+    ));
+    let source = connector(Role::Source, &db.settings());
+    open(&source, &["t"], None, ReadMode::Table).unwrap();
+    let spec =
+        ReadSpec { max_rejected: 9, required: vec!["w".into()], keep_rejected: true, ..spec(1) };
+    let plan = plan(&source, 0, spec).unwrap();
+    let (rows, rejected) = read(&source, 0, &plan).unwrap();
+    assert_eq!((rows.len(), rejected.count), (1, 2));
+    assert!(rejected.samples.iter().all(|s| !s.contains("infinity")), "{rejected:?}");
+    let kept = kept(&source, Lanes::new().path()).unwrap();
+    assert_eq!((kept[0].column.as_deref(), kept[1].column.as_deref()), (Some("d"), Some("w")));
+    assert!(kept.iter().all(|k| k.source.as_deref() == Some("public.t")), "{kept:?}");
+    let raw = kept[0].raw.as_deref().unwrap();
+    let mut at = 0;
+    let got: serde_json::Value = serde_json::from_str(raw).unwrap();
+    for (name, ty, value) in columns {
+        let plain = ["int4", "int8", "bool"].contains(&ty);
+        let shown = if ty == "int4[]" { "[1,null]" } else { value };
+        match plain {
+            true => assert_eq!(got[name].to_string(), value, "{name}"),
+            false => assert_eq!(got[name], shown, "{name}"),
+        }
+        let place = raw.find(&format!("\"{name}\":")).unwrap();
+        assert!(place >= at, "{name} is out of order: {raw}");
+        at = place;
+    }
+    let second = kept[1].raw.as_deref().unwrap();
+    assert!(second.starts_with("{\"id\":3,\"d\":null,") && second.ends_with("\"w\":null}"));
 }

@@ -4,6 +4,7 @@ use crate::lane::LaneWriter;
 use crate::protocol::{Error, Result};
 use crate::rows::Column;
 use arrow::array::{Array, ArrayRef};
+use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,10 @@ pub struct Raw<'a> {
 impl<'a> Reject<'a> {
     pub fn new(reason: impl Into<String>) -> Self {
         Self { reason: reason.into(), ..Self::default() }
+    }
+    /// A null in a column that [`LaneWriter::required`] names.
+    pub fn missing(column: impl Into<String>) -> Self {
+        Self::new("null, but this column needs a value").column(column)
     }
     /// The file or table it comes from.
     pub fn of(mut self, source: impl Into<String>) -> Self {
@@ -117,21 +122,36 @@ pub fn json_row<'n>(
     columns: impl IntoIterator<Item = (&'n str, &'n ArrayRef)>,
     row: usize,
 ) -> Vec<u8> {
-    let options = FormatOptions::default();
-    let value = |array: &ArrayRef| -> Option<Value> {
-        if array.is_null(row) {
-            return Some(Value::Null);
-        }
-        let text =
-            ArrayFormatter::try_new(array, &options).ok()?.value(row).try_to_string().ok()?;
-        let plain = array.data_type().is_integer() || *array.data_type() == DataType::Boolean;
-        Some(if plain { serde_json::from_str(&text).ok()? } else { Value::String(text) })
+    json_object(columns.into_iter().map(|(name, array)| (name, json_value(array, row))))
+}
+
+/// One value of [`json_row`].
+pub fn json_value(array: &ArrayRef, row: usize) -> Value {
+    if array.is_null(row) {
+        return Value::Null;
+    }
+    let text = |array: &ArrayRef, row| -> Option<String> {
+        let options = FormatOptions::default();
+        ArrayFormatter::try_new(array, &options).ok()?.value(row).try_to_string().ok()
     };
-    // Written by hand to keep the order of the columns.
+    // Dates and times that no calendar has are shown as the number they are stored as.
+    let number = || text(&cast(&array.slice(row, 1), &DataType::Int64).ok()?, 0);
+    let Some(shown) = text(array, row).or_else(number) else {
+        return Value::String(format!("(a {} that cannot be shown)", array.data_type()));
+    };
+    let plain = array.data_type().is_integer() || *array.data_type() == DataType::Boolean;
+    match plain.then(|| serde_json::from_str(&shown).ok()).flatten() {
+        Some(plain) => plain,
+        None => Value::String(shown),
+    }
+}
+
+/// A JSON object with its fields in this order, which `serde_json` does not keep.
+pub fn json_object<'n>(fields: impl IntoIterator<Item = (&'n str, Value)>) -> Vec<u8> {
     let mut out = String::from("{");
-    for (i, (name, array)) in columns.into_iter().enumerate() {
+    for (i, (name, value)) in fields.into_iter().enumerate() {
         let (comma, name) = (if i > 0 { "," } else { "" }, Value::from(name));
-        let _ = write!(out, "{comma}{name}:{}", value(array).unwrap_or(Value::Null));
+        let _ = write!(out, "{comma}{name}:{value}");
     }
     out.push('}');
     out.into_bytes()
@@ -302,7 +322,7 @@ mod tests {
     use super::*;
     use crate::convert::to_arrow;
     use crate::protocol::errors_schema;
-    use arrow::array::{AsArray, Int64Array, StringArray};
+    use arrow::array::{AsArray, Int64Array, StringArray, TimestampSecondArray};
     use arrow::ipc::reader::StreamReader;
     use std::sync::Arc;
 
@@ -329,6 +349,8 @@ mod tests {
         let row = |i| String::from_utf8(json_row([("n", &n), ("t", &t)], i)).unwrap();
         assert_eq!(row(0), r#"{"n":9007199254740993,"t":"a\"b"}"#);
         assert_eq!(row(1), r#"{"n":null,"t":"c"}"#);
+        let odd: ArrayRef = Arc::new(TimestampSecondArray::from(vec![i64::MAX]));
+        assert_eq!(json_value(&odd, 0), i64::MAX.to_string());
     }
 
     /// More than fits in memory, with every kind of content.
