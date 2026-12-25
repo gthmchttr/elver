@@ -342,6 +342,19 @@ pub fn read_partitions(
     Ok((parts, rejected))
 }
 
+/// The rows rejected so far, as the errors schema has them.
+pub fn read_rejected(source: &Conn, stream: u32) -> Result<Vec<Row>> {
+    let lane = source.lane()?;
+    let capture = Capture::bind(&lane)?;
+    let request = Request::ReadRejected { stream, lane, run_id: "r".into() };
+    let reply = source.client.send(request)?;
+    let rows = capture.read(capture.accept(|| None)?, &errors_schema())?;
+    match source.wait(reply)? {
+        Response::Read { .. } => Ok(rows),
+        other => unexpected(other),
+    }
+}
+
 pub fn finish(source: &Conn) -> Result<ReadEnd> {
     match source.call(Request::FinishRead)? {
         Response::ReadFinished(end) => Ok(end),

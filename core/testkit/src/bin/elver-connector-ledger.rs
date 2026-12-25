@@ -9,7 +9,8 @@ use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{self, *};
 use elver_sdk::Target;
-use elver_sdk::{convert, serve, Cancel, Connector, LaneWriter, Snapshot, Source, StageWriter};
+use elver_sdk::{convert, serve, Cancel, Connector, LaneWriter, Raw, Reject};
+use elver_sdk::{Snapshot, Source, StageWriter};
 use elver_testkit::data::{from_batch, to_batch, Cell, Row};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +20,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const UNFIT: &str = "a value does not fit its column";
+
+fn content(row: &Row) -> Raw<'static> {
+    let bytes = serde_json::to_vec(row).expect("cells are JSON");
+    Raw { format: "json", bytes: bytes.into(), header: None }
+}
 
 fn parse<T: DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|e| Error::config(e.to_string()))
@@ -362,7 +370,8 @@ impl Snapshot for View {
                     continue;
                 }
                 if event.corrupt {
-                    out.reject(format!("change {sequence}: a value does not fit its column"))?;
+                    let reject = Reject::new(UNFIT).at("change", *sequence as u64);
+                    out.reject(reject.raw(content(&project(&event.row))))?;
                     continue;
                 }
                 let mut row = project(&event.row);
@@ -399,7 +408,8 @@ impl Snapshot for View {
                     continue;
                 }
                 if stored.corrupt {
-                    out.reject(format!("row {i}: a value does not fit its column"))?;
+                    let reject = Reject::new(UNFIT).at("row", i as u64);
+                    out.reject(reject.raw(content(&project(&stored.row))))?;
                     continue;
                 }
                 rows.push(project(&stored.row));

@@ -995,7 +995,7 @@ fn saved_rows_are_found_again() {
         let slot = Slot { chunk: 0, stream: 0, partition: 0 };
         let waiting = sink.send(Request::WriteLane { lane: lane.clone(), slot }).unwrap();
         let mut feed = Feed::connect(&lane, &errors_schema()).unwrap();
-        feed.send(&[row.clone()]).unwrap();
+        feed.send(std::slice::from_ref(&row)).unwrap();
         feed.finish().unwrap();
         waiting.wait().unwrap();
         let _ = fs::remove_file(&lane.path);

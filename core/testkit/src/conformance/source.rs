@@ -334,8 +334,19 @@ fn bad_rows(ctx: &Ctx) -> CheckResult {
     let attempt = |max_rejected| -> Result<(Vec<Row>, Rejected)> {
         let source = Conn::source(ctx)?;
         drive::open(&source, &[&table], None, full_read(ctx))?;
-        let plan = drive::plan(&source, 0, ReadSpec { max_rejected, ..read_spec(1) })?;
+        let spec = ReadSpec { max_rejected, keep_rejected: true, ..read_spec(1) };
+        let plan = drive::plan(&source, 0, spec)?;
         let (parts, rejected) = drive::read_partitions(&source, 0, &plan)?;
+        // They are handed over once.
+        for expected in [1, 0] {
+            let kept = drive::read_rejected(&source, 0)?;
+            ensure!(kept.len() == expected, "{} rejected rows kept, not {expected}", kept.len());
+            for row in kept {
+                // The reason, the content and what it is written in.
+                let missing = [6, 7, 8].iter().any(|c| row[*c] == Cell::Null);
+                ensure!(!missing, "a rejected row was kept without its content: {row:?}");
+            }
+        }
         let got = fold(&table, &[], arrange(&table, &plan, parts)?)?;
         drive::finish(&source)?;
         Ok((got, rejected))
