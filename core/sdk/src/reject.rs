@@ -4,7 +4,6 @@ use crate::lane::LaneWriter;
 use crate::protocol::{Error, Result};
 use crate::rows::Column;
 use arrow::array::{Array, ArrayRef};
-use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use serde::{Deserialize, Serialize};
@@ -125,6 +124,11 @@ pub fn json_row<'n>(
     json_object(columns.into_iter().map(|(name, array)| (name, json_value(array, row))))
 }
 
+fn temporal(array: &ArrayRef) -> bool {
+    use DataType::*;
+    matches!(array.data_type(), Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(..))
+}
+
 /// One value of [`json_row`].
 pub fn json_value(array: &ArrayRef, row: usize) -> Value {
     if array.is_null(row) {
@@ -135,7 +139,12 @@ pub fn json_value(array: &ArrayRef, row: usize) -> Value {
         ArrayFormatter::try_new(array, &options).ok()?.value(row).try_to_string().ok()
     };
     // Dates and times that no calendar has are shown as the number they are stored as.
-    let number = || text(&cast(&array.slice(row, 1), &DataType::Int64).ok()?, 0);
+    // Arrow's `cast` could do this too, but would double the size of small connectors.
+    let number = || match array.data_type().primitive_width().filter(|_| temporal(array))? {
+        4 => Some(array.to_data().buffer::<i32>(0)[row].to_string()),
+        8 => Some(array.to_data().buffer::<i64>(0)[row].to_string()),
+        _ => None,
+    };
     let Some(shown) = text(array, row).or_else(number) else {
         return Value::String(format!("(a {} that cannot be shown)", array.data_type()));
     };
@@ -350,6 +359,8 @@ mod tests {
         assert_eq!(row(0), r#"{"n":9007199254740993,"t":"a\"b"}"#);
         assert_eq!(row(1), r#"{"n":null,"t":"c"}"#);
         let odd: ArrayRef = Arc::new(TimestampSecondArray::from(vec![i64::MAX]));
+        assert_eq!(json_value(&odd, 0), i64::MAX.to_string());
+        let odd: ArrayRef = Arc::new(TimestampSecondArray::from(vec![0, i64::MAX]).slice(1, 1));
         assert_eq!(json_value(&odd, 0), i64::MAX.to_string());
     }
 
