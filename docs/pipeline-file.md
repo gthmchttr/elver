@@ -27,7 +27,8 @@ streams:
       write: merge                # or append, or replace
       key: [tenant, id]           # one column or a list; replaces the source's key
       columns: [tenant, id, name] # load only these
-      max_rejected: 100           # bad rows tolerated; 0 unless you say otherwise
+      max_rejected: 100           # bad rows to allow; also a share like 2%, or all
+      errors: true                # save bad rows in customers_errors
 ```
 To take many streams, write `streams: all` (or `"*"`, **with** the quotes), or `public.*` for one
 schema. Settings work there too (`- "*": { write: append }`), except `as`.
@@ -50,12 +51,58 @@ The first dot splits schema from table. Put double quotes around a part that its
 `public."odd.name"`. If the whole line starts with a double quote, wrap it in single quotes:
 `'"odd.schema".orders'`. No two streams may have the same destination name.
 
+## Bad rows
+A row that cannot be loaded exactly as it is, such as text in a column of numbers, is a bad row.
+Without other settings, one is enough to fail the load, and the destination stays as it was.
+
+| Setting | Meaning |
+|---|---|
+| `max_rejected: 100` | skip up to 100 bad rows of a stream, and report them |
+| `max_rejected: 2%` | up to 2% of the rows |
+| `max_rejected: all` | any number, even if no good row is left |
+| `errors: true` | save them in `<stream>_errors`; up to 1000 unless `max_rejected` is set |
+| `errors: "bad_{stream}"` | the same, under another name |
+
+The limit is for the whole table, also if a load continues after a failure. Reading a whole table
+in which every row is bad always fails, so that a mistake cannot empty the destination. Only
+`max_rejected: all` allows that.
+
+Each saved row has these columns:
+
+| Column | Content |
+|---|---|
+| `id` | the same for the same bad row, whenever it is found |
+| `run_id`, `rejected_at` | the run that found it, and when |
+| `source`, `line` | the file or table, and the line or row in it, if it has one |
+| `column_name`, `reason` | what is wrong |
+| `raw` | the row as it was: the text of a CSV or JSON file, or a JSON object for databases and Parquet |
+| `format`, `header` | `csv` or `json`, and what stands above the first row of a CSV file |
+
+To correct and load them:
+```sh
+elver errors orders.yaml orders > fix.csv
+```
+
+- **Databases** save bad rows in the same commit as the good ones.
+- **Files** cannot be changed together, so bad rows are written just before the data. If the load
+  is interrupted between the two, a bad row may be there twice, but none is lost. A `replace` with
+  `errors` takes one commit, whatever its size.
+- **`replace`** also replaces the saved rows: they are always those of the table as it is.
+- **`columns`** also applies to bad rows: what is not loaded is not saved.
+- **A column of the destination that does not allow null** keeps its rule. Rows without a value for it
+  are bad rows.
+- **With `read: cursor` or `resume`**, a bad row is not read again unless it changes. Save bad rows
+  there, or they are only counted.
+
+Files that cannot be read to the end, such as one with a quote that is never closed, always fail.
+
 ## `settings` and `name`
 ```yaml
 name: nightly      # which saved state to use; the file name (without .yaml) if left out
 settings:
   write: merge                  # for every stream that does not set its own:
-  read: { cursor: updated_at }  # read, write, key, columns and max_rejected
+  read: { cursor: updated_at }  # read, write, key, columns,
+                                # max_rejected and errors
   profile: large   # for the whole load: auto, small (one commit per stream)
                    # or large (resumes after a failure)
   parallelism: 8   # lanes at a time

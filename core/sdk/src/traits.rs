@@ -19,6 +19,11 @@ pub trait Connector: Send + Sync {
     fn errors(&self, config: Value) -> Result<Box<dyn Sink>> {
         self.sink(config)
     }
+    /// Reads what [`errors`](Self::errors) or the sink has saved. `config` has those settings of
+    /// the sink that `source_settings` has too, and defaults for the others.
+    fn saved(&self, config: Value) -> Result<Box<dyn Source>> {
+        self.source(config)
+    }
 }
 
 pub trait Source: Send + Sync {

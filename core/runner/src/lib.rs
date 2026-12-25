@@ -19,7 +19,7 @@ pub use plan::{Choice, Plan, StreamPlan, Unit, ALL};
 pub use process::{Cancel, Connector, Patience};
 pub use store::{CommitRecord, RunRecord, Store, StreamRecord};
 
-use elver_config::Pipeline;
+use elver_config::{Pipeline, Read};
 use elver_protocol::*;
 use load::{Run, Tally};
 use plan::{choice, label};
@@ -123,6 +123,8 @@ pub struct StreamReport {
     pub rejected: Rejected,
     /// Where the rejected rows are saved.
     pub errors: Option<String>,
+    /// The next run will not read them again.
+    pub reads_on: bool,
     /// Zero if there was nothing new.
     pub commits: u32,
     pub retries: u32,
@@ -411,6 +413,7 @@ fn report(s: &StreamPlan, tally: &Tally, i: usize, failure: Option<&Failure>) ->
         rows: tally.rows[i],
         rejected: tally.rejected[i].clone(),
         errors: s.errors.as_ref().map(label),
+        reads_on: s.read != Read::Full,
         commits: tally.commits,
         retries: tally.retries,
         waiting: tally.waiting[i].clone().map(Box::new),

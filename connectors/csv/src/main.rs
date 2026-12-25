@@ -10,7 +10,7 @@ mod value;
 
 use elver_files::settings::{Find, Place};
 use elver_files::text::Text;
-use elver_sdk::protocol::{Capabilities, Feature};
+use elver_sdk::protocol::{errors_schema, Capabilities, Feature};
 use elver_sdk::{serve, Connector, Result, Sink, Source};
 use serde_json::Value;
 use std::process::ExitCode;
@@ -54,5 +54,13 @@ impl Connector for Csv {
         let place = Place::new(&config, &config::ENDINGS)?;
         let format = Text(format::Format::new(&config::Write::new(&config)?));
         Ok(Box::new(elver_files::sink::Files { place: place.for_errors(), format }))
+    }
+    fn saved(&self, config: Value) -> Result<Box<dyn Source>> {
+        let mut config = Place::saved(config, &config::ENDINGS)?;
+        if config["header"] == false {
+            let names = errors_schema().fields.into_iter().map(|f| f.name);
+            config["columns"] = names.collect::<Vec<_>>().into();
+        }
+        self.source(config)
     }
 }

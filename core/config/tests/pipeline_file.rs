@@ -412,3 +412,36 @@ fn load_names_the_pipeline_after_the_file() {
     let message = Pipeline::load(&path).unwrap_err().to_string();
     assert!(message.contains("sales.daily.yaml: cannot read the file"), "{message}");
 }
+
+#[test]
+fn bad_rows_have_a_limit_and_a_place() {
+    let of = |settings: &str, stream: &str| {
+        let p = ok(&format!("{ENDS}streams: [sales.a: {stream}]\nsettings: {settings}"));
+        (p.streams[0].max_rejected, p.streams[0].errors_target())
+    };
+    let usual = Some(id("sales.a_errors"));
+    for (settings, stream, limit, place) in [
+        ("{}", "{ max_rejected: 7 }", Limit::Rows(7), None),
+        ("{}", "{ max_rejected: 2.5% }", Limit::Percent(2.5), None),
+        ("{ max_rejected: all }", "{}", Limit::All, None),
+        ("{ errors: true }", "{}", Limit::SAVED, usual.clone()),
+        ("{ errors: true, max_rejected: 10% }", "{}", Limit::Percent(10.0), usual.clone()),
+        ("{ errors: true }", "{ errors: false }", Limit::NONE, None),
+        ("{}", "{ errors: \"bad_{stream}\" }", Limit::SAVED, Some(id("sales.bad_a"))),
+        ("{ errors: \"bad.{stream}\" }", "{}", Limit::SAVED, Some(id("bad.a"))),
+        ("{}", "{ errors: true, as: x }", Limit::SAVED, Some(id("x_errors"))),
+    ] {
+        assert_eq!(of(settings, stream), (limit, place), "{settings} {stream}");
+    }
+    for (stream, why) in [
+        ("{ errors: true, max_rejected: 0 }", "could never save"),
+        ("{ errors: [x] }", "errors must be"),
+        ("{ max_rejected: 101% }", "max_rejected must be"),
+        ("{ max_rejected: some }", "max_rejected must be"),
+    ] {
+        let e = err(&format!("{ENDS}streams: [a: {stream}]")).to_string();
+        assert!(e.contains(why), "{stream}: {e}");
+    }
+    assert!(Limit::Percent(2.0).exceeded(3, 100) && !Limit::Percent(2.0).exceeded(2, 100));
+    assert!(!Limit::Percent(2.0).exceeded(0, 0) && !Limit::All.exceeded(9, 9));
+}

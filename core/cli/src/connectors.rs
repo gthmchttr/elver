@@ -176,6 +176,8 @@ impl Scrub {
     pub fn new(ends: &[&Endpoint]) -> Self {
         fn collect(name: &str, v: &serde_json::Value, out: &mut Vec<(String, String)>) {
             match v {
+                // Names of types are in many messages, and hide nothing.
+                _ if name == "types" => {}
                 // Files are what messages are about. An address in the wrong place is not one.
                 serde_json::Value::String(s) if name == "path" && !s.contains("://") => {}
                 serde_json::Value::String(s) => {

@@ -2,6 +2,7 @@
 
 mod catalog;
 mod connectors;
+mod errors;
 mod init;
 mod plan;
 mod preview;
@@ -133,6 +134,23 @@ The stream need not be in the file. If none is named, it is the file's first one
         #[arg(short = 'n', long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=10_000))]
         rows: u32,
     },
+    /// Write saved bad rows out as they were, to correct and load them
+    #[command(after_help = "\
+\x1b[1;32mExamples:\x1b[0m
+  elver errors orders.yaml orders > fix.csv
+  elver errors orders.yaml orders --source data/may.csv > fix.csv
+
+Rows of CSV files come with the header of their file. Rows of databases and Parquet
+files come as JSON, one object on each line. They are saved with `errors: true`.")]
+    Errors {
+        /// The pipeline file
+        file: PathBuf,
+        /// The stream whose bad rows to write, such as orders
+        stream: String,
+        /// Only rows that came from this file or table
+        #[arg(long, value_name = "NAME")]
+        source: Option<String>,
+    },
     /// Load the streams of a pipeline
     #[command(after_help = "\
 \x1b[1;32mExamples:\x1b[0m
@@ -213,7 +231,7 @@ fn main() -> ExitCode {
         | Command::Plan { json, .. }
         | Command::Run { json, .. }
         | Command::Status { json, .. } => json.json,
-        Command::Init { .. } | Command::Preview { .. } => false,
+        Command::Init { .. } | Command::Preview { .. } | Command::Errors { .. } => false,
     };
     let loading = matches!(command, Command::Run { .. });
     let mut connectors = Connectors::new(ui.clone());
@@ -275,6 +293,10 @@ fn execute(
             let pipeline = load(&file)?;
             let rows = rows as usize;
             Ok(preview::preview(ui, connectors, &pipeline, stream.as_deref(), rows, cancel)?)
+        }
+        Command::Errors { file, stream, source } => {
+            let pipeline = load(&file)?;
+            Ok(errors::errors(ui, connectors, &pipeline, &stream, source.as_deref(), cancel)?)
         }
         Command::Run { file, state, json } => {
             let pipeline = load(&file)?;

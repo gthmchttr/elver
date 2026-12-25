@@ -124,6 +124,22 @@ impl Part {
         }
     }
 
+    /// What comes before the first row of the file, without a byte order mark. `None` if nothing
+    /// does, or far too much.
+    pub fn header(&self) -> Result<Option<Vec<u8>>> {
+        let Head { bytes, .. } = self.head;
+        if bytes > BUFFER as u64 {
+            return Ok(None);
+        }
+        let head = Head::default();
+        let (file, range) = (self.file.clone(), 0..bytes);
+        let start = Self::new(&self.name, file, self.compression, range, self.size, head);
+        let mut out = vec![];
+        start.open()?.take(bytes).read_to_end(&mut out).map_err(|e| self.failed(e))?;
+        let out = out.strip_prefix(MARK).unwrap_or(&out);
+        Ok((!out.is_empty()).then(|| out.into()))
+    }
+
     pub fn open(&self) -> Result<Box<dyn Read>> {
         let Range { start, end } = self.range;
         let whole = At { file: self.file.clone(), at: 0, end: u64::MAX };
@@ -170,9 +186,10 @@ fn broken_archive(e: std::io::Error) -> Error {
     }
 }
 
+const MARK: &[u8] = b"\xef\xbb\xbf";
+
 /// The byte order mark and the lines to skip.
 pub fn preamble(part: &Part, skip: u64) -> Result<Head> {
-    const MARK: &[u8] = b"\xef\xbb\xbf";
     let mut input = part.open()?;
     let mut buf = vec![0; 64 << 10];
     let mut n = read_full(&mut input, &mut buf).map_err(broken_archive)?;

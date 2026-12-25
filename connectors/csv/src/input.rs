@@ -24,6 +24,8 @@ pub struct Row<'a> {
     pub line: u64,
     /// Bytes and line breaks from the start of the part to the end of this row.
     pub until: Head,
+    /// All of it, without the end of the line.
+    pub raw: &'a [u8],
 }
 
 impl<'a> Row<'a> {
@@ -72,11 +74,14 @@ pub fn rows(
         };
         let mut t = Tokenizer::new(data, dialect);
         loop {
-            let line = lines + t.lines;
+            let (line, start) = (lines + t.lines, t.pos);
             match t.row(&mut fields, last) {
                 Next::Row { torn } => {
                     let until = Head { bytes: consumed + t.pos as u64, lines: lines + t.lines };
-                    let row = Row { buf: data, text, fields: &fields, torn, line, until };
+                    let raw = &data[start..t.pos];
+                    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+                    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                    let row = Row { buf: data, text, fields: &fields, torn, line, until, raw };
                     if each(&row)?.is_break() {
                         return Ok(());
                     }

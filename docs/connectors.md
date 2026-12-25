@@ -11,7 +11,7 @@ Written for AI agents, and useful to people. Read `core/sdk/src/traits.rs` first
 ## Source
 - `open` fixes one consistent view of all requested streams. Every partition reads from it.
 - Partitions are disjoint, cover everything requested, and are safe to read at the same time.
-- Return `Ok` from `read` only if every row was sent or rejected. Never skip a row silently.
+- Return `Ok` from `read` only if every row was sent or rejected. Never skip a row silently. Say where a rejected row is, and add its content if `keeps_rejected()`; messages never contain values.
 - For changes: complete rows only, one sequence per stream, higher means later. A changed key is a delete plus an upsert.
 - If a position is no longer available, fail with `PositionLost`. Never continue from the nearest one.
 - `acknowledge` may be repeated or late, and may carry an older position.

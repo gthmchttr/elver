@@ -21,6 +21,12 @@ pub fn source_settings() -> Vec<Setting> {
         on("skip_rows", Int, "lines to leave out at the top of each file").default(0),
         on("null", Json, "what stands for null: a text, or a list of them").default(""),
         on("quoted_null", Bool, "treat it as null inside quotes too").default(false),
+        on(
+            "short_rows",
+            Choice { options: ["reject", "null"].map(String::from).to_vec() },
+            "what to do with rows that end too early: they are bad rows, or the rest is null",
+        )
+        .default("reject"),
     ];
     [Find::which("data/orders-*.csv"), own.into(), Find::typing(true)].concat()
 }
@@ -47,6 +53,14 @@ struct Source {
     skip_rows: i64,
     null: Value,
     quoted_null: bool,
+    short_rows: Short,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Short {
+    Reject,
+    Null,
 }
 
 /// How files are read, checked and in the form it is used in.
@@ -59,6 +73,8 @@ pub struct Read {
     pub columns: Option<Vec<String>>,
     pub skip_rows: u64,
     pub nulls: Nulls,
+    /// Columns missing at the end of a row are null.
+    pub short_rows: bool,
 }
 
 /// One character, or the usual names of those that are hard to type.
@@ -117,6 +133,7 @@ impl Read {
                 texts: nulls.into_iter().map(String::into_bytes).collect(),
                 quoted: raw.quoted_null,
             },
+            short_rows: raw.short_rows == Short::Null,
         })
     }
 

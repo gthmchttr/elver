@@ -241,6 +241,17 @@ impl Place {
         self
     }
 
+    /// The settings to read saved bad rows with, from what a source knows of the sink's.
+    pub fn saved(mut config: Value, endings: &[&str]) -> Result<Value> {
+        let place = Self::new(&config, endings)?.for_errors();
+        // Nothing is guessed: a content that looks like a number or a date is still text.
+        let text = ["id", "source", "column_name", "reason", "raw", "format", "header"];
+        let types = text.map(|c| (c.to_string(), Value::from("text"))).into_iter();
+        config["path"] = place.path.replace(STREAM, "*").into();
+        config["types"] = types.collect::<serde_json::Map<_, _>>().into();
+        Ok(config)
+    }
+
     /// The file or folder of a stream, given the name it has in file names.
     pub fn target(&self, stream: &str) -> PathBuf {
         if self.one_file {

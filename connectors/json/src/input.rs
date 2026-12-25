@@ -18,6 +18,8 @@ pub struct Record<'a> {
     pub place: Place,
     /// Bytes from the start of the part to the end of this record.
     pub until: u64,
+    /// All of it, without what is around it.
+    pub raw: &'a [u8],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +185,7 @@ fn lines(
             if p.pos == end {
                 continue;
             }
+            let raw = data[p.pos..end].trim_ascii_end();
             let wrong = match p.record(keys, &mut values) {
                 Ok(issue) => {
                     p.space();
@@ -195,7 +198,7 @@ fn lines(
                 Err(Broken::Wrong(why)) => Some(Wrong::Syntax(why)),
             };
             let until = input.consumed + end as u64;
-            let record = Record { buf: data, text, values: &values, wrong, place, until };
+            let record = Record { buf: data, text, values: &values, wrong, place, until, raw };
             if each(&record, keys)?.is_break() {
                 return Ok(());
             }
@@ -342,6 +345,7 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
             loop {
                 let mut p = Parser { buf: data, pos: self.input.pos };
                 p.space();
+                let start = p.pos;
                 let wrong = match p.record(self.keys, &mut self.values) {
                     Ok(issue) => issue.map(Wrong::Issue),
                     Err(Broken::Unfinished) if self.input.last => return Err(self.cut_short()),
@@ -360,6 +364,7 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
                     wrong,
                     place: Place::Record(self.record),
                     until: self.input.consumed + p.pos as u64,
+                    raw: &data[start..p.pos],
                 };
                 if (self.each)(&record, self.keys)?.is_break() {
                     return Ok(Break(()));

@@ -158,8 +158,13 @@ impl Ui {
     /// Writes a result to stdout. A reader that has seen enough is no error. `false` if the result
     /// was lost in another way.
     pub fn print(&self, text: &str) -> bool {
+        self.write(text.as_bytes())
+    }
+
+    /// The same for something that need not be text.
+    pub fn write(&self, bytes: &[u8]) -> bool {
         let mut out = std::io::stdout().lock();
-        match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        match out.write_all(bytes).and_then(|()| out.flush()) {
             Err(e) if e.kind() != ErrorKind::BrokenPipe => {
                 self.say(&format!("cannot write the result: {e}"));
                 false

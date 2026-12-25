@@ -53,4 +53,7 @@ impl Connector for Json {
         let format = Text(format::Format { shape: config::shape(&config)? });
         Ok(Box::new(elver_files::sink::Files { place: place.for_errors(), format }))
     }
+    fn saved(&self, config: Value) -> Result<Box<dyn Source>> {
+        self.source(Place::saved(config, &config::ENDINGS)?)
+    }
 }

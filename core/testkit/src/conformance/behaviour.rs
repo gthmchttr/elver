@@ -208,7 +208,9 @@ fn secrets(ctx: &Ctx, role: Role) -> CheckResult {
     const CANARY: &str = "c4n4ry-9f31e7";
     let (settings, config) = match role {
         Role::Source => (&ctx.caps().source_settings, ctx.sandbox.source_settings()),
-        Role::Sink | Role::Errors => (&ctx.caps().sink_settings, ctx.sandbox.sink_settings()),
+        Role::Sink | Role::Errors | Role::Saved => {
+            (&ctx.caps().sink_settings, ctx.sandbox.sink_settings())
+        }
     };
     let secret: Vec<_> = settings.iter().filter(|s| s.secret).map(|s| s.name.clone()).collect();
     if secret.is_empty() {
@@ -231,7 +233,7 @@ fn secrets(ctx: &Ctx, role: Role) -> CheckResult {
             Request::Check,
             match role {
                 Role::Source => Request::Discover,
-                Role::Sink | Role::Errors => Request::LockTarget {
+                Role::Sink | Role::Errors | Role::Saved => Request::LockTarget {
                     pipeline: "conformance".into(),
                     streams: vec![drive::stream_id("secret")],
                     run_id: "secret".into(),

@@ -5,11 +5,11 @@ use crate::input::{Compression, Head, Part};
 use crate::list::Entry;
 use crate::open::{self, Opening, HELD};
 use crate::settings::Find;
-use crate::value::{Bad, Reader, NULL_KEY, UTF8};
+use crate::value::{Bad, Reader, NULL_KEY, REQUIRED, UTF8};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::*;
 use elver_sdk::rows::Column;
-use elver_sdk::{Cancel, LaneWriter, Snapshot, Source};
+use elver_sdk::{Cancel, LaneWriter, Raw, Reject, Snapshot, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -32,6 +32,8 @@ pub trait Format: Clone + Send + Sync + 'static {
     /// every row says it for itself, and `Row::read` counts the columns of the stream. Then a
     /// column may be missing in the sample, and types can be set for it all the same.
     const HEADER: bool;
+    /// What rows are written in, like `csv`.
+    const RAW: &'static str;
     type Guess: Guess;
     type Row<'a>: Row;
 
@@ -58,6 +60,20 @@ pub trait Format: Clone + Send + Sync + 'static {
         cancel: &Cancel,
         each: impl FnMut(&Self::Row<'_>) -> Result<()>,
     ) -> Result<()>;
+
+    /// The first line of a file with just these columns, if it needs one.
+    fn header(&self, _file: &str, _columns: &[(usize, &str)]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// Where a row is in its file.
+pub struct At {
+    /// What is counted, like `line`.
+    pub unit: &'static str,
+    /// From 1.
+    pub first: u64,
+    pub last: u64,
 }
 
 /// A row, valid only while its buffer is.
@@ -65,8 +81,13 @@ pub trait Row {
     /// Why the row is broken as such, whatever the values of its columns are. With `all`, whatever
     /// the row contains is wanted, so a column that the stream does not have is wrong too.
     fn wrong(&self, all: bool) -> Option<String>;
-    /// Where it is in the file, like `line 7`.
-    fn place(&self, part: &Part) -> Result<String>;
+    fn place(&self, part: &Part) -> Result<At>;
+    /// The row as it is in the file, without the end of its line.
+    fn raw(&self) -> &[u8];
+    /// The same with only these columns, given with their names. The row is not [`wrong`].
+    ///
+    /// [`wrong`]: Self::wrong
+    fn pick(&self, columns: &[(usize, &str)]) -> Vec<u8>;
     /// Appends a value to its column, or nothing at all if it does not fit.
     fn read(
         &self,
@@ -398,28 +419,63 @@ impl<F: Format> Work<'_, F> {
         Ok(())
     }
 
-    fn at(&self, file: &ViewFile, part: &Part, row: &F::Row<'_>) -> Result<String> {
-        Ok(format!("{}, {}", file.entry.name, row.place(part)?))
+    /// Why a row cannot be loaded, and with `keep` also what it was. `chosen` are the columns that
+    /// are loaded, if the user said so. The others may be nobody's business, so they are not kept.
+    fn reject<'r>(
+        &self,
+        (file, part, row): (&ViewFile, &Part, &'r F::Row<'_>),
+        why: String,
+        chosen: Option<&[usize]>,
+        keep: Option<&'r mut Headers>,
+    ) -> Result<Reject<'r>> {
+        let At { unit, first, last } = row.place(part)?;
+        let reject = |why| Reject::new(why).of(&file.entry.name).at(unit, first).until(last);
+        let Some(headers) = keep else { return Ok(reject(why)) };
+        let Some(chosen) = chosen else {
+            let header = headers.of(&file.entry.name, || part.header())?;
+            let raw = Raw { format: F::RAW, bytes: row.raw().into(), header };
+            return Ok(reject(why).raw(raw));
+        };
+        if row.wrong(false).is_some() {
+            let why = format!("{why} (its content is not saved, as only some columns are loaded)");
+            return Ok(reject(why));
+        }
+        let name = |c: &usize| Some((file.fields[*c]?, &*self.stream.schema.fields[*c].name));
+        let columns: Vec<_> = chosen.iter().filter_map(name).collect();
+        let header =
+            headers.of(&file.entry.name, || Ok(self.format.header(&file.entry.name, &columns)))?;
+        Ok(reject(why).raw(Raw { format: F::RAW, bytes: row.pick(&columns).into(), header }))
     }
 
-    /// The message for a value that was refused.
-    fn refused(
-        &self,
-        file: &ViewFile,
-        part: &Part,
-        row: &F::Row<'_>,
-        column: usize,
-        why: &str,
-    ) -> Result<String> {
-        let (name, reader) =
-            (&self.stream.schema.fields[column].name, &self.stream.readers[column]);
-        let at = self.at(file, part, row)?;
-        let hint = if reader.strict && why != UTF8 && why != NULL_KEY {
-            "; its type was worked out from the first rows, use types to set another"
+    /// Why a value was refused.
+    fn refused(&self, column: usize, why: &str) -> String {
+        let reader = &self.stream.readers[column];
+        if reader.strict && ![UTF8, NULL_KEY, REQUIRED].contains(&why) {
+            format!("{why}; its type was worked out from the first rows, use types to set another")
         } else {
-            ""
-        };
-        Ok(format!("{at}, column {name:?}: {why}{hint}"))
+            why.into()
+        }
+    }
+
+    fn name(&self, column: usize) -> &str {
+        &self.stream.schema.fields[column].name
+    }
+}
+
+/// The header of the file that is being read.
+#[derive(Default)]
+struct Headers(Option<(String, Option<Vec<u8>>)>);
+
+impl Headers {
+    fn of(
+        &mut self,
+        file: &str,
+        find: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    ) -> Result<Option<&[u8]>> {
+        if self.0.as_ref().is_none_or(|(name, _)| name != file) {
+            self.0 = Some((file.into(), find()?));
+        }
+        Ok(self.0.as_ref().and_then(|(_, header)| header.as_deref()))
     }
 }
 
@@ -577,30 +633,44 @@ impl<F: Format> Snapshot for View<F> {
             }
             None => None,
         };
-        let mut scratch = vec![];
+        let (mut scratch, mut headers) = (vec![], Headers::default());
         let mut built = out.rows();
+        let keeps = built.keeps_rejected();
         work.rows(&pieces, |file, part, row| {
+            let chosen = (!all).then_some(&columns[..]);
+            let this = (file, part, row);
             if let Some(wrong) = row.wrong(all) {
-                return built.reject_row(format!("{}: {wrong}", work.at(file, part, row)?));
+                let keep = keeps.then_some(&mut headers);
+                return built.reject_row(work.reject(this, wrong, chosen, keep)?);
             }
+            let mut bad = None;
             if let Some(filter) = &filter {
                 match key(file, row, filter.column, filter.reader, &mut scratch) {
                     Ok(key) if filter.keeps(key) => {}
                     Ok(_) => return Ok(()),
-                    Err(why) => {
-                        let why = work.refused(file, part, row, filter.column, why)?;
-                        return built.reject_row(why);
+                    Err(why) => bad = Some((filter.column, why)),
+                }
+            }
+            if bad.is_none() {
+                for (column, builder) in columns.iter().zip(built.columns()) {
+                    let Some(field) = file.fields[*column] else {
+                        builder.append_null();
+                        continue;
+                    };
+                    if let Err(why) = row.read(field, &readers[*column], &mut scratch, builder) {
+                        bad = Some((*column, why));
+                        break;
                     }
                 }
             }
-            for (column, builder) in columns.iter().zip(built.columns()) {
-                let Some(field) = file.fields[*column] else {
-                    builder.append_null();
-                    continue;
-                };
-                if let Err(why) = row.read(field, &readers[*column], &mut scratch, builder) {
-                    return built.reject_row(work.refused(file, part, row, *column, why)?);
-                }
+            if bad.is_none() {
+                bad = built.missing().map(|c| (columns[c], REQUIRED));
+            }
+            if let Some((column, why)) = bad {
+                let keep = keeps.then_some(&mut headers);
+                let why = work.refused(column, why);
+                let reject = work.reject(this, why, chosen, keep)?;
+                return built.reject_row(reject.column(work.name(column)));
             }
             built.end_row()
         })?;

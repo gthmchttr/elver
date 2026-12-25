@@ -40,6 +40,7 @@ lacks is null for its rows.
 | `skip_rows` | `0` | lines to leave out at the top of each file |
 | `null` | empty | what stands for null: a text or a list, like `["", "NULL"]` |
 | `quoted_null` | `false` | treat it as null inside quotes too |
+| `short_rows` | `reject` | rows that end too early: `reject` makes them bad rows, `null` fills the rest with null |
 | `types` | | column types, see below |
 | `infer_types` | `true` | work out the types that are not set; if `false` they are text |
 | `sample_rows` | `10000` | rows of each stream looked at for that; `0` for all |
@@ -70,7 +71,11 @@ like `1.10`, dates like `01/02/2024`, and columns that mix kinds. Set `decimal` 
 
 **A later value that does not fit is never rounded, cut or turned into null.** Its row is rejected,
 with file, line and column in the message, but not the value. The load fails when there are more
-than `max_rejected` such rows, 0 by default. Then set the type, or `sample_rows: 0`.
+than `max_rejected` such rows, 0 by default. Then set the type, or `sample_rows: 0`. With
+`errors: true`, bad rows are saved exactly as they are in the file, together with its header.
+
+Text after a closing quote makes a bad row as well. It may take several lines, up to where the row
+would end by the rules of CSV, and the message names all of them.
 
 A quote that is never closed always fails the load, as everything after it would be lost.
 

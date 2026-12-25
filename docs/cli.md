@@ -10,6 +10,7 @@ elver check orders.yaml     # is the file valid, can both ends be reached?
 elver preview orders.yaml   # a few rows; touches no destination
 elver plan orders.yaml      # what a run would do, and why
 elver run orders.yaml       # load
+elver errors orders.yaml orders > fix.csv   # saved bad rows, as they were
 elver status orders.yaml    # past runs, and how far each stream is loaded
 ```
 

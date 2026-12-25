@@ -82,7 +82,8 @@ them.
 **A later value that does not fit is never rounded, cut or turned into null.** That includes `1.0` or
 `"1"` in a `bigint` column. Its row is rejected, with file, line and column in the message, but not
 the value. The load fails when there are more than `max_rejected` such rows, 0 by default. Then set
-the type, or `sample_rows: 0`.
+the type, or `sample_rows: 0`. With `errors: true`, bad rows are saved exactly as they are in the
+file.
 
 A type that you set takes every value that it can hold: `7.0` and `"7"` are 7 in a `bigint` column,
 and anything is text in a `text` column. A `double` that you set is rounded to the nearest one.

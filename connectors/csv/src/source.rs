@@ -3,12 +3,13 @@
 use crate::config::{Read, ENDINGS};
 use crate::input::{rows, Row};
 use crate::split::split;
+use crate::token::Dialect;
 use crate::value;
 use elver_files::cursor::Key;
 use elver_files::input::{preamble, Head, Part};
 use elver_files::list::Entry;
-use elver_files::source::{self, Format, Guess, Looked, Opened};
-use elver_files::value::{Bad, Reader, TextGuess};
+use elver_files::source::{self, At, Format, Guess, Looked, Opened};
+use elver_files::value::{Bad, Reader, TextGuess, NULL_KEY};
 use elver_sdk::protocol::{ColumnType, Field};
 use elver_sdk::rows::Column;
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
@@ -36,7 +37,8 @@ pub struct CsvRow<'a> {
     row: &'a Row<'a>,
     /// Fields in every other row.
     width: usize,
-    nulls: &'a value::Nulls,
+    config: &'a Read,
+    delimiter: u8,
 }
 
 impl source::Row for CsvRow<'_> {
@@ -45,15 +47,32 @@ impl source::Row for CsvRow<'_> {
         let found = self.row.fields.len();
         if self.row.torn {
             Some("text after a closing quote".into())
-        } else if found != self.width {
-            Some(format!("{found} fields, but the other rows have {}", self.width))
+        } else if found > self.width || (found < self.width && !self.config.short_rows) {
+            let s = if found == 1 { "" } else { "s" };
+            Some(format!("{found} field{s}, but the other rows have {}", self.width))
         } else {
             None
         }
     }
 
-    fn place(&self, part: &Part) -> Result<String> {
-        Ok(format!("line {}", part.line(self.row.line)?))
+    fn place(&self, part: &Part) -> Result<At> {
+        let first = part.line(self.row.line)?;
+        // The last line of a file may lack its line break.
+        let more = (self.row.until.lines - self.row.line).saturating_sub(1);
+        Ok(At { unit: "line", first, last: first + more })
+    }
+
+    fn raw(&self) -> &[u8] {
+        self.row.raw
+    }
+
+    fn pick(&self, columns: &[(usize, &str)]) -> Vec<u8> {
+        let fields = columns.iter().map(|(i, _)| {
+            let Some(f) = self.row.fields.get(*i) else { return &[][..] };
+            let quote = usize::from(f.quoted);
+            &self.row.buf[f.start as usize - quote..f.end as usize + quote]
+        });
+        fields.collect::<Vec<_>>().join(&self.delimiter)
     }
 
     #[inline]
@@ -64,7 +83,14 @@ impl source::Row for CsvRow<'_> {
         scratch: &mut Vec<u8>,
         out: &mut Column,
     ) -> Result<(), Bad> {
-        value::read(reader, self.row, &self.row.fields[column], self.nulls, scratch, out)
+        let Some(field) = self.row.fields.get(column) else {
+            if !reader.nullable {
+                return Err(NULL_KEY);
+            }
+            out.append_null();
+            return Ok(());
+        };
+        value::read(reader, self.row, field, &self.config.nulls, scratch, out)
     }
 
     fn key<'a>(
@@ -73,9 +99,9 @@ impl source::Row for CsvRow<'_> {
         reader: &Reader,
         scratch: &'a mut Vec<u8>,
     ) -> Result<Option<Key<'a>>, Bad> {
-        let field = &self.row.fields[column];
+        let Some(field) = self.row.fields.get(column) else { return Ok(None) };
         let bytes = self.row.bytes(field);
-        if self.nulls.matches(bytes, field.quoted) {
+        if self.config.nulls.matches(bytes, field.quoted) {
             return Ok(None);
         }
         let bytes = if field.doubled {
@@ -92,6 +118,7 @@ impl Format for Csv {
     const NAME: &'static str = "CSV";
     const ENDINGS: &'static [&'static str] = &ENDINGS;
     const HEADER: bool = true;
+    const RAW: &'static str = "csv";
     type Guess = Text;
     type Row<'a> = CsvRow<'a>;
 
@@ -124,7 +151,8 @@ impl Format for Csv {
                 return Ok(Break(()));
             }
             // Wrong rows are reported when they are read, with their line.
-            if !row.torn && width == names.len() && !(width > 1 && row.blank()) {
+            let whole = width == names.len() || (config.short_rows && width < names.len());
+            if !row.torn && whole && !(names.len() > 1 && row.blank()) {
                 for (field, guess) in row.fields.iter().zip(&mut guesses) {
                     if !config.nulls.matches(row.bytes(field), field.quoted) {
                         value::unescape(row, field, &mut scratch);
@@ -161,13 +189,27 @@ impl Format for Csv {
         cancel: &Cancel,
         mut each: impl FnMut(&CsvRow<'_>) -> Result<()>,
     ) -> Result<()> {
-        rows(part, self.config.dialect(&part.name), cancel, |row| {
+        let dialect = self.config.dialect(&part.name);
+        rows(part, dialect, cancel, |row| {
             // An empty line is no row, unless a row is one column that may be null.
             if row.fields.len() == width || !row.blank() {
-                each(&CsvRow { row, width, nulls: &self.config.nulls })?;
+                each(&CsvRow { row, width, config: &self.config, delimiter: dialect.delimiter })?;
             }
             Ok(Continue(()))
         })
+    }
+
+    fn header(&self, file: &str, columns: &[(usize, &str)]) -> Option<Vec<u8>> {
+        let Dialect { delimiter, quote } = self.config.dialect(file);
+        let name = |(_, name): &(usize, &str)| match quote.map(char::from) {
+            Some(q) if name.contains([q, delimiter.into(), '\n', '\r']) => {
+                format!("{q}{}{q}", name.replace(q, &format!("{q}{q}")))
+            }
+            _ => String::from(*name),
+        };
+        let names: Vec<_> = columns.iter().map(name).collect();
+        let line = names.join(&char::from(delimiter).to_string()) + "\n";
+        self.config.header.then(|| line.into())
     }
 }
 

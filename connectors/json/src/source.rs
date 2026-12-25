@@ -5,7 +5,7 @@ use crate::input::{next_line, records, Place, Record, Wrong};
 use crate::parse::{unescape, Issue, Keys, Kind};
 use elver_files::cursor::Key;
 use elver_files::input::{bad, preamble, Head, Part};
-use elver_files::source::{self, Format, Guess, Looked, Opened};
+use elver_files::source::{self, At, Format, Guess, Looked, Opened};
 use elver_files::value::{
     decimal, exact_float, integer, special_float, Bad, Reader, TextGuess, NULL_KEY, UTF8,
 };
@@ -115,11 +115,35 @@ impl source::Row for Record<'_> {
         })
     }
 
-    fn place(&self, part: &Part) -> Result<String> {
-        Ok(match self.place {
-            Place::Line(line) => format!("line {}", part.line(line)?),
-            Place::Record(n) => format!("record {n}"),
-        })
+    fn place(&self, part: &Part) -> Result<At> {
+        let (unit, n) = match self.place {
+            Place::Line(line) => ("line", part.line(line)?),
+            Place::Record(n) => ("record", n),
+        };
+        Ok(At { unit, first: n, last: n })
+    }
+
+    fn raw(&self) -> &[u8] {
+        self.raw
+    }
+
+    fn pick(&self, columns: &[(usize, &str)]) -> Vec<u8> {
+        let mut out = b"{".to_vec();
+        for (i, name) in columns {
+            let value = &self.values[*i];
+            if value.kind == Kind::Missing {
+                continue;
+            }
+            if out.len() > 1 {
+                out.push(b',');
+            }
+            out.extend(serde_json::Value::from(*name).to_string().bytes());
+            out.push(b':');
+            let quote = usize::from(matches!(value.kind, Kind::Text { .. }));
+            out.extend(&self.buf[value.start as usize - quote..value.end as usize + quote]);
+        }
+        out.push(b'}');
+        out
     }
 
     #[inline]
@@ -257,6 +281,7 @@ impl Format for Json {
     const NAME: &'static str = "JSON";
     const ENDINGS: &'static [&'static str] = &ENDINGS;
     const HEADER: bool = false;
+    const RAW: &'static str = "json";
     type Guess = Seen;
     type Row<'a> = Record<'a>;
 
@@ -279,7 +304,10 @@ impl Format for Json {
             // Wrong rows are reported when they are read.
             if let Some(why) = source::Row::wrong(record, true) {
                 if first_wrong.is_none() {
-                    first_wrong = Some(format!("{}: {why}", source::Row::place(record, &part)?));
+                    first_wrong = Some({
+                        let at = source::Row::place(record, &part)?;
+                        format!("{} {}: {why}", at.unit, at.first)
+                    });
                 }
                 return Ok(Continue(()));
             }

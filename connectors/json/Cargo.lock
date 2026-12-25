@@ -369,6 +369,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "elver-protocol",
+ "serde",
  "serde_json",
 ]
 

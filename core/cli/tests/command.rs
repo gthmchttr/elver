@@ -318,6 +318,19 @@ fn rejected_rows_are_counted_and_shown() {
     let said = p.elver(&["run", "p.yaml", "--json"]).code(0).json();
     assert_eq!(said["streams"][0]["rejected"]["count"], 5);
 
+    p.pipeline(0, "streams: [t: { max_rejected: 9, read: { cursor: at }, write: append }]");
+    std::fs::remove_file(p.path("b/target.json")).unwrap();
+    let said = p.elver(&["run", "p.yaml"]).code(0);
+    has(&said.out, &["will not be read again"]);
+
+    p.pipeline(0, "streams: [t]\nsettings: { errors: true, max_rejected: 50% }");
+    let said = p.elver(&["plan", "p.yaml"]).code(0);
+    has(&said.out, &["bad rows", "t_errors", "up to 50%"]);
+    let said = p.elver(&["run", "p.yaml"]).code(0);
+    has(&said.out, &["All of them are saved in t_errors."]);
+    let said = p.elver(&["run", "p.yaml", "--json"]).code(0).json();
+    assert_eq!(said["streams"][0]["errors"], "t_errors");
+
     p.pipeline(0, "streams: [t]");
     let said = p.elver(&["run", "p.yaml"]).code(1);
     has(&said.err, &["source table: row ", "destination changed: no", "max_rejected"]);
@@ -741,4 +754,17 @@ fn a_terminal_gets_color_a_live_line_and_nothing_too_wide() {
             assert!(line.chars().count() <= 44, "{line:?} in {text}");
         }
     }
+}
+
+/// Reading the rows back needs a real connector, whose own tests have it.
+#[test]
+fn saved_rows_can_only_be_asked_for_if_they_are_saved() {
+    let p = Place::new(5);
+    let said = p.elver(&["errors", "p.yaml", "t"]).code(2);
+    has(&said.err, &["the bad rows of t are not saved", "errors: true"]);
+    p.pipeline(0, "streams: [t]\nsettings: { errors: true }");
+    let said = p.elver(&["errors", "p.yaml", "x"]).code(2);
+    has(&said.err, &["the file has no stream \"x\""]);
+    let said = p.elver(&["errors", "p.yaml", "t"]).code(2);
+    has(&said.err, &["no bad rows are saved in t_errors", "the next run"]);
 }

@@ -38,7 +38,14 @@ fn open(source: &Client, stream: &str, mode: ReadMode) -> Result<()> {
 }
 
 fn plan(source: &Client, target_partitions: u32, max_rejected: u64) -> Result<StreamPlan> {
-    let spec = ReadSpec { columns: None, window: None, target_partitions, max_rejected, required: vec![], keep_rejected: false };
+    let spec = ReadSpec {
+        columns: None,
+        window: None,
+        target_partitions,
+        max_rejected,
+        required: vec![],
+        keep_rejected: false,
+    };
     match source.call(Request::PlanRead { stream: 0, spec })? {
         Response::ReadPlan(plan) => Ok(plan),
         other => panic!("{other:?}"),
@@ -180,7 +187,7 @@ fn a_value_that_breaks_the_inferred_type_is_a_bad_row() {
         line(odd);
         line(usual);
         let e = parse(&text, json!({"sample_rows": 50})).err().expect(odd);
-        assert_eq!(e.class, ErrorClass::BadData, "{odd}: {e}");
+        assert_eq!(e.class, ErrorClass::BadRows, "{odd}: {e}");
         assert!(e.message.starts_with("t.json, line 201, column \"odd one\": "), "{e}");
         assert!(!e.message.contains(odd), "the value is in the message: {e}");
         assert!(e.message.contains("use types"), "{e}");
@@ -261,7 +268,7 @@ fn keys_that_come_and_go() {
     text += "{\"a\": 2, \"late one\": {\"x\":  1}}\n{\"a\": 3}\n";
     let sample = json!({"sample_rows": 50});
     let e = parse(&text, sample.clone()).err().unwrap();
-    assert_eq!(e.class, ErrorClass::BadData);
+    assert_eq!(e.class, ErrorClass::BadRows);
     assert!(e.message.contains("line 201: the key \"late one\" was not in the first"), "{e}");
     let set = with(sample.clone(), json!({"types": {"late one": "json"}}));
     let got = parse(&text, set).unwrap();
@@ -278,7 +285,10 @@ fn keys_that_come_and_go() {
         columns: Some(vec!["a".into()]),
         window: None,
         target_partitions: 1,
-        max_rejected: 0, required: vec![], keep_rejected: false };
+        max_rejected: 0,
+        required: vec![],
+        keep_rejected: false,
+    };
     let planned = source.call(Request::PlanRead { stream: 0, spec }).unwrap();
     let Response::ReadPlan(plan) = planned else { panic!() };
     assert_eq!(read(&source, plan).unwrap().rows.len(), 202);
@@ -301,7 +311,7 @@ fn records_that_are_no_rows() {
         ("{\"a\": [1,]}", "a value is expected"),
     ] {
         let e = parse(format!("{good}\n{line}\n{good}"), json!({})).err().expect(line);
-        assert_eq!(e.class, ErrorClass::BadData, "{e}");
+        assert_eq!(e.class, ErrorClass::BadRows, "{e}");
         assert!(e.message.starts_with("t.json, line 3: ") && e.message.contains(why), "{e}");
     }
     let bytes = b"{\"a\": \"x\"}\n{\"a\": \"\xff\"}\n";
@@ -422,7 +432,7 @@ fn a_position_keeps_the_columns() {
     assert_eq!(second.schema.fields[1].ty, T::Float64);
     assert_eq!(second.rows, [[int(2), Cell::float(2.0), Cell::Bool(true)]]);
     write("3.json", "{\"id\": 3, \"v\": \"none\"}\n");
-    assert_eq!(resume(second.end.position).err().unwrap().class, ErrorClass::BadData);
+    assert_eq!(resume(second.end.position).err().unwrap().class, ErrorClass::BadRows);
 }
 
 // The sink.
@@ -453,8 +463,15 @@ impl Loader {
         let schema = table.schema.clone();
         let alter = status.schema.as_ref().map(|s| schema.changes_for(s)).transpose()?;
         let alter = alter.unwrap_or_default();
-        let load =
-            StreamLoad { schema, mode, key: vec![], changes: false, alter, dedup_cursor: None, errors: false };
+        let load = StreamLoad {
+            schema,
+            mode,
+            key: vec![],
+            changes: false,
+            alter,
+            dedup_cursor: None,
+            errors: false,
+        };
         self.client.call(Request::Prepare { streams: vec![load] }).map(drop)
     }
     fn write(&self, table: &TableDef, chunk: u32, rows: &[Row]) -> Result<()> {
@@ -733,4 +750,71 @@ fn settings_are_checked() {
         let message = refused(role, settings);
         assert!(message.contains(part), "{message}");
     }
+}
+
+/// Reads everything with bad rows kept: how many were good, and the source, line, column, content
+/// and header of each bad one.
+type Kept = (String, Option<i64>, String, String, String);
+fn kept(config: Value, columns: Option<&[&str]>, required: &[&str]) -> (usize, Vec<Kept>) {
+    let source = start(Role::Source, config).unwrap();
+    open(&source, "t", ReadMode::Table).unwrap();
+    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let spec = ReadSpec {
+        columns: columns.map(list),
+        window: None,
+        target_partitions: 2,
+        max_rejected: u64::MAX,
+        required: list(required),
+        keep_rejected: true,
+    };
+    let Response::ReadPlan(plan) = source.call(Request::PlanRead { stream: 0, spec }).unwrap()
+    else {
+        panic!()
+    };
+    let good = read(&source, plan).unwrap().rows.len();
+    let dir = tempdir().unwrap();
+    let lane = LaneSpec::new(dir.path(), "bad").unwrap();
+    let capture = Capture::bind(&lane).unwrap();
+    let request = Request::ReadRejected { stream: 0, lane, run_id: "r".into() };
+    let waiting = source.send(request).unwrap();
+    let sent = capture.accept(|| None).unwrap();
+    let rows = capture.read(sent, &errors_schema()).unwrap();
+    waiting.wait().unwrap();
+    let text = |c: &Cell| match c {
+        Null => String::new(),
+        Cell::Text(text) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let line = |c: &Cell| match c {
+        Cell::Int(n) => Some(*n),
+        _ => None,
+    };
+    let row = |r: &Row| (text(&r[3]), line(&r[4]), text(&r[5]), text(&r[7]), text(&r[9]));
+    let mut rows: Vec<_> = rows.iter().map(row).collect();
+    rows.sort();
+    (good, rows)
+}
+
+#[test]
+fn bad_rows_are_kept_as_they_were() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.json");
+    let row = |line, column: &str, raw: &str| {
+        ("t.json".into(), Some(line), column.into(), raw.into(), String::new())
+    };
+    let types = json!({"id": "bigint", "a \"b\"": "text"});
+    let lines =
+        "{\"id\": 1}\n  {\"id\": \"x\", \"a \\\"b\\\"\":\"\\u00e9\", \"c\":[1]} \r\n{\"id\":\n";
+    fs::write(&path, lines).unwrap();
+    let config = json!({"path": path, "types": types});
+    let whole = "{\"id\": \"x\", \"a \\\"b\\\"\":\"\\u00e9\", \"c\":[1]}";
+    let all = vec![row(2, "id", whole), row(3, "", "{\"id\":")];
+    assert_eq!(kept(config.clone(), None, &[]), (1, all));
+    let some = vec![row(2, "id", "{\"id\":\"x\",\"a \\\"b\\\"\":\"\\u00e9\"}"), row(3, "", "")];
+    assert_eq!(kept(config, Some(&["id", "a \"b\""]), &[]), (1, some));
+
+    // Records of a list are counted, and may take several lines.
+    fs::write(&path, "[{\"id\": 1},\n {\"id\":\n null} , {\"id\": 3}]").unwrap();
+    let bad = vec![row(2, "id", "{\"id\":\n null}")];
+    assert_eq!(kept(json!({"path": path}), None, &["id"]), (2, bad));
 }

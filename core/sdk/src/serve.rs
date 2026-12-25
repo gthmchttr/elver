@@ -248,7 +248,7 @@ impl<'a> Session<'a> {
                 let caps = &self.capabilities;
                 let (feature, accepted) = match role {
                     Role::Source => (Feature::Source, &caps.source_settings),
-                    Role::Sink | Role::Errors => (Feature::Sink, &caps.sink_settings),
+                    Role::Sink | Role::Errors | Role::Saved => (Feature::Sink, &caps.sink_settings),
                 };
                 caps.require(feature)?;
                 remember_secrets(accepted, &config);
@@ -257,6 +257,16 @@ impl<'a> Session<'a> {
                     Role::Source => self.source = Some(self.connector.source(config)?),
                     Role::Sink => self.sink = Some(self.connector.sink(config)?),
                     Role::Errors => self.sink = Some(self.connector.errors(config)?),
+                    Role::Saved => {
+                        self.capabilities.require(Feature::Source)?;
+                        let known = &self.capabilities.source_settings;
+                        let mut config = config;
+                        if let Some(all) = config.as_object_mut() {
+                            all.retain(|k, v| !v.is_null() && known.iter().any(|s| s.name == *k));
+                        }
+                        let config = settings::validate(known, config)?;
+                        self.source = Some(self.connector.saved(config)?);
+                    }
                 }
                 Response::Ok
             }

@@ -149,6 +149,8 @@ pub enum Role {
     /// A sink for nothing but rejected rows, next to the one for the data. Only used if that cannot
     /// commit several targets together.
     Errors,
+    /// A source for the rejected rows a sink with the same settings has saved.
+    Saved,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

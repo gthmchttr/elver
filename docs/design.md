@@ -84,7 +84,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - `auto`: `large` for a cursor from about 10 GB and for every source that resumes; one commit for a full read, which is then one moment in time.
 
 ## Data rules
-- A bad row fails the run. Quarantine is opt-in, with limits.
+- A bad row fails the run. Skipping and saving bad rows is opt-in, with limits.
 - Lossy conversions need explicit permission. Postgres `numeric` without precision becomes exact text.
 - Nested JSON and Postgres arrays travel as JSON text in v1.
 - Merge always deduplicates in core. DuckDB silently keeps the *first* duplicate in a batch; Postgres raises an error.
@@ -105,7 +105,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **Acknowledge.** After a commit the source is told what it may release. If a crash prevents that, the next run repeats it from the committed state.
 - **Position lost.** If a log was trimmed or a token expired, the source must say so. Skipping silently is the worst outcome.
 - **Groups.** Several streams can be read from one consistent view and committed together. If only some targets hold a receipt, that is reported as an error.
-- **Bad rows.** Rejecting fails the run unless the user allowed a number; then the count and the first reasons are reported.
+- **Bad rows.** Rejecting fails the run unless the user allowed a number; then the count and the first reasons are reported. The source keeps the rejected rows of a commit and sends them through a lane of their own once the others are done. They go to one more target in the same commit. A sink that commits only one target at a time gets a second process, which commits them just before the data, so that a crash can repeat but not lose them.
 - **Schema changes.** The runner computes safe ones (add, widen, allow null) and refuses the rest.
 - **Commit outcome.** A panic or a wrong receipt during a commit counts as *unknown*, never as failed, because a retry could load the data twice.
 

@@ -117,7 +117,6 @@ fn read(
 ) -> Result<Rows> {
     // Reading changes instead could make a source keep a log, which is no matter for a preview.
     source.info().capabilities.require(Feature::ReadTable).map_err(|e| source.blame(e))?;
-    let dir = LaneDir::new()?;
     // The options the pipeline gives this stream, if it has any for it.
     let same = |s: &&elver_config::Stream| {
         let namespace = s.source.namespace.is_none() || s.source.namespace == info.id.namespace;
@@ -143,24 +142,44 @@ fn read(
         Response::ReadPlan(plan) => plan,
         other => return source.unexpected(&other),
     };
-    let mut rows = Rows { schema: plan.schema, cells: vec![], all: true };
-    for (i, partition) in plan.partitions.into_iter().enumerate() {
+    let (batches, all) = batches(source, plan.partitions, limit, cancel)?;
+    let unshown = |e| Error::fatal(format!("the rows cannot be shown: {e}"));
+    let mut cells = vec![];
+    for batch in &batches {
+        cells.extend(format(batch, &plan.schema).map_err(unshown)?);
+    }
+    Ok(Rows { schema: plan.schema, cells, all })
+}
+
+/// The first rows of a stream that is open and planned, and whether those are all.
+pub fn batches(
+    source: &Connector,
+    partitions: Vec<Partition>,
+    limit: usize,
+    cancel: &Cancel,
+) -> Result<(Vec<RecordBatch>, bool)> {
+    let dir = LaneDir::new()?;
+    let (mut out, mut left) = (vec![], limit);
+    for (i, partition) in partitions.into_iter().enumerate() {
         let lane = LaneSpec::new(dir.path(), &i.to_string())?;
         let listener = UnixListener::bind(&lane.path)?;
         listener.set_nonblocking(true)?;
         let request = Request::ReadPartition { stream: 0, partition, lane: lane.clone() };
         let reply = source.send(request)?;
-        let left = limit - rows.cells.len();
         // One more than needed tells whether there are any others.
-        let (more, all) =
-            receive(source, &listener, &lane, &reply, left + 1, &rows.schema, cancel)?;
-        rows.all = all && more.len() <= left;
-        rows.cells.extend(more.into_iter().take(left));
-        if !rows.all {
-            break;
+        let more = left.saturating_add(1);
+        let (more, all) = receive(source, &listener, &lane, &reply, more, cancel)?;
+        let all = all && more.iter().map(RecordBatch::num_rows).sum::<usize>() <= left;
+        for batch in more {
+            let take = batch.num_rows().min(left);
+            left -= take;
+            out.push(batch.slice(0, take));
+        }
+        if !all {
+            return Ok((out, false));
         }
     }
-    Ok(rows)
+    Ok((out, true))
 }
 
 /// The first rows of a lane, and whether that was the whole lane.
@@ -170,9 +189,8 @@ fn receive(
     lane: &LaneSpec,
     reply: &InFlight,
     limit: usize,
-    schema: &Schema,
     cancel: &Cancel,
-) -> Result<(Vec<Vec<Cell>>, bool)> {
+) -> Result<(Vec<RecordBatch>, bool)> {
     // A short lane can be done before anyone has looked at it.
     let mut answer = None;
     let stream = loop {
@@ -197,8 +215,8 @@ fn receive(
     stream.set_nonblocking(false)?;
     // Reading blocks, so it happens on the side. It ends at the latest when the source does.
     let (tx, rx) = channel();
-    let (token, schema) = (lane.token.clone(), schema.clone());
-    std::thread::spawn(move || drop(tx.send(lane_rows(stream, &token, limit, &schema))));
+    let token = lane.token.clone();
+    std::thread::spawn(move || drop(tx.send(lane_batches(stream, &token, limit))));
     let got = loop {
         match rx.recv_timeout(POLL) {
             Ok(got) => break got,
@@ -221,28 +239,23 @@ fn receive(
     }
 }
 
-fn lane_rows(
-    stream: UnixStream,
-    token: &str,
-    limit: usize,
-    schema: &Schema,
-) -> Result<(Vec<Vec<Cell>>, bool)> {
+fn lane_batches(stream: UnixStream, token: &str, limit: usize) -> Result<(Vec<RecordBatch>, bool)> {
     let mut input = BufReader::new(stream);
     lane::read_header(&mut input, token)?;
     let mut reader = StreamReader::try_new(input, None).map_err(lane::broken)?;
-    let (mut cells, mut rows) = (vec![], 0);
-    let unshown = |e| Error::fatal(format!("the rows cannot be shown: {e}"));
+    let (mut out, mut rows, mut left) = (vec![], 0, limit);
     for batch in reader.by_ref() {
         let batch = batch.map_err(lane::broken)?;
         rows += batch.num_rows() as u64;
-        let take = batch.num_rows().min(limit - cells.len());
-        cells.extend(format(&batch.slice(0, take), schema).map_err(unshown)?);
-        if cells.len() == limit {
-            return Ok((cells, false));
+        let take = batch.num_rows().min(left);
+        left -= take;
+        out.push(batch.slice(0, take));
+        if left == 0 {
+            return Ok((out, false));
         }
     }
     lane::read_trailer(reader.get_mut(), rows)?;
-    Ok((cells, true))
+    Ok((out, true))
 }
 
 fn format(
@@ -355,7 +368,9 @@ mod tests {
             Field::new("id", ColumnType::Uuid, false),
             Field::new("n", ColumnType::Int64, true),
         ];
-        lane_rows(to, "t", limit, &Schema { fields })
+        let (batches, all) = lane_batches(to, "t", limit)?;
+        let schema = Schema { fields };
+        Ok((batches.iter().flat_map(|b| format(b, &schema).unwrap()).collect(), all))
     }
 
     #[test]

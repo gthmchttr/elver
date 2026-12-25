@@ -46,7 +46,14 @@ fn open(source: &Client, stream: &str, mode: ReadMode) -> Result<()> {
 }
 
 fn plan(source: &Client, target_partitions: u32, max_rejected: u64) -> Result<StreamPlan> {
-    let spec = ReadSpec { columns: None, window: None, target_partitions, max_rejected, required: vec![], keep_rejected: false };
+    let spec = ReadSpec {
+        columns: None,
+        window: None,
+        target_partitions,
+        max_rejected,
+        required: vec![],
+        keep_rejected: false,
+    };
     match source.call(Request::PlanRead { stream: 0, spec })? {
         Response::ReadPlan(plan) => Ok(plan),
         other => panic!("{other:?}"),
@@ -183,7 +190,7 @@ fn a_value_that_breaks_the_inferred_type_is_a_bad_row() {
         (0..200).for_each(|i| text += &format!("{i},{usual}\n"));
         text += &format!("200,{odd}\n201,{usual}\n");
         let e = parse(&text, json!({"sample_rows": 50})).err().expect(odd);
-        assert_eq!(e.class, ErrorClass::BadData, "{odd}: {e}");
+        assert_eq!(e.class, ErrorClass::BadRows, "{odd}: {e}");
         assert!(e.message.starts_with("t.csv, line 202, column \"odd one\": "), "{e}");
         assert!(!e.message.contains(odd), "the value is in the message: {e}");
         assert!(e.message.contains("use types"), "{e}");
@@ -251,11 +258,11 @@ fn dialects_headers_and_marks() {
 fn broken_rows_say_where_they_are() {
     let bad = |text: &[u8], line: u32, why: &str| {
         let e = parse(text, json!({})).err().unwrap();
-        assert_eq!(e.class, ErrorClass::BadData, "{e}");
+        assert_eq!(e.class, ErrorClass::BadRows, "{e}");
         assert!(e.message.starts_with(&format!("t.csv, line {line}")), "{e}");
         assert!(e.message.contains(why), "{e}");
     };
-    bad(b"a,b\n1,\"x\ny\"\n2\n", 4, "1 fields, but the other rows have 2");
+    bad(b"a,b\n1,\"x\ny\"\n2\n", 4, "1 field, but the other rows have 2");
     bad(b"a,b\n1,\"x\"y\n", 2, "text after a closing quote");
     bad(b"a,b\n1,x\n2,\xff\n", 3, "column \"b\": not valid UTF-8");
     let e = parse("a,b\n1,x\n2,\"y\n3,z\n", json!({})).err().unwrap();
@@ -306,7 +313,9 @@ fn partitions_give_the_same_rows_and_the_right_lines() {
     assert_eq!(many.rows, sorted);
     assert_eq!(many.rejected.count, 4);
     let line = |s: &String| {
-        s.split("line ").nth(1).unwrap().split(',').next().unwrap().parse::<usize>().unwrap()
+        let (_, at) = s.split_once("line").unwrap();
+        let digits = at.trim_start_matches(['s', ' ']);
+        digits.split([',', ' ', ':']).next().unwrap().parse::<usize>().unwrap()
     };
     let mut found: Vec<_> = many.rejected.samples.iter().map(line).collect();
     found.sort();
@@ -452,8 +461,15 @@ impl Loader {
         let schema = table.schema.clone();
         let alter = status.schema.as_ref().map(|s| schema.changes_for(s)).transpose()?;
         let alter = alter.unwrap_or_default();
-        let load =
-            StreamLoad { schema, mode, key: vec![], changes: false, alter, dedup_cursor: None, errors: false };
+        let load = StreamLoad {
+            schema,
+            mode,
+            key: vec![],
+            changes: false,
+            alter,
+            dedup_cursor: None,
+            errors: false,
+        };
         self.client.call(Request::Prepare { streams: vec![load] }).map(drop)
     }
     fn write(&self, table: &TableDef, chunk: u32, rows: &[Row]) -> Result<()> {
@@ -845,4 +861,152 @@ fn stream_names_cannot_leave_the_folder() {
     let outside: Vec<_> = visible(dir.path()).unwrap();
     assert_eq!(outside, [dir.path().join("out")]);
     assert_eq!(visible(Path::new(&dir.path().join("out"))).unwrap().len(), 4);
+}
+
+/// Reads everything with bad rows kept: how many were good, and the source, line, column, content
+/// and header of each bad one.
+type Kept = (String, Option<i64>, String, String, String);
+fn kept(config: Value, columns: Option<&[&str]>, required: &[&str]) -> (usize, Vec<Kept>) {
+    let source = start(Role::Source, config).unwrap();
+    open(&source, "t", ReadMode::Table).unwrap();
+    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let spec = ReadSpec {
+        columns: columns.map(list),
+        window: None,
+        target_partitions: 2,
+        max_rejected: u64::MAX,
+        required: list(required),
+        keep_rejected: true,
+    };
+    let Response::ReadPlan(plan) = source.call(Request::PlanRead { stream: 0, spec }).unwrap()
+    else {
+        panic!()
+    };
+    let good = read(&source, plan).unwrap().rows.len();
+    let dir = tempdir().unwrap();
+    let lane = LaneSpec::new(dir.path(), "bad").unwrap();
+    let capture = Capture::bind(&lane).unwrap();
+    let request = Request::ReadRejected { stream: 0, lane, run_id: "r".into() };
+    let waiting = source.send(request).unwrap();
+    let sent = capture.accept(|| None).unwrap();
+    let rows = capture.read(sent, &errors_schema()).unwrap();
+    waiting.wait().unwrap();
+    let text = |c: &Cell| match c {
+        Null => String::new(),
+        Cell::Text(text) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let line = |c: &Cell| match c {
+        Cell::Int(n) => Some(*n),
+        _ => None,
+    };
+    let row = |r: &Row| (text(&r[3]), line(&r[4]), text(&r[5]), text(&r[7]), text(&r[9]));
+    let mut rows: Vec<_> = rows.iter().map(row).collect();
+    rows.sort();
+    (good, rows)
+}
+
+#[test]
+fn bad_rows_are_kept_as_they_were() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.csv");
+    let text =
+        "\u{feff}made by hand\nid;\"a;b\";n\r\n1;x;5\r\n2;\"y;\nz\";odd\r\n3\r\n4;\"q\"w;1\r\n;v;7";
+    fs::write(&path, text).unwrap();
+    let config = json!({
+        "path": path, "delimiter": ";", "skip_rows": 1, "types": {"id": "bigint", "n": "bigint"},
+    });
+    let row = |line, column: &str, raw: &str, header: &str| {
+        ("t.csv".into(), Some(line), column.into(), raw.into(), header.into())
+    };
+    // With what they need to be a file again that these settings can read.
+    let head = "made by hand\nid;\"a;b\";n\r\n";
+    let all = [
+        row(4, "n", "2;\"y;\nz\";odd", head),
+        row(6, "", "3", head),
+        row(7, "", "4;\"q\"w;1", head),
+        row(8, "id", ";v;7", head),
+    ];
+    assert_eq!(kept(config.clone(), None, &["id"]), (1, all.to_vec()));
+
+    // What was not chosen is not kept either.
+    let head = "n;\"a;b\"\n";
+    let some = [row(4, "n", "odd;\"y;\nz\"", head), row(6, "", "", ""), row(7, "", "", "")];
+    assert_eq!(kept(config, Some(&["n", "a;b"]), &[]), (2, some.to_vec()));
+}
+
+#[test]
+fn rows_that_end_early_are_bad_or_filled_up() {
+    let text = "id,a,b\n1\n2,x\n\n3,y,z\n4,y,z,\n";
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.csv");
+    fs::write(&path, text).unwrap();
+    let got = read_with(json!({"path": path}), "t", 1, 9).unwrap();
+    assert_eq!((got.rows.len(), got.rejected.count), (1, 3));
+    let got = read_with(json!({"path": path, "short_rows": "null"}), "t", 1, 9).unwrap();
+    let rows = [vec![int(1), Null, Null], vec![int(2), t("x"), Null], vec![int(3), t("y"), t("z")]];
+    assert_eq!((&got.rows[..], got.rejected.count), (&rows[..], 1));
+    // Part of the key cannot be missing.
+    let config = json!({"path": path, "short_rows": "null", "key": "b"});
+    assert_eq!(read_with(config, "t", 1, 9).unwrap().rejected.count, 3);
+}
+
+/// Bad rows have a place of their own, wherever the data goes, and can be read from there.
+#[test]
+fn saved_rows_are_found_again() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    for (path, file, header) in [
+        (d.join("out"), "out/t_errors/t_errors-000001.csv", true),
+        (d.join("{stream}.tsv"), "t_errors.tsv", true),
+        (d.join("one.csv.gz"), "t_errors.csv.gz", false),
+    ] {
+        let config = json!({"path": path, "header": header, "null": "-"});
+        let sink = start(Role::Errors, config.clone()).unwrap();
+        let (pipeline, run_id) = ("p".into(), "r".into());
+        let streams = vec![id("t_errors")];
+        sink.call(Request::LockTarget { pipeline, streams, run_id }).unwrap();
+        let load = StreamLoad {
+            schema: errors_schema(),
+            mode: WriteMode::Replace,
+            key: vec![],
+            changes: false,
+            dedup_cursor: None,
+            alter: vec![],
+            errors: true,
+        };
+        sink.call(Request::Prepare { streams: vec![load] }).unwrap();
+        let time = Cell::Int(1_700_000_000_000_000);
+        // Contents that look like something else.
+        let row = vec![
+            t("0123"),
+            t("r"),
+            time,
+            t("a.csv"),
+            int(3),
+            Null,
+            t("bad"),
+            t("007"),
+            t("csv"),
+            t("2024-01-01\n"),
+        ];
+        let lane = LaneSpec::new(d, "lane").unwrap();
+        sink.call(Request::BindLane { lane: lane.clone() }).unwrap();
+        let slot = Slot { chunk: 0, stream: 0, partition: 0 };
+        let waiting = sink.send(Request::WriteLane { lane: lane.clone(), slot }).unwrap();
+        let mut feed = Feed::connect(&lane, &errors_schema()).unwrap();
+        feed.send(&[row.clone()]).unwrap();
+        feed.finish().unwrap();
+        waiting.wait().unwrap();
+        let _ = fs::remove_file(&lane.path);
+        let streams = vec![StreamCommit { staged_rows: 1, state: json!({}) }];
+        sink.call(Request::Commit(CommitSpec { chunk: 0, last: true, streams })).unwrap();
+        assert!(d.join(file).exists(), "{file}");
+
+        let saved = start(Role::Saved, config).unwrap();
+        open(&saved, "t_errors", ReadMode::Table).unwrap();
+        let got = read(&saved, plan(&saved, 1, 0).unwrap()).unwrap();
+        assert_eq!(names(&got.schema), names(&errors_schema()));
+        assert_eq!(got.rows, [row], "{file}");
+    }
 }

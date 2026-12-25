@@ -201,6 +201,7 @@ pub fn run(
                 "source": s.source, "target": s.target, "rows": s.rows,
                 "seconds": time.as_secs_f64(),
                 "rejected": {"count": s.rejected.count, "samples": s.rejected.samples},
+                "errors": s.errors,
                 "commits": s.commits, "retries": s.retries,
                 "waiting": s.waiting.as_ref().map(|w| json!({
                     "column": w.column, "value": cursor_value(&w.value), "certain": w.certain,
@@ -287,6 +288,13 @@ fn summary(
         }
         if n > s.rejected.samples.len() as u64 {
             writeln!(out, "  and {} more", number(n - s.rejected.samples.len() as u64)).unwrap();
+        }
+        if let Some(errors) = s.errors.as_ref().filter(|_| s.failure.is_none()) {
+            writeln!(out, "  All of them are saved in {}.", clean(errors)).unwrap();
+        } else if s.reads_on {
+            let why = "They will not be read again, unless they change. With `errors: true` such \
+                       rows are saved";
+            writeln!(out, "  {}", style.wrap(why, 2)).unwrap();
         }
     }
     out
