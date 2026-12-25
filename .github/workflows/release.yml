@@ -6,7 +6,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [.github/workflows/release.yml, install.sh, tools/**]
+    paths: [.github/workflows/release.yml, install.sh, docker/**, tools/**]
 
 permissions:
   contents: read
@@ -104,10 +104,28 @@ jobs:
       - name: Install from these archives with install.sh
         run: tools/smoke-install.sh dist
 
+  # docker.yml makes the image again from the published release. This one shows that it works.
+  image:
+    needs: build
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: dist-*, path: dist, merge-multiple: true }
+      - run: python3 tools/release.py checksums dist
+      - run: docker/image.sh dist image
+      - run: docker build --tag elver:test image
+      - run: docker/smoke.sh elver:test "$(python3 tools/release.py version)"
+
   # The only job that may write. It runs no program that was built or downloaded here.
   release:
     if: github.event_name == 'push'
-    needs: [build, connectors, install]
+    needs: [build, connectors, install, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

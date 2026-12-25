@@ -39,6 +39,7 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/files` | What connectors for files have in common |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
 | `connectors/` | One independent project per connector: `csv`, `json`, `duckdb`, `postgres`, `sqlite` |
+| `docker/` | The Docker image and its test |
 | `docs/cli.md` | The command, its output and exit codes |
 | `docs/pipeline-file.md` | Everything a pipeline file can say |
 | `docs/design.md` | Decisions and why |

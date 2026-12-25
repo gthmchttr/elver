@@ -2,6 +2,7 @@
 """The steps of a release that are worth testing. .github/workflows/release.yml calls them.
 
     release.py projects                  one "<program> <project directory>" per line
+    release.py version                   the version of the code
     release.py check-version TAG         TAG must be "v" plus the version in every Cargo.toml
     release.py check-ci REPO SHA         CI and Connectors must have passed for this commit on main
     release.py licences PROGRAM OUT      third-party licences of a program (needs cargo-about)
@@ -187,6 +188,7 @@ def checksums(folder, root=ROOT):
 def main(argv):
     commands = {
         "projects": (0, lambda: print("\n".join(f"{p} {d}" for p, d in projects()))),
+        "version": (0, lambda: print(versions()["core/Cargo.toml"])),
         "check-version": (1, check_version),
         "check-ci": (2, check_ci),
         "licences": (2, licences),

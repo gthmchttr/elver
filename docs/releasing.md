@@ -41,6 +41,21 @@ sh install.sh --dir DIR --version 0.1.0 duckdb
 ```
 `ELVER_BASE_URL` names a mirror laid out like the releases page.
 
+## Docker image
+Publishing a release starts the **Docker** workflow. It downloads the archives of the release, checks
+them, tries the image on both processors and pushes it to `ghcr.io/gthmchttr/elver` as `X.Y.Z`, `X.Y`
+and, for the latest release, `latest`. To repeat it, start the workflow by hand with the tag.
+
+The image has `elver`, every connector and their licences, on a system without a shell
+([distroless](https://github.com/GoogleContainerTools/distroless)). `docker/image.sh` lays out the
+files, `docker/smoke.sh` is the test. A new package on ghcr.io can start out private: its settings on
+GitHub make it public, once.
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -e PG_URL ghcr.io/gthmchttr/elver run orders.yaml
+```
+`--user` lets it write to your directory, and makes the files yours.
+
 ## Third-party licences
 `cargo-about` collects them from the crates (`tools/about.toml`; a licence not accepted there fails
 the release), and `NOTICE` files are added. Code that is not a crate goes in
