@@ -301,9 +301,9 @@ pub fn table(mut style: Style, columns: &[Column], rows: &[Vec<Cell>]) -> (Strin
         widths.iter().map(|w| w + each).sum::<usize>() + once
     };
     let limit = style.width.unwrap_or(usize::MAX);
-    // Values matter more than lines.
-    style.boxes &= total(&widths, true) <= limit || total(&widths, false) > limit;
     let wraps = columns.iter().any(|c| c.room == Room::Wrap);
+    // Values matter more than lines. Wrapped text needs no such choice.
+    style.boxes &= wraps || total(&widths, true) <= limit || total(&widths, false) > limit;
     while total(&widths, style.boxes) > limit {
         let widest = widths.iter().enumerate().filter(|(i, _)| columns[*i].room != Room::Whole);
         match widest.max_by_key(|(_, w)| **w) {
@@ -312,6 +312,7 @@ pub fn table(mut style: Style, columns: &[Column], rows: &[Vec<Cell>]) -> (Strin
             _ => break,
         }
     }
+    style.boxes &= total(&widths, true) <= limit;
 
     let edge = if style.boxes { style.dim("│") } else { String::new() };
     let rule = |left: char, middle: char, right: char| {
@@ -559,8 +560,14 @@ mod tests {
         let (text, _) = table(Style { color: true, ..boxes }, &columns, &rows);
         assert!(text.contains(" \x1b[36mx\x1b[0m "), "{text}");
         let short = [vec![cell("x"), cell("a dozen char")]];
-        let (text, _) = table(Style { width: Some(17), ..boxes }, &columns, &short);
+        let cut = [text_column("a"), text_column("why")];
+        let (text, _) = table(Style { width: Some(17), ..boxes }, &cut, &short);
         assert_eq!(text, "  a  why\n  x  a dozen char\n", "all fits without the lines");
+        let wraps = [vec![cell("x"), cell("this needs one more")]];
+        let (text, _) = table(Style { width: Some(25), ..boxes }, &columns, &wraps);
+        assert!(text.starts_with('╭') && text.lines().count() == 6, "wraps instead: {text}");
+        let (text, _) = table(Style { width: Some(18), ..boxes }, &columns, &rows);
+        assert_eq!(text, "  a  why\n  x  one two\n     three four\n  y  /a/long/path\n     /x\n");
         let (text, _) = table(PLAIN, &columns, &rows);
         assert_eq!(text, "  a  why\n  x  one two three four\n  y  /a/long/path/x\n");
     }

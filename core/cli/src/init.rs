@@ -157,8 +157,8 @@ fn starter(from: &Side, to: &Side) -> String {
     out
 }
 
-/// `name:`, with a value if it should come from the environment, and what it means.
-fn setting(s: &Setting, prefix: &str) -> (String, String) {
+/// What a setting is for, the values it takes and what it is if left out.
+pub fn meaning(s: &Setting) -> String {
     let mut help = clean(&s.help);
     if let SettingKind::Choice { options } = &s.kind {
         write!(help, "; one of {}", options.join(", ")).unwrap();
@@ -166,6 +166,11 @@ fn setting(s: &Setting, prefix: &str) -> (String, String) {
     if let Some(default) = s.default.as_ref().filter(|_| !s.secret) {
         write!(help, "; {default} if left out").unwrap();
     }
+    help
+}
+
+/// `name:`, with a value if it should come from the environment, and what it means.
+fn setting(s: &Setting, prefix: &str) -> (String, String) {
     let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let name = if s.name.chars().all(plain) {
         s.name.clone()
@@ -178,7 +183,7 @@ fn setting(s: &Setting, prefix: &str) -> (String, String) {
     } else {
         String::new()
     };
-    (format!("{name}:{value}"), help)
+    (format!("{name}:{value}"), meaning(s))
 }
 
 #[cfg(test)]

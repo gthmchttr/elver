@@ -436,6 +436,7 @@ fn one_ctrl_c_is_enough_for_a_stuck_connector_in_every_command() {
         &["plan", "mute.yaml"],
         &["run", "mute.yaml"],
         &["init", "--from", "mute"],
+        &["connectors"],
     ] {
         let mut c = p.command(args);
         c.env("ELVER_CONNECTORS", p.path("bin"));
@@ -589,6 +590,92 @@ fn preview_finds_streams_and_reports_trouble() {
     p.nothing_left();
 }
 
+/// The cells of a line that starts with `first`.
+#[track_caller]
+fn cells<'a>(text: &'a str, first: &str) -> Vec<&'a str> {
+    let lines = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>());
+    lines
+        .into_iter()
+        .find(|l| l.first() == Some(&first))
+        .unwrap_or_else(|| panic!("no line {first:?} in:\n{text}"))
+}
+
+#[test]
+fn connectors_lists_what_each_installed_one_can_do() {
+    let p = Place::new(0);
+    let said = p.elver(&["connectors"]).code(0);
+    let head = cells(&said.out, "connector");
+    assert_eq!(head[2..], ["full", "cursor", "resume", "append", "replace", "merge"]);
+    assert_eq!(cells(&said.out, "fake")[2..], ["yes", "no", "no", "yes", "yes", "no"]);
+    assert_eq!(cells(&said.out, "ledger")[2..], ["yes"; 6]);
+    has(&said.out, &["elver connectors fake"]);
+    p.nothing_left();
+}
+
+#[test]
+fn connectors_explains_one_in_detail() {
+    let p = Place::new(0);
+    let out = p.elver(&["connectors", "fake"]).code(0).out;
+    assert_eq!(cells(&out, "read")[..3], ["read", "full", "yes"]);
+    has(&out, &["generated rows never change", "only totals are kept"]);
+    has(
+        &out,
+        &["rows", "How many rows to generate", "required", "Rows per batch; 1000 if left out"],
+    );
+    assert!(!out.contains("ledger"));
+    p.nothing_left();
+}
+
+#[test]
+fn connectors_gives_machines_the_same_facts() {
+    let p = Place::new(0);
+    let all = p.elver(&["connectors", "--json"]).code(0).json();
+    let names: Vec<_> = all["connectors"].as_array().unwrap().iter().map(|c| &c["name"]).collect();
+    assert_eq!(names, ["fake", "ledger", "table"]);
+    let one = p.elver(&["connectors", "fake", "--json"]).code(0).json();
+    assert_eq!(one["connectors"].as_array().unwrap().len(), 1);
+    let fake = &one["connectors"][0];
+    assert_eq!(fake["read"]["full"], json!({"supported": true}));
+    let no = json!({"supported": false, "why": "only totals are kept"});
+    assert_eq!(fake["write"]["merge"], no);
+    assert_eq!(fake["source_settings"][0]["name"], "rows");
+}
+
+#[test]
+fn connectors_that_are_missing_or_broken_are_explained() {
+    let p = Place::new(0);
+    let said = p.elver(&["connectors", "oracle"]).code(2);
+    has(&said.err, &["elver-connector-oracle was not found", "found: fake, ledger, table"]);
+    assert_eq!(said.out, "");
+
+    std::fs::create_dir(p.path("bin")).unwrap();
+    p.write("bin/elver-connector-broken", "#!/bin/sh\nexit 3\n");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(p.path("bin/elver-connector-broken"), mode).unwrap();
+    let broken = |args: &[&str]| {
+        let mut c = p.command(args);
+        c.env("ELVER_CONNECTORS", p.path("bin")).stdout(Stdio::piped()).stderr(Stdio::piped());
+        finish(c.spawn().unwrap())
+    };
+    let said = broken(&["connectors"]).code(1);
+    assert_eq!(cells(&said.out, "ledger")[2..], ["yes"; 6], "the others are still shown");
+    has(&said.err, &["failed:", "broken", "next: "]);
+    broken(&["connectors", "broken"]).code(1);
+    let said = broken(&["connectors", "--json"]).code(1).json();
+    assert_eq!(said["status"], "failed");
+    assert_eq!(said["connectors"].as_array().unwrap().len(), 2);
+    has(said["problems"][0]["what"].as_str().unwrap(), &["broken"]);
+
+    // On its own, as it also looks next to itself.
+    std::fs::create_dir(p.path("alone")).unwrap();
+    std::fs::copy(ELVER, p.path("alone/elver")).unwrap();
+    let mut c = Command::new(p.path("alone/elver"));
+    c.arg("connectors").env_remove("ELVER_CONNECTORS").env("PATH", p.path("alone"));
+    let said = finish(c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).code(2);
+    has(&said.err, &["no connectors were found", "alone (next to elver)", "ELVER_CONNECTORS"]);
+    p.nothing_left();
+}
+
 /// Runs it in a terminal of `width` columns and returns everything written to it.
 fn terminal(p: &Place, args: &[&str], width: u16, env: &[(&str, &str)]) -> String {
     use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
@@ -632,6 +719,9 @@ fn a_terminal_gets_color_a_live_line_and_nothing_too_wide() {
         assert!(!said.contains('\x1b') && !said.contains('│'), "not a terminal: {said}");
     }
 
+    let text = terminal(&p, &["connectors"], 100, &[]);
+    has(&text, &["╭──", "\x1b[36mfake\x1b[0m", "\x1b[32myes\x1b[0m", "\x1b[33mno\x1b[0m"]);
+
     p.pipeline(0, "streams: [t]");
     p.source(9, |i| format!("a long value that needs more room than there is {i}"));
     let env = [("NO_COLOR", "1")];
@@ -642,6 +732,8 @@ fn a_terminal_gets_color_a_live_line_and_nothing_too_wide() {
         &["preview", "p.yaml"],
         &["status"],
         &["status", "p.yaml"],
+        &["connectors"],
+        &["connectors", "fake"],
     ] {
         let text = terminal(&p, args, 44, &env);
         for line in text.split(['\n', '\r']) {

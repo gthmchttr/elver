@@ -1,5 +1,6 @@
 //! The `elver` command.
 
+mod catalog;
 mod connectors;
 mod init;
 mod plan;
@@ -81,6 +82,17 @@ An existing file is never overwritten.")]
         /// Connector to write to, such as duckdb. If left out, one that is installed
         #[arg(long, value_name = "CONNECTOR")]
         to: Option<String>,
+    },
+    /// List the installed connectors and how each can read and write
+    #[command(after_help = "\
+\x1b[1;32mExamples:\x1b[0m
+  elver connectors              all of them, with the modes they support
+  elver connectors postgres     one, with its modes, limits and settings")]
+    Connectors {
+        /// The connector to describe in detail, such as postgres
+        name: Option<String>,
+        #[command(flatten)]
+        json: Json,
     },
     /// Is the file valid, are the connectors installed, can both ends be reached?
     #[command(after_help = "\
@@ -196,7 +208,8 @@ fn main() -> ExitCode {
         return FAILED.into();
     }
     let json = match &command {
-        Command::Check { json, .. }
+        Command::Connectors { json, .. }
+        | Command::Check { json, .. }
         | Command::Plan { json, .. }
         | Command::Run { json, .. }
         | Command::Status { json, .. } => json.json,
@@ -245,6 +258,9 @@ fn execute(
     match command {
         Command::Init { file, from, to } => {
             Ok(init::init(ui, connectors, &file, from, to, cancel)?)
+        }
+        Command::Connectors { name, json } => {
+            Ok(catalog::connectors(ui, connectors, name.as_deref(), json.json, cancel)?)
         }
         Command::Check { file, json } => {
             let pipeline = load(&file)?;

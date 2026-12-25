@@ -3,6 +3,7 @@
 From nothing to a load:
 
 ```sh
+elver connectors            # what is installed, and what it can do
 elver init orders.yaml --from postgres --to duckdb   # writes a commented file
 # fill in the settings
 elver check orders.yaml     # is the file valid, can both ends be reached?
@@ -19,6 +20,7 @@ elver status orders.yaml    # past runs, and how far each stream is loaded
 | Command | Does | Options |
 |---|---|---|
 | `init [file]` | Writes `pipeline.yaml`, or the file you name. Never overwrites one | `--from`, `--to`: connectors; if left out, installed ones |
+| `connectors [name]` | Lists the installed connectors and the ways each can read and write, or one in detail, with its limits and settings | `--json` |
 | `check <file>` | Reads the file, finds the connectors, reaches both ends | `--json` |
 | `plan <file>` | Says how each stream would be loaded, and why | `--state`, `--json` |
 | `preview <file> [stream]` | Shows rows of any source stream; without a name, the file's first one | `-n`, `--rows` (10) |
@@ -52,7 +54,7 @@ After an append by cursor, `run` says if rows with the newest value are not load
 `status` shows a run as `running`, `succeeded`, `failed`, `cancelled`, or `interrupted` if it was
 killed.
 
-`--json` writes one document to stdout and no progress. `check`, `plan` and `run` have a `status`
+`--json` writes one document to stdout and no progress. `connectors`, `check`, `plan` and `run` have a `status`
 (`succeeded`, `failed` or `cancelled`). A failure has `what`, `class`, `destination_changed` (`no`,
 `yes` or `unknown`), `destination` (how that is known) and `next`. If nothing could be started,
 failures are in `problems`; for a mistake in the file these have `file`, `line` and `column`
@@ -61,6 +63,9 @@ instead. Failures of single streams are in `streams[].failure`.
 Rows that wait are in `streams[].waiting` of `run`, with `column`, `value` and `certain`: `false` if
 only the source can tell whether there are any. `plan` has `newest_may_wait`, and `status` has
 `up_to`, where `inclusive` tells if rows with that very value are loaded.
+
+`connectors` has a list of `connectors`. Each has `read` and `write` with every mode as `supported`
+and, if it is not, `why`, and its `source_settings` and `sink_settings`.
 
 The value of a setting is never shown. Where a connector's message contains one, its name stands
 there instead, as in `cannot open <path>`.

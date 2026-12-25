@@ -71,21 +71,35 @@ impl Connectors {
         names
     }
 
-    fn missing(&self, name: &str) -> Failure {
+    /// Where connectors are looked for.
+    fn places(&self) -> String {
         let own = self.own.as_ref().map(|d| format!("{} (next to elver), ", d.display()));
         let variable = match &self.variable {
             Some(d) => format!("{} (from {VARIABLE})", d.display()),
             None => format!("{VARIABLE} (not set)"),
         };
+        format!("{}{variable} and the directories in PATH", own.unwrap_or_default())
+    }
+
+    /// For when there is not a single one.
+    pub fn none(&self) -> Failure {
+        failure(
+            format!("no connectors were found. Looked in {}", self.places()),
+            ErrorClass::Config,
+            format!("put them next to elver, or set {VARIABLE} to the directory they are in"),
+        )
+    }
+
+    fn missing(&self, name: &str) -> Failure {
         let found = match self.installed() {
             none if none.is_empty() => "none".into(),
             found => found.join(", "),
         };
         failure(
             format!(
-                "connector {name}: the program {PREFIX}{name} was not found. Looked in {}{variable} \
-                 and the directories in PATH. Connectors found: {found}",
-                own.unwrap_or_default()
+                "connector {name}: the program {PREFIX}{name} was not found. Looked in {}. \
+                 Connectors found: {found}",
+                self.places()
             ),
             ErrorClass::Config,
             format!(
