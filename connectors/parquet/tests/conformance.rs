@@ -71,7 +71,7 @@ impl Sandbox for Files {
         json!({"path": self.source, "key": *self.keys.lock().unwrap()})
     }
     fn sink_settings(&self) -> Value {
-        json!({"path": self.sink, "row_group_rows": self.group})
+        json!({"path": self.sink, "row_group_rows": self.group, "max_file_rows": self.group})
     }
     fn seed(&self, table: &TableDef, rows: &[Row]) -> Result<()> {
         self.keys.lock().unwrap().insert(table.name.clone(), json!(table.key));

@@ -1,5 +1,8 @@
 //! Column types, and how each reads from text.
 
+use elver_sdk::arrow::array::{ArrayRef, UInt32Array};
+use elver_sdk::arrow::compute::take;
+use elver_sdk::arrow::datatypes::DataType;
 use elver_sdk::protocol::ColumnType;
 use elver_sdk::rows::Column;
 use elver_sdk::{Error, Result};
@@ -65,6 +68,14 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// The same value for a number of rows.
+    pub fn repeat(&self, value: &str, rows: usize, lane: &DataType) -> Result<ArrayRef, Bad> {
+        let mut one = Column::of(lane);
+        self.read(value.as_bytes(), &mut vec![], &mut one)?;
+        let first = UInt32Array::from(vec![0; rows]);
+        take(&one.finish(), &first, None).map_err(|_| "a value that cannot be repeated")
+    }
+
     /// Appends a value written as text, or nothing at all if it does not fit.
     #[inline]
     pub fn read(

@@ -841,7 +841,7 @@ fn links_are_followed_and_settings_checked() {
         (Source, json!({"columns": ["a"]}), "header: false"),
         (Source, json!({"sample_rows": -1}), "negative"),
         (Sink, json!({"path": "x.csv", "compression": "gzip"}), "file name"),
-        (Sink, json!({"path": "x-{stream}"}), "must end in"),
+        (Sink, json!({"path": "x-{stream}.dat"}), "must end in"),
         (Sink, json!({"null": "a,b"}), "null cannot contain"),
         (Sink, json!({"quote": ""}), "quote cannot be empty"),
     ] {
@@ -1009,4 +1009,158 @@ fn saved_rows_are_found_again() {
         assert_eq!(names(&got.schema), names(&errors_schema()));
         assert_eq!(got.rows, [row], "{file}");
     }
+}
+
+fn below(folder: &Path) -> Vec<String> {
+    let mut out = vec![];
+    for entry in fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if name.starts_with('.') {
+            continue;
+        }
+        if entry.path().is_dir() {
+            out.extend(below(&entry.path()).into_iter().map(|inner| format!("{name}/{inner}")));
+        } else {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
+    rows.sort();
+    rows
+}
+
+#[test]
+fn rows_go_into_folders_and_come_back() {
+    let dir = tempdir().unwrap();
+    let day = |text: &str| {
+        let date = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap();
+        int((date - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days())
+    };
+    let table = table(&[("place", T::Text), ("day", T::Date), ("n", T::Int64)]);
+    let config = json!({"path": dir.path(), "partition_by": ["place", "month(day)"]});
+    let first = vec![
+        vec![t("IN"), day("2026-01-31"), int(1)],
+        vec![t("a/b=c%"), day("2026-02-01"), int(2)],
+        vec![Null, Null, int(3)],
+        vec![t(""), day("2026-01-01"), int(4)],
+        vec![t("IN"), day("2026-01-02"), int(5)],
+    ];
+    load(&config, "a", WriteMode::Append, &table, &first).unwrap();
+    let folder = dir.path().join("t");
+    let folders = |files: Vec<String>| -> Vec<String> {
+        files.iter().map(|f| f.rsplit_once('/').unwrap().0.to_string()).collect()
+    };
+    let null = "__HIVE_DEFAULT_PARTITION__";
+    let mut expected = vec![
+        "place=/day_month=2026-01".to_string(),
+        "place=IN/day_month=2026-01".to_string(),
+        format!("place={null}/day_month={null}"),
+        "place=a%2Fb%3Dc%25/day_month=2026-02".to_string(),
+    ];
+    expected.sort();
+    assert_eq!(folders(below(&folder)), expected);
+
+    // More files join them in one step, and a file of someone else stays.
+    fs::write(folder.join("place=IN/note.md"), "mine").unwrap();
+    let second =
+        vec![vec![t("IN"), day("2026-01-05"), int(6)], vec![t("US"), day("2026-01-05"), int(7)]];
+    load(&config, "b", WriteMode::Append, &table, &second).unwrap();
+    assert_eq!(fs::read_to_string(folder.join("place=IN/note.md")).unwrap(), "mine");
+    assert_eq!(below(&folder).iter().filter(|f| f.ends_with(".csv")).count(), 6);
+
+    let types = json!({"path": folder, "types": {"day": "date", "n": "bigint", "place": "text"}});
+    let got = read_with(types, "t", 3, 0).unwrap();
+    assert_eq!(names(&got.schema), ["day", "n", "place", "day_month"]);
+    let rows = got.rows.into_iter().map(|r| vec![r[2].clone(), r[0].clone(), r[1].clone()]);
+    let all = [first, second].concat();
+    assert_eq!(sorted(rows.collect()), sorted(all.clone()));
+
+    let other = with(config.clone(), json!({"partition_by": "place"}));
+    let e = load(&other, "c", WriteMode::Append, &table, &all).unwrap_err();
+    assert!(e.message.contains("another partition_by"), "{e}");
+    let e = load(&other, "c", WriteMode::Replace, &table, &all).unwrap_err();
+    assert!(e.message.contains("note.md"), "{e}");
+    fs::remove_file(folder.join("place=IN/note.md")).unwrap();
+    load(&other, "c", WriteMode::Replace, &table, &all).unwrap();
+    assert_eq!(below(&folder).len(), 5);
+    assert_eq!(visible(&dir.path().join(".elver/t/stage")).unwrap().len(), 0);
+
+    // Without rows there is still a file that says which columns there are.
+    load(&other, "d", WriteMode::Replace, &table, &[]).unwrap();
+    let files = below(&folder);
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read_to_string(folder.join(&files[0])).unwrap(), "place,day,n\n");
+}
+
+/// More than are kept open, in a lane and in all.
+#[test]
+fn many_folders_and_full_files() {
+    let dir = tempdir().unwrap();
+    let config = json!({"path": dir.path(), "partition_by": "v", "max_file_rows": 2});
+    let rows: Vec<_> = (0..1500).map(|i| pair(i, &(i % 300).to_string())).collect();
+    let table = pairs();
+    let (l, status) = Loader::lock(&config, "t", "a").unwrap();
+    l.prepare(&table, WriteMode::Replace, &status).unwrap();
+    rows.chunks(400).for_each(|rows| l.write(&table, 0, rows).unwrap());
+    l.commit(0, true, rows.len()).unwrap();
+    let files = below(&dir.path().join("t"));
+    assert!(files.len() >= 900, "{}", files.len());
+    for file in &files {
+        let lines = fs::read_to_string(dir.path().join("t").join(file)).unwrap().lines().count();
+        assert!((2..=3).contains(&lines), "{file} has {lines} lines");
+    }
+    let types = json!({"path": dir.path().join("t"), "types": {"v": "text"}});
+    assert_eq!(sorted(read_with(types, "t", 4, 0).unwrap().rows), sorted(rows));
+}
+
+#[test]
+fn folders_that_cannot_be_made_are_refused() {
+    let dir = tempdir().unwrap();
+    let table = table(&[("id", T::Int64), ("v", T::Text), ("x", T::Float64)]);
+    let refused = |more: Value, rows: &[Row]| {
+        let config = with(json!({"path": dir.path()}), more);
+        load(&config, "a", WriteMode::Append, &table, rows).unwrap_err()
+    };
+    for (settings, why) in [
+        (json!({"path": "one.csv", "partition_by": "v"}), "path is a single one"),
+        (json!({"partition_by": "w"}), "\"w\", which is no column"),
+        (json!({"partition_by": "x"}), "cannot use column \"x\""),
+        (json!({"partition_by": "month(v)"}), "cannot use column \"v\""),
+        (json!({"partition_by": ["v", "v"]}), "twice"),
+        (json!({"partition_by": 1}), "a column or a list"),
+        (json!({"max_file_rows": 0}), "more than 0"),
+        (json!({"max_file_size": "4 bananas"}), "a size like 256MB"),
+        (json!({"path": "s3://bucket/x"}), "only files on this machine"),
+        (json!({"path": "x/{date}"}), "not one of"),
+    ] {
+        let e = refused(settings, &[]);
+        assert!(e.class == ErrorClass::Config && e.message.contains(why), "{e}");
+    }
+    let long = [vec![int(1), t(&"secret".repeat(50)), Null]];
+    let e = refused(json!({"partition_by": "v"}), &long);
+    assert!(e.message.contains("too long") && !e.message.contains("secret"), "{e}");
+}
+
+#[test]
+fn a_cursor_may_be_the_name_of_a_folder() {
+    let dir = tempdir().unwrap();
+    for (day, id) in [("2026-01-01", 1), ("2026-01-02", 2), ("2026-01-03", 3)] {
+        let path = dir.path().join(format!("orders/day={day}/a.csv"));
+        put(&path, format!("id\n{id}\n").as_bytes()).unwrap();
+    }
+    let source = start(Role::Source, json!({"path": dir.path().join("orders")})).unwrap();
+    let streams = vec![StreamOpen { stream: id("orders"), cursor: Some("day".into()) }];
+    let open = OpenSpec { streams, mode: ReadMode::Table };
+    let Response::ReadOpened(ReadOpened { cursors }) =
+        source.call(Request::OpenRead(open)).unwrap()
+    else {
+        panic!()
+    };
+    let max = cursors[0].as_ref().unwrap().max.clone();
+    assert!(matches!(max, Some(CursorValue::Date(20456))), "{max:?}");
 }

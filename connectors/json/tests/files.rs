@@ -767,7 +767,7 @@ fn settings_are_checked() {
         (Role::Source, json!({"records": "a..b"}), "data.items"),
         (Role::Source, json!({"types": {"a": "strng"}}), "type of \"a\""),
         (Role::Source, json!({"sample_rows": -1}), "negative"),
-        (Role::Sink, json!({"path": "x-{stream}"}), "must end in .ndjson, .jsonl or .json"),
+        (Role::Sink, json!({"path": "x-{stream}.dat"}), "must end in .ndjson, .jsonl or .json"),
         (Role::Sink, json!({"path": "x.json", "compression": "gzip"}), "file name"),
     ] {
         let message = refused(role, settings);

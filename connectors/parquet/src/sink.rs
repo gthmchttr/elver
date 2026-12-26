@@ -64,7 +64,10 @@ impl sink::Format for Format {
         let writer = ArrowWriter::try_new(out, schema.clone(), Some(properties)).map_err(failed)?;
         let (file, groups) = writer.into_serialized_writer().map_err(failed)?;
         let file = Mutex::new((file, false));
-        Ok(Body { schema, columns: part.columns, limit: self.row_group_rows, groups, file })
+        // Every lane may still have a group when the file is full, so they are small.
+        let bytes = usize::try_from(part.max_bytes / 16).unwrap_or(GROUP_BYTES).min(GROUP_BYTES);
+        let limits = (self.row_group_rows, bytes);
+        Ok(Body { schema, columns: part.columns, limits, groups, file })
     }
 
     /// Copies the row groups as they are.
@@ -118,7 +121,8 @@ impl sink::Format for Format {
 pub struct Body {
     schema: SchemaRef,
     columns: Vec<Target>,
-    limit: usize,
+    /// Rows and bytes of one row group.
+    limits: (usize, usize),
     groups: ArrowRowGroupWriterFactory,
     /// And whether its end is written.
     file: Mutex<(SerializedFileWriter<File>, bool)>,
@@ -139,6 +143,10 @@ impl sink::Body for Body {
             file.1 = true;
         }
         Ok(file.0.bytes_written() as u64)
+    }
+
+    fn size(&self) -> u64 {
+        self.file.lock().unwrap().0.bytes_written() as u64
     }
 }
 
@@ -191,7 +199,7 @@ impl sink::Lane for Lane {
             if self.rows == 0 {
                 self.group = body.groups.create_column_writers(0).map_err(failed)?;
             }
-            let rows = (batch.num_rows() - at).min(body.limit - self.rows);
+            let rows = (batch.num_rows() - at).min(body.limits.0 - self.rows);
             let mut writers = self.group.iter_mut();
             for (column, field) in columns.iter().zip(fields) {
                 for leaf in compute_leaves(field, &column.slice(at, rows)).map_err(failed)? {
@@ -202,7 +210,7 @@ impl sink::Lane for Lane {
             at += rows;
             self.rows += rows;
             let bytes: usize = self.group.iter().map(|c| c.get_estimated_total_bytes()).sum();
-            if self.rows >= body.limit || bytes >= GROUP_BYTES {
+            if self.rows >= body.limits.0 || bytes >= body.limits.1 {
                 self.flush()?;
             }
         }

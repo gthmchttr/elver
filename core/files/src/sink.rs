@@ -18,10 +18,13 @@
 //! commit without making it look as if there was none. Everything is synced to disk before the
 //! step that depends on it, so this also holds after a power failure.
 //!
-//! What is renamed is a file for append and for a single file. To replace a folder it is a new
-//! folder that swaps places with the old one.
+//! What is renamed is a file if there is only one new. To replace a folder it is a new folder that
+//! swaps places with the old one. To add several files to a folder it is the same: the new folder
+//! then has links to the old files too.
 
-use crate::settings::{uncompressed, Compress, Place};
+use crate::layout::{file_name, unfold, By, Part as Of};
+use crate::settings::{Compress, Place};
+use crate::tree::{sync_folders, Names, Plan, Tree};
 use crate::write::Target as Column;
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::arrow::record_batch::RecordBatch;
@@ -59,6 +62,7 @@ pub trait Format: Clone + Send + Sync + 'static {
 }
 
 /// What a format has to know about a file before the first row.
+#[derive(Debug, Clone)]
 pub struct Part {
     /// All columns, with those that say what happened to a row if the load has changes.
     pub fields: Vec<Field>,
@@ -69,6 +73,8 @@ pub struct Part {
     /// that has rows.
     pub first: bool,
     pub rows_before: bool,
+    /// About how large it may get.
+    pub max_bytes: u64,
 }
 
 /// A file while its rows are written.
@@ -78,6 +84,8 @@ pub trait Body: Send + Sync + 'static {
     /// Called when all lanes are finished, and again if the commit is tried again. Returns the size
     /// that the file must have now. Unless `complete`, another part follows.
     fn end(&self, complete: bool) -> Result<u64>;
+    /// How large it is so far.
+    fn size(&self) -> u64;
 }
 
 /// The rows of one lane. They need not be in the file before [`finish`](Self::finish).
@@ -101,6 +109,13 @@ struct State {
     receipts: Vec<CommitReceipt>,
     /// Number of the newest file in a folder.
     sequence: u64,
+    /// The names of its folders for values.
+    #[serde(default)]
+    partition_by: Vec<String>,
+    /// The staged folder that got links to the old files and then took the target's place. What is
+    /// in there now is the old folder.
+    #[serde(default)]
+    grown: Option<PathBuf>,
     /// The staged file, relative to `stage/`, whose disappearance is the commit of this state.
     staged: Option<PathBuf>,
 }
@@ -125,6 +140,22 @@ struct Load {
     altered: bool,
 }
 
+/// Where the rows of one chunk are staged.
+enum Chunk<F: Format> {
+    /// For a target that is a single file.
+    One(Arc<Stage<F::Body>>),
+    Many(Arc<Tree<F>>),
+}
+
+impl<F: Format> Clone for Chunk<F> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::One(stage) => Self::One(stage.clone()),
+            Self::Many(tree) => Self::Many(tree.clone()),
+        }
+    }
+}
+
 /// The file one chunk is staged in. All lanes share it.
 struct Stage<B> {
     path: PathBuf,
@@ -140,18 +171,19 @@ struct Locked<F: Format> {
     format: F,
     run_id: String,
     stream: StreamId,
-    /// The name used in file names.
-    name: String,
+    names: Names,
+    /// Of the newest file, also of those only staged.
+    number: Arc<AtomicU64>,
     target: PathBuf,
     home: PathBuf,
     state: Mutex<State>,
     pending: Mutex<Option<Pending>>,
     load: Mutex<Option<Load>>,
-    stages: Mutex<HashMap<u32, Arc<Stage<F::Body>>>>,
+    stages: Mutex<HashMap<u32, Chunk<F>>>,
     _lock: File,
 }
 
-trait Context<T> {
+pub(crate) trait Context<T> {
     fn at(self, path: &Path) -> Result<T>;
 }
 impl<T> Context<T> for std::io::Result<T> {
@@ -202,28 +234,10 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
-/// A stream's name as one file name. Different names must stay different.
-fn file_name(stream: &StreamId) -> String {
-    let safe = |part: &str, dot: bool| {
-        let mut out = String::new();
-        for (i, c) in part.chars().enumerate() {
-            if c == '/' || c == '%' || c.is_control() || (c == '.' && (dot || i == 0)) {
-                out += &format!("%{:02X}", u32::from(c));
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    };
-    match &stream.namespace {
-        Some(space) => format!("{}.{}", safe(space, true), safe(&stream.name, false)),
-        None => safe(&stream.name, false),
-    }
-}
-
 impl<F: Format> elver_sdk::Sink for Files<F> {
     fn check(&self, _: &Cancel) -> Result<()> {
-        let target = self.place.target("check");
+        let example = StreamId { namespace: Some("check".into()), name: "check".into() };
+        let target = self.place.target(&example)?;
         let mut folder = parent(&target);
         while !folder.exists() {
             folder = parent(folder);
@@ -248,8 +262,7 @@ impl<F: Format> elver_sdk::Sink for Files<F> {
             return Err(Error::fatal("only one target can be locked at a time"));
         };
         let config = self.place.clone();
-        let name = file_name(stream);
-        let mut target = config.target(&name);
+        let mut target = config.target(stream)?;
         if fs::symlink_metadata(&target).is_ok_and(|m| m.is_symlink()) {
             // Replace what the link points at, not the link.
             target = fs::canonicalize(&target).at(&target)?;
@@ -274,10 +287,16 @@ impl<F: Format> elver_sdk::Sink for Files<F> {
 
         let mut locked = Locked {
             format: self.format.clone(),
+            names: Names {
+                stream: file_name(stream),
+                ending: self.format.ending(),
+                endings: F::ENDINGS,
+                compression: config.compression,
+            },
+            number: Arc::default(),
             config,
             run_id: run_id.into(),
             stream: stream.clone(),
-            name,
             target,
             home,
             state: Mutex::default(),
@@ -299,14 +318,13 @@ impl<F: Format> Locked<F> {
     /// Finishes or forgets what the last run left, and reads the state.
     fn recover(&mut self) -> Result<()> {
         let next = self.home.join("next.json");
-        if let Some(State { staged: Some(staged), .. }) = load(&next)? {
+        if let Some(State { staged: Some(staged), grown, .. }) = load(&next)? {
             if self.stage().join(staged).try_exists().at(&next)? {
                 // Before the staged file goes, or its absence would look like a commit.
                 remove(&next)?;
                 sync(&self.home)?;
             } else {
-                self.sync_target()?;
-                self.settle()?;
+                self.arrived(grown.as_deref())?;
             }
         }
         let state: State = load(&self.home.join("state.json"))?.unwrap_or_default();
@@ -336,6 +354,16 @@ impl<F: Format> Locked<F> {
         Ok(())
     }
 
+    /// What is left to do after a commit.
+    fn arrived(&self, grown: Option<&Path>) -> Result<()> {
+        self.sync_target()?;
+        if let Some(old) = grown {
+            // Someone may have added a file between the links and the swap.
+            link_missing(&self.stage().join(old), &self.target)?;
+        }
+        self.settle()
+    }
+
     /// The commit has happened; now its receipt is the state.
     fn settle(&self) -> Result<()> {
         let (next, state) = (self.home.join("next.json"), self.home.join("state.json"));
@@ -353,8 +381,7 @@ impl<F: Format> Locked<F> {
         let pending = self.pending.lock().unwrap();
         let keep: Vec<PathBuf> = match &*pending {
             Some(p) => {
-                let list = [stage.join("chunks.json"), stage.join("new")];
-                p.files.iter().map(|f| stage.join(f)).chain(list).collect()
+                p.files.iter().map(|f| stage.join(f)).chain([stage.join("chunks.json")]).collect()
             }
             None => {
                 // First, because it refers to the files.
@@ -363,46 +390,25 @@ impl<F: Format> Locked<F> {
                 vec![]
             }
         };
-        for folder in [stage.join("new"), stage] {
-            let Ok(entries) = fs::read_dir(&folder) else { continue };
-            for entry in entries {
-                let path = entry.at(&folder)?.path();
-                if !keep.contains(&path) {
-                    remove(&path)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn numbered(&self, sequence: u64) -> String {
-        let compressed = match self.config.compression {
-            Compress::None => "",
-            Compress::Gzip => ".gz",
-            Compress::Zstd => ".zst",
-        };
-        format!("{}-{sequence:06}{}{compressed}", self.name, self.format.ending())
-    }
-
-    /// The number in the name of a file this connector wrote to the folder.
-    fn number_of(&self, file: &str) -> Option<u64> {
-        let rest = file.strip_prefix(&self.name)?.strip_prefix('-')?;
-        let digits = rest.find('.')?;
-        F::ENDINGS.contains(&uncompressed(&rest[digits..])).then_some(())?;
-        rest[..digits].parse().ok()
+        prune(&stage, &keep)
     }
 
     /// The highest number in the folder. `strict` refuses files of someone else.
-    fn highest(&self, strict: bool) -> Result<u64> {
-        let entries = match fs::read_dir(&self.target) {
+    fn highest(&self, folder: &Path, strict: bool) -> Result<u64> {
+        let entries = match fs::read_dir(folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-            other => other.at(&self.target)?,
+            other => other.at(folder)?,
         };
         let mut highest = 0;
         for entry in entries {
-            let name = entry.at(&self.target)?.file_name();
+            let entry = entry.at(folder)?;
+            let name = entry.file_name();
             let name = name.to_string_lossy();
-            match self.number_of(&name) {
+            if unfold(&name).is_some() && entry.file_type().at(folder)?.is_dir() {
+                highest = highest.max(self.highest(&entry.path(), strict)?);
+                continue;
+            }
+            match self.names.number_of(&name) {
                 Some(n) => highest = highest.max(n),
                 None if strict && !name.starts_with('.') => {
                     return Err(Error::config(format!(
@@ -417,18 +423,20 @@ impl<F: Format> Locked<F> {
         Ok(highest)
     }
 
-    /// Fails early where a folder cannot be replaced in one step, before any row moves.
+    /// Fails early where a folder cannot change in one step, before any row moves.
     fn check_swap(&self) -> Result<()> {
         let [a, b] = ["swap-a", "swap-b"].map(|n| self.stage().join(n));
         for folder in [&a, &b] {
             fs::create_dir_all(folder).at(folder)?;
         }
-        let swapped = swap(&a, &b);
+        let file = a.join("file");
+        let linked = File::create(&file).and_then(|_| fs::hard_link(&file, b.join("file")));
+        let swapped = linked.and_then(|()| swap(&a, &b));
         remove(&a)?;
         remove(&b)?;
         swapped.map_err(|e| {
             Error::config(format!(
-                "this file system cannot swap two folders, so {} cannot be replaced in one step \
+                "this file system cannot swap two folders, so {} cannot change in one step \
                  ({e}); use one file for each stream instead, with a path like out/{{stream}}{}",
                 self.target.display(),
                 self.format.ending()
@@ -436,8 +444,8 @@ impl<F: Format> Locked<F> {
         })
     }
 
-    /// The staging file of a chunk, made for the first lane that needs it.
-    fn chunk(&self, chunk: u32) -> Result<Arc<Stage<F::Body>>> {
+    /// Where a chunk is staged, made for the first lane that needs it.
+    fn chunk(&self, chunk: u32) -> Result<Chunk<F>> {
         let mut stages = self.stages.lock().unwrap();
         if let Some(stage) = stages.get(&chunk) {
             return Ok(stage.clone());
@@ -446,7 +454,8 @@ impl<F: Format> Locked<F> {
         let load = load.as_ref().ok_or_else(|| Error::fatal("write before prepare"))?;
         let (mut first, mut rows) = (true, false);
         let mut path = self.stage().join(format!("chunk-{chunk}"));
-        if load.mode == WriteMode::Replace {
+        let replaces = load.mode == WriteMode::Replace;
+        if replaces {
             if chunk == 0 && self.pending.lock().unwrap().take().is_some() {
                 // The load starts over.
                 self.clear()?;
@@ -468,10 +477,7 @@ impl<F: Format> Locked<F> {
                     return Err(Error::new(ErrorClass::Schema, why));
                 }
             } else {
-                let sequence = self.state.lock().unwrap().sequence.max(self.highest(true)?);
-                let folder = self.stage().join("new");
-                fs::create_dir_all(&folder).at(&folder)?;
-                path = folder.join(self.numbered(sequence + 1 + u64::from(chunk)));
+                path = self.stage().join("new");
             }
         }
         let part = Part {
@@ -480,19 +486,37 @@ impl<F: Format> Locked<F> {
             compression: self.config.compression,
             first,
             rows_before: rows,
+            max_bytes: self.config.max_bytes,
         };
+        if !self.config.one_file {
+            let used = self.state.lock().unwrap().sequence.max(self.highest(&path, false)?);
+            let used = used.max(self.highest(&self.target, replaces)?);
+            self.number.fetch_max(used, SeqCst);
+            let tree = Chunk::Many(Arc::new(Tree::new(Plan {
+                format: self.format.clone(),
+                names: self.names.clone(),
+                root: path,
+                number: self.number.clone(),
+                part,
+                by: self.config.partition_by.clone(),
+                max_rows: self.config.max_rows,
+                max_bytes: self.config.max_bytes,
+            })?));
+            stages.insert(chunk, tree.clone());
+            return Ok(tree);
+        }
         // A format may look at what it wrote.
         let mut how = OpenOptions::new();
         how.create(true).truncate(true).read(true).write(true);
         let file = how.open(&path).at(&path)?;
         let body = file.try_clone().at(&path).and_then(|out| self.format.begin(out, part));
-        let stage = Arc::new(Stage {
+        let stage = Chunk::One(Arc::new(Stage {
             body: Arc::new(body.map_err(|e| e.context(path.display()))?),
             path,
             file,
             rows: AtomicU64::new(0),
             broken: AtomicBool::new(false),
-        });
+        }));
         stages.insert(chunk, stage.clone());
         Ok(stage)
     }
@@ -507,6 +531,7 @@ impl<F: Format> Locked<F> {
         let stage = self.stage();
         next.staged = staged.strip_prefix(&stage).ok().map(PathBuf::from);
         next.stream = Some(self.stream.clone());
+        next.partition_by = self.partition_by();
         let excess = next.receipts.len().saturating_sub(RECEIPTS);
         next.receipts.drain(..excess);
         sync(parent(staged))?;
@@ -523,52 +548,97 @@ impl<F: Format> Locked<F> {
                 && remove(&path).and_then(|()| sync(&self.home)).is_ok();
             return Err(if undone { e } else { unknown(e) });
         }
-        self.sync_target().and_then(|()| self.settle()).map_err(unknown)?;
+        self.arrived(next.grown.as_deref()).map_err(unknown)?;
         Ok(next)
     }
 
-    fn append(&self, load: &Load, stage: &Stage<F::Body>, receipt: CommitReceipt) -> Result<State> {
+    fn partition_by(&self) -> Vec<String> {
+        self.config.partition_by.iter().map(By::name).collect()
+    }
+
+    fn append(
+        &self,
+        load: &Load,
+        tree: &Tree<F>,
+        chunk: u32,
+        receipt: CommitReceipt,
+    ) -> Result<State> {
         let mut next = self.state.lock().unwrap().clone();
         let news = next.schema.is_none() || load.altered;
         next.receipts.push(receipt);
         next.schema = Some(load.schema.clone());
         next.stream = Some(self.stream.clone());
-        next.staged = None;
-        if stage.rows.load(SeqCst) == 0 && !news {
+        (next.staged, next.grown) = (None, None);
+        if tree.rows.load(SeqCst) == 0 && !news {
             // Nothing to show, only a receipt to keep. No file for that.
             let excess = next.receipts.len().saturating_sub(RECEIPTS);
             next.receipts.drain(..excess);
             store(&self.home.join("state.json"), &next).map_err(unknown)?;
             return Ok(next);
         }
-        next.sequence = next.sequence.max(self.highest(false)?) + 1;
-        fs::create_dir_all(&self.target).at(&self.target)?;
-        let to = self.target.join(self.numbered(next.sequence));
-        self.publish(next, &stage.path, || fs::rename(&stage.path, &to).at(&to))
+        let files = tree.complete()?;
+        next.sequence = self.number.load(SeqCst);
+        let folder = self.stage().join(format!("chunk-{chunk}"));
+        if let [file] = &files[..] {
+            let one = self.stage().join("one");
+            if folder.join(file).exists() {
+                fs::rename(folder.join(file), &one).at(&one)?;
+            }
+            let to = self.target.join(file);
+            fs::create_dir_all(parent(&to)).at(&self.target)?;
+            for made in parent(&to).ancestors().take_while(|f| f.starts_with(&self.target)) {
+                sync(made)?;
+            }
+            return self.publish(next, &one, || {
+                fs::rename(&one, &to).at(&self.target)?;
+                sync(parent(&to))
+            });
+        }
+        if self.target.exists() {
+            link_missing(&self.target, &folder)?;
+            copy_permissions(&self.target, &folder)?;
+            sync_folders(&folder)?;
+        }
+        next.grown = folder.strip_prefix(self.stage()).ok().map(PathBuf::from);
+        self.publish(next, &folder.join(&files[0]), || self.take_place(&folder))
+    }
+
+    /// Puts a staged folder where the target is. A folder that was there is where the staged one
+    /// was, afterwards.
+    fn take_place(&self, new: &Path) -> Result<()> {
+        match fs::rename(new, &self.target) {
+            // Renaming works onto nothing or an empty folder. A full one has to swap places.
+            Err(e)
+                if [ErrorKind::DirectoryNotEmpty, ErrorKind::AlreadyExists].contains(&e.kind()) =>
+            {
+                swap(new, &self.target).at(&self.target)
+            }
+            other => other.at(&self.target),
+        }
     }
 
     /// Keeps the chunk until the last one, or replaces the target with all of them.
     fn replace(
         &self,
         load: &Load,
-        stage: &Stage<F::Body>,
+        files: Vec<PathBuf>,
         receipt: CommitReceipt,
     ) -> Result<(Option<State>, Option<Pending>)> {
         let mut pending = self.pending.lock().unwrap().clone().unwrap_or_default();
         let folder = self.stage();
-        let file = stage.path.strip_prefix(&folder).map_err(|_| Error::fatal("lost staging"))?;
         let last = receipt.last;
         pending.run_id = self.run_id.clone();
         pending.schema = load.schema.clone();
-        pending.files.push(file.into());
+        pending.files.extend(files.iter().cloned());
         pending.receipts.push(receipt);
         if !last {
-            sync(parent(&stage.path))?;
+            sync(&folder)?;
             store(&folder.join("chunks.json"), &pending).map_err(unknown)?;
             return Ok((None, Some(pending)));
         }
         let mut next = self.state.lock().unwrap().clone();
         next.receipts.extend(pending.receipts);
+        next.grown = None;
         next.schema = Some(load.schema.clone());
         if self.config.one_file {
             let whole = self.join(&pending.files)?;
@@ -581,21 +651,12 @@ impl<F: Format> Locked<F> {
         }
         let new = folder.join("new");
         // Something may have been put there since the load began.
-        self.highest(true)?;
-        if let Ok(old) = fs::metadata(&self.target) {
-            fs::set_permissions(&new, old.permissions()).at(&new)?;
-        }
-        let name = stage.path.file_name().unwrap_or_default().to_string_lossy();
-        next.sequence = self.number_of(&name).unwrap_or(next.sequence);
-        let next = self.publish(next, &stage.path, || match fs::rename(&new, &self.target) {
-            // Renaming works onto nothing or an empty folder. A full one has to swap places.
-            Err(e)
-                if [ErrorKind::DirectoryNotEmpty, ErrorKind::AlreadyExists].contains(&e.kind()) =>
-            {
-                swap(&new, &self.target).at(&self.target)
-            }
-            other => other.at(&self.target),
-        })?;
+        self.highest(&self.target, true)?;
+        copy_permissions(&self.target, &new)?;
+        next.sequence = self.number.load(SeqCst);
+        // Its name is new, so it is not in the folder that comes back.
+        let staged = files.first().ok_or_else(|| Error::fatal("lost staging"))?;
+        let next = self.publish(next, &folder.join(staged), || self.take_place(&new))?;
         Ok((Some(next), None))
     }
 
@@ -612,6 +673,56 @@ impl<F: Format> Locked<F> {
         whole.sync_all().at(&path)?;
         Ok(path)
     }
+}
+
+fn copy_permissions(from: &Path, to: &Path) -> Result<()> {
+    match fs::metadata(from) {
+        Ok(old) => fs::set_permissions(to, old.permissions()).at(to),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Links all files of a folder into another one, which may have some of them. Nothing happens if
+/// one of the two is gone.
+fn link_missing(from: &Path, to: &Path) -> Result<()> {
+    if !from.is_dir() || !to.is_dir() {
+        return Ok(());
+    }
+    // Errors do not name folders inside, as those are named after values.
+    for entry in fs::read_dir(from).at(from)? {
+        let entry = entry.at(from)?;
+        let (old, new) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type().at(from)?.is_dir() {
+            if fs::symlink_metadata(&new).is_err() {
+                fs::create_dir(&new).at(to)?;
+                copy_permissions(&old, &new)?;
+            }
+            link_missing(&old, &new)?;
+            continue;
+        }
+        match fs::hard_link(&old, &new) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            other => other.at(to)?,
+        }
+    }
+    sync(to)
+}
+
+/// Deletes everything below a folder that is not in `keep`.
+fn prune(folder: &Path, keep: &[PathBuf]) -> Result<()> {
+    let Ok(entries) = fs::read_dir(folder) else { return Ok(()) };
+    for entry in entries {
+        let path = entry.at(folder)?.path();
+        if keep.contains(&path) {
+            continue;
+        }
+        if keep.iter().any(|k| k.starts_with(&path)) {
+            prune(&path, keep)?;
+        } else {
+            remove(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// The outcome of a commit that got this far is for the next run to find out.
@@ -677,12 +788,24 @@ impl<F: Format> Target for Locked<F> {
             )));
         }
         if load.mode == WriteMode::Replace && !self.config.one_file {
-            self.highest(true)?;
-            if self.target.exists() {
-                self.check_swap()?;
-            }
+            self.highest(&self.target, true)?;
         }
-        let schema = altered(self.state.lock().unwrap().schema.as_ref(), load);
+        let swaps = load.mode == WriteMode::Replace || self.config.divided();
+        if swaps && !self.config.one_file && self.target.exists() {
+            self.check_swap()?;
+        }
+        let schema = {
+            let state = self.state.lock().unwrap();
+            let moved = state.schema.is_some() && state.partition_by != self.partition_by();
+            if moved && load.mode == WriteMode::Append {
+                return Err(Error::config(format!(
+                    "{} was loaded with another partition_by, and its files would not fit \
+                     together; use write: replace, or another path",
+                    self.target.display()
+                )));
+            }
+            altered(state.schema.as_ref(), load)
+        };
         let find = |name: &str| lane.fields().iter().position(|f| f.name() == name);
         let mut fields = schema.fields.clone();
         if load.changes {
@@ -690,6 +813,22 @@ impl<F: Format> Target for Locked<F> {
             fields.iter_mut().for_each(|f| f.nullable |= !load.key.contains(&f.name));
             fields.push(Field::new(DELETED, ColumnType::Bool, false));
             fields.push(Field::new(SEQUENCE, ColumnType::Int64, false));
+        }
+        self.config.partition_by.iter().try_for_each(|by| by.check(&fields))?;
+        let whole = |f: &Field| {
+            self.config.partition_by.iter().any(|b| b.part == Of::Value && b.column == f.name)
+        };
+        if fields.iter().all(whole) {
+            return Err(Error::config("partition_by must leave a column for the files"));
+        }
+        if let Some(by) = self
+            .config
+            .partition_by
+            .iter()
+            .find(|b| b.part != Of::Value && fields.iter().any(|f| f.name == b.name()))
+        {
+            let why = format!("partition_by needs the name {:?}, which is a column", by.name());
+            return Err(Error::config(why));
         }
         let columns =
             fields.iter().map(|f| Column { from: find(&f.name), ty: f.ty.clone() }).collect();
@@ -704,7 +843,10 @@ impl<F: Format> Target for Locked<F> {
     }
 
     fn writer(&self, slot: Slot, _: &Cancel) -> Result<Box<dyn StageWriter>> {
-        let stage = self.chunk(slot.chunk)?;
+        let stage = match self.chunk(slot.chunk)? {
+            Chunk::One(stage) => stage,
+            Chunk::Many(tree) => return Ok(Box::new(tree.writer())),
+        };
         let lane = stage.body.lane().map_err(|e| e.context(stage.path.display()))?;
         Ok(Box::new(Writer { stage, lane, rows: 0, finished: false }))
     }
@@ -712,34 +854,51 @@ impl<F: Format> Target for Locked<F> {
     fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
         let receipts = spec.receipts(&self.run_id);
         let receipt = receipts[0].clone();
-        let stage = self.chunk(spec.chunk)?;
+        let chunk = self.chunk(spec.chunk)?;
         let refuse = |why: String| Err(Error::fatal(format!("refusing to commit: {why}")));
-        if stage.broken.load(SeqCst) {
+        let (rows, broken) = match &chunk {
+            Chunk::One(stage) => (&stage.rows, &stage.broken),
+            Chunk::Many(tree) => (&tree.rows, &tree.broken),
+        };
+        if broken.load(SeqCst) {
             return refuse("a lane did not finish".into());
         }
-        let rows = stage.rows.load(SeqCst);
+        let rows = rows.load(SeqCst);
         if rows != receipt.rows {
             return refuse(format!("{} rows expected, {rows} staged", receipt.rows));
         }
-        let ends = spec.last || !self.config.one_file;
-        let end = stage.body.end(ends).map_err(|e| e.context(stage.path.display()))?;
-        stage.file.sync_all().at(&stage.path)?;
-        if stage.file.metadata().at(&stage.path)?.len() != end {
-            return refuse("the staged file does not have the size that was written".into());
-        }
         let load = self.load.lock().unwrap();
         let load = load.as_ref().ok_or_else(|| Error::fatal("commit before prepare"))?;
-        let (state, pending) = match load.mode {
-            WriteMode::Append => (Some(self.append(load, &stage, receipt)?), None),
-            _ => self.replace(load, &stage, receipt)?,
+        let (state, pending) = match &chunk {
+            Chunk::Many(tree) if load.mode == WriteMode::Append => {
+                (Some(self.append(load, tree, spec.chunk, receipt)?), None)
+            }
+            Chunk::Many(tree) => {
+                let files = tree.complete()?.into_iter().map(|f| Path::new("new").join(f));
+                self.replace(load, files.collect(), receipt)?
+            }
+            Chunk::One(stage) => {
+                let end = stage.body.end(spec.last);
+                let end = end.map_err(|e| e.context(stage.path.display()))?;
+                stage.file.sync_all().at(&stage.path)?;
+                if stage.file.metadata().at(&stage.path)?.len() != end {
+                    let why = "the staged file does not have the size that was written";
+                    return refuse(why.into());
+                }
+                let file = stage.path.strip_prefix(self.stage());
+                let file = file.map_err(|_| Error::fatal("lost staging"))?;
+                self.replace(load, vec![file.into()], receipt)?
+            }
         };
         if let Some(state) = state {
             *self.state.lock().unwrap() = state;
         }
         *self.pending.lock().unwrap() = pending;
         self.stages.lock().unwrap().remove(&spec.chunk);
-        // The old rows are here now. If this fails, the next run does it.
-        if spec.last && load.mode == WriteMode::Replace {
+        // The old files are here now. If this fails, the next run does it.
+        if load.mode == WriteMode::Append {
+            let _ = remove(&self.stage().join(format!("chunk-{}", spec.chunk)));
+        } else if spec.last {
             let _ = self.clear();
         }
         Ok(receipts)
@@ -778,5 +937,31 @@ impl<B: Body> Drop for Writer<B> {
         if !self.finished {
             self.stage.broken.store(true, SeqCst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Someone may add files between the links and the swap.
+    #[test]
+    fn files_added_late_are_linked_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        fs::create_dir_all(old.join("a=1/deep")).unwrap();
+        fs::create_dir_all(new.join("a=1")).unwrap();
+        fs::write(old.join("a=1/both"), "x").unwrap();
+        fs::hard_link(old.join("a=1/both"), new.join("a=1/both")).unwrap();
+        fs::write(old.join("a=1/deep/late"), "late").unwrap();
+        for _ in 0..2 {
+            link_missing(&old, &new).unwrap();
+        }
+        assert_eq!(fs::read_to_string(new.join("a=1/deep/late")).unwrap(), "late");
+        assert_eq!(fs::read_dir(new.join("a=1")).unwrap().count(), 2);
+        link_missing(&dir.path().join("gone"), &new).unwrap();
+
+        prune(&new, &[new.join("a=1/both")]).unwrap();
+        assert!(new.join("a=1/both").exists() && !new.join("a=1/deep").exists());
     }
 }

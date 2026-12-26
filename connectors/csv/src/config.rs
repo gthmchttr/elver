@@ -34,14 +34,15 @@ pub fn source_settings() -> Vec<Setting> {
 pub fn sink_settings() -> Vec<Setting> {
     use SettingKind::*;
     let on = |name, kind, help| Setting::optional(name, kind, help);
-    vec![
+    let own = vec![
         Place::path(".csv"),
         on("delimiter", Text, "between fields; a comma unless set, and a tab for .tsv files"),
         on("quote", Text, "around fields that need it").default("\""),
         on("header", Bool, "write the column names first").default(true),
         on("null", Text, "what to write for null; by default nothing").default(""),
         Place::compression(),
-    ]
+    ];
+    [own, Place::layout()].concat()
 }
 
 #[derive(Deserialize)]

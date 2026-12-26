@@ -876,7 +876,7 @@ fn settings_are_checked() {
         (Role::Source, "x", json!({"nanoseconds": "round"}), "nanoseconds"),
         (Role::Source, "x", json!({"types": {"a": "int"}}), "types"),
         (Role::Sink, "x.parquet.gz", json!({}), "inside the file"),
-        (Role::Sink, "x-{stream}", json!({}), ".parquet"),
+        (Role::Sink, "x-{stream}.dat", json!({}), ".parquet"),
         (Role::Sink, "x", json!({"compression": "rar"}), "compression"),
         (Role::Sink, "x", json!({"row_group_rows": 0}), "1 or more"),
     ] {
@@ -942,4 +942,56 @@ fn a_rejected_row_is_kept_once_with_what_the_file_has() {
         r#"{"id":4,"at":"1970-01-01T00:00:00.000003","utc":"2026-01-03T18:40:00Z","l":"[3.0]","v":null}"#,
     ];
     assert_eq!(raw, expected);
+}
+
+/// The day is only in the names of folders, and those outside the window are not read.
+#[test]
+fn windows_use_folders() {
+    let dir = tempdir().unwrap();
+    let table = table(&[("id", T::Int64)]);
+    for day in 1..=3 {
+        let mut file = encode_rows(&table, &[vec![int(day)]], 10).unwrap();
+        if day == 1 {
+            // Broken, so whoever reads it fails.
+            file[4..12].fill(0xff);
+        }
+        put(&dir.path().join(format!("t/day=2026-01-0{day}/a.parquet")), &file).unwrap();
+    }
+    let source = start(Role::Source, json!({"path": dir.path().join("t")})).unwrap();
+    let max = open_at(&source, "day").unwrap().max.unwrap();
+    let CursorValue::Date(last) = max else { panic!("{max:?}") };
+    let spec = ReadSpec {
+        columns: None,
+        window: Some(Window {
+            cursor: "day".into(),
+            lower: Some(Bound { value: CursorValue::Date(last - 2), inclusive: false }),
+            upper: Some(Bound { value: CursorValue::Date(last), inclusive: true }),
+            include_nulls: false,
+        }),
+        target_partitions: 2,
+        max_rejected: 0,
+        required: vec![],
+        keep_rejected: false,
+    };
+    let request = Request::PlanRead { stream: 0, spec };
+    let Response::ReadPlan(plan) = source.call(request).unwrap() else { panic!() };
+    let mut got = read(&source, plan).unwrap().rows;
+    got.sort_by(|a, b| a[0].order(&b[0]));
+    assert_eq!(got, [[int(2), int(i64::from(last) - 1)], [int(3), int(last.into())]]);
+}
+
+#[test]
+fn rows_go_into_folders_and_come_back() {
+    let dir = tempdir().unwrap();
+    let table = table(&[("place", T::Text), ("n", T::Int64)]);
+    let rows: Vec<Row> =
+        (0..50).map(|n| vec![t(["a", "b c", "ü/"][n % 3]), int(n as i64)]).collect();
+    let config = json!({"path": dir.path(), "partition_by": "place", "max_file_rows": 10});
+    load(&config, "a", WriteMode::Append, &table, &rows).unwrap();
+    let source = json!({"path": dir.path().join("t")});
+    let got = read_with(source, "t", 4, 0).unwrap();
+    let mut back: Vec<Row> = got.rows.iter().map(|r| vec![r[1].clone(), r[0].clone()]).collect();
+    back.sort_by(|a, b| a[1].order(&b[1]));
+    assert_eq!(back, rows);
+    assert_eq!(fs::read_dir(dir.path().join("t/place=a")).unwrap().count(), 2);
 }

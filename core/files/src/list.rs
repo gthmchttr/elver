@@ -1,6 +1,9 @@
 //! Which files make up which stream.
 
+use crate::layout::unfold;
 use crate::settings::{uncompressed, Find};
+use crate::value::{date, integer};
+use elver_sdk::protocol::ColumnType;
 use elver_sdk::{Error, ErrorClass, Result};
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
@@ -18,6 +21,48 @@ pub struct Entry {
     pub modified: i64,
     /// Device and number. Replacing a file by renaming changes only this and maybe the time.
     pub id: (u64, u64),
+    /// What the folders it is in say about its rows, like `country=IN`. Empty unless wanted.
+    pub folders: Vec<(String, Option<String>)>,
+}
+
+impl Entry {
+    /// What the folders say about a column. `None` if that is null, or nothing.
+    pub fn given(&self, column: &str) -> Option<String> {
+        self.folders.iter().find(|(name, _)| name == column)?.1.clone()
+    }
+}
+
+/// The columns that folders give to these files, with the types that all their values fit.
+pub fn given_columns(entries: &[Entry], infer: bool) -> Vec<(String, ColumnType)> {
+    let mut out: Vec<(String, ColumnType)> = vec![];
+    for (name, _) in entries.iter().flat_map(|e| &e.folders) {
+        if out.iter().any(|(known, _)| known == name) {
+            continue;
+        }
+        let values = || {
+            let all = entries.iter().flat_map(|e| &e.folders).filter(|(n, _)| n == name);
+            all.filter_map(|(_, value)| value.as_ref()).map(|v| v.as_bytes())
+        };
+        let ty = if !infer || values().next().is_none() {
+            ColumnType::Text
+        } else if values().all(|v| integer(v, true).is_ok()) {
+            ColumnType::Int64
+        } else if values().all(|v| date(v).is_ok()) {
+            ColumnType::Date
+        } else {
+            ColumnType::Text
+        };
+        out.push((name.clone(), ty));
+    }
+    out
+}
+
+/// Those directly around `path`, without a gap. A folder further up has nothing to do with it.
+fn folders(path: &Path) -> Vec<(String, Option<String>)> {
+    let around = path.ancestors().skip(1).map_while(|f| unfold(f.file_name()?.to_str()?));
+    let mut out: Vec<_> = around.collect();
+    out.reverse();
+    out
 }
 
 pub fn modified(m: &Metadata) -> i64 {
@@ -35,7 +80,8 @@ impl Entry {
         let name = name.map(String::from).ok_or_else(|| {
             Error::config(format!("{}: the file name is not valid UTF-8", path.display()))
         })?;
-        Ok(Self { name, size: m.len(), modified: modified(m), id: (m.dev(), m.ino()), path })
+        let id = (m.dev(), m.ino());
+        Ok(Self { name, size: m.len(), modified: modified(m), id, path, folders: vec![] })
     }
 
     /// Opens it, if it is still the same file.
@@ -121,6 +167,28 @@ fn fixed(pattern: &str) -> PathBuf {
     parts.take_while(|c| !is_pattern(&c.as_os_str().to_string_lossy())).collect()
 }
 
+/// Whether this is a folder like `country=IN`.
+fn is_part(name: &str) -> bool {
+    unfold(name).is_some()
+}
+
+/// The folder that `path` is a part of: `orders` for `orders/country=IN/year=2026`.
+fn whole(path: &Path) -> &Path {
+    let part = |p: &&Path| p.file_name().is_some_and(|n| is_part(&n.to_string_lossy()));
+    path.ancestors().find(|p| !part(p)).unwrap_or(path)
+}
+
+/// A folder's own name, also if it is given as `.` or `..`.
+fn own_name(folder: &Path) -> Result<String> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    if let Some(name) = name(folder) {
+        return Ok(name);
+    }
+    let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+    let full = folder.canonicalize().map_err(|e| Error::from(e).context(folder.display()))?;
+    name(&full).ok_or_else(|| Error::config("path has no name; set stream to give it one"))
+}
+
 /// What `path` finds: files, and folders to look into.
 fn found(config: &Find, endings: &[&str]) -> Result<(PathBuf, Vec<(PathBuf, Metadata)>)> {
     let path = match config.path.trim_start_matches("./") {
@@ -138,9 +206,22 @@ fn found(config: &Find, endings: &[&str]) -> Result<(PathBuf, Vec<(PathBuf, Meta
         if config.stream.is_some() {
             return Ok((path.into(), vec![(path.into(), m)]));
         }
+        let children = children(path)?;
+        if config.partitions && children.iter().any(|(name, _, m)| m.is_dir() && is_part(name)) {
+            // The folder itself is the stream, or it would be cut into one for each part.
+            let other = |(name, _, m): &&(String, _, Metadata)| m.is_dir() && !is_part(name);
+            if let Some((other, ..)) = children.iter().find(other) {
+                return Err(Error::config(format!(
+                    "{} has folders like country=IN and also {other:?}, so what is one stream \
+                     cannot be told; use a path that finds only one kind, or set stream",
+                    path.display()
+                )));
+            }
+            return Ok((path.into(), vec![(path.into(), m)]));
+        }
         let mine =
             |(name, _, m): &(String, _, Metadata)| m.is_dir() || stem(name, endings).is_some();
-        let mine = children(path)?.into_iter().filter(mine).map(|(_, p, m)| (p, m)).collect();
+        let mine = children.into_iter().filter(mine).map(|(_, p, m)| (p, m)).collect();
         return Ok((path.into(), mine));
     }
     let options = glob::MatchOptions { require_literal_leading_dot: true, ..Default::default() };
@@ -161,6 +242,9 @@ fn found(config: &Find, endings: &[&str]) -> Result<(PathBuf, Vec<(PathBuf, Meta
 pub fn list(config: &Find, endings: &[&str]) -> Result<Streams> {
     let (root, found) = found(config, endings)?;
     let mut out = Streams::new();
+    // Streams that are made of parts, which a pattern may find one by one.
+    let mut parted = BTreeMap::new();
+    let single = found.len() == 1;
     for (path, m) in found {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mut files = vec![];
@@ -172,6 +256,25 @@ pub fn list(config: &Find, endings: &[&str]) -> Result<Streams> {
         if let Some(stream) = &config.stream {
             out.entry(stream.clone()).or_default().extend(files);
             continue;
+        }
+        let folder = if m.is_dir() { &path } else { path.parent().unwrap_or(&path) };
+        let part = |f: &Path| f.file_name().is_some_and(|n| is_part(&n.to_string_lossy()));
+        // One file that is asked for by its name keeps that.
+        if config.partitions
+            && (path == root && m.is_dir() || part(folder) && !(single && m.is_file()))
+        {
+            let whole = whole(folder);
+            let name = own_name(whole)?;
+            let first = parted.entry(name.clone()).or_insert_with(|| whole.to_path_buf());
+            if first == whole {
+                out.entry(name).or_default().extend(files);
+                continue;
+            }
+            return Err(Error::config(format!(
+                "two streams would be called {name:?}: {} and {}; set stream to load them as one",
+                first.display(),
+                whole.display()
+            )));
         }
         let name = if m.is_dir() { &name } else { stem(&name, endings).unwrap_or(&name) };
         if let Some(other) = out.insert(name.into(), files) {
@@ -187,6 +290,77 @@ pub fn list(config: &Find, endings: &[&str]) -> Result<Streams> {
         // A pattern like `data/**` finds both a folder and what is in it.
         files.sort_by(|a, b| a.name.cmp(&b.name));
         files.dedup_by(|a, b| a.path == b.path);
+        if config.partitions {
+            files.iter_mut().for_each(|f| f.folders = folders(&f.path));
+        }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    fn found(
+        root: &Path,
+        path: &str,
+        more: serde_json::Value,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        let mut config = json!({ "path": root.join(path) });
+        config.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let streams = list(&Find::new(&config)?, &[".csv"])?;
+        let values = |f: &Entry| {
+            let each =
+                f.folders.iter().map(|(n, v)| format!("{n}={}", v.as_deref().unwrap_or("-")));
+            each.collect::<Vec<_>>().join(",")
+        };
+        Ok(streams.into_iter().map(|(n, f)| (n, f.iter().map(values).collect())).collect())
+    }
+
+    #[test]
+    fn folders_with_values_are_one_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in [
+            "lake/orders/country=IN/y=1/a.csv",
+            "lake/orders/country=US/y=1/a.csv",
+            "lake/orders/country=__HIVE_DEFAULT_PARTITION__/y=2/a.csv",
+            "lake/plain/a.csv",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "a\n1\n").unwrap();
+        }
+        let orders = ["country=IN,y=1", "country=US,y=1", "country=-,y=2"].map(String::from);
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        let orders = sorted(orders.to_vec());
+        let none = json!({});
+        for path in ["lake/orders", "lake/orders/", "lake/orders/*", "lake/orders/*/*/*.csv"] {
+            let mut all = found(root, path, none.clone()).unwrap();
+            assert_eq!(all.len(), 1, "{path}: {all:?}");
+            let (name, files) = all.remove(0);
+            assert_eq!((name.as_str(), sorted(files)), ("orders", orders.clone()), "{path}");
+        }
+        let all = found(root, "lake", none.clone()).unwrap();
+        assert_eq!(all.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["orders", "plain"]);
+        assert_eq!(all[1].1, [""]);
+        let part = found(root, "lake/orders/country=IN", none.clone()).unwrap();
+        assert_eq!(part, [("orders".to_string(), vec!["country=IN,y=1".to_string()])]);
+        let one = found(root, "lake/orders/country=IN/y=1/a.csv", none).unwrap();
+        assert_eq!(one, [("a".to_string(), vec!["country=IN,y=1".to_string()])]);
+
+        let off = found(root, "lake/orders", json!({ "partitions": false })).unwrap();
+        assert_eq!(off.len(), 3);
+        assert!(off.iter().all(|(_, files)| files == &[""]));
+
+        fs::create_dir(root.join("lake/orders/other")).unwrap();
+        let e = found(root, "lake/orders", json!({})).unwrap_err();
+        assert!(e.message.contains("what is one stream cannot be told"), "{e}");
+        assert_eq!(found(root, "lake/orders", json!({ "stream": "s" })).unwrap()[0].1.len(), 3);
+    }
 }

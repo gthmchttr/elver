@@ -74,6 +74,8 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 | CSV/JSON/Parquet directory | yes | yes, as new files | refused |
 | CSV/JSON/Parquet single file | yes | refused | refused |
 
+**Files.** What is not about a format is in `core/files`: finding files, folders for values, types, staging, splitting and commits. A connector for a format adds how to read and to write one file. A load that adds one file commits by renaming it. One that adds several stages a folder with links to the old files too, which then swaps places with the target, so readers see all new files or none.
+
 **Known gap:** a row that commits late with an older cursor value can be missed. Merge re-reads a lookback (default 5 minutes). Only a full refresh closes the gap completely.
 
 **Append with a non-unique cursor** holds back rows tied on the newest value until a newer value appears.

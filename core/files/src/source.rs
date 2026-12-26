@@ -2,7 +2,7 @@
 
 use crate::cursor::{self, Filter, Key};
 use crate::input::{Compression, Head, Part};
-use crate::list::Entry;
+use crate::list::{given_columns, Entry};
 use crate::open::{self, Opening, HELD};
 use crate::settings::Find;
 use crate::value::{Bad, Reader, NULL_KEY, REQUIRED, UTF8};
@@ -171,6 +171,8 @@ struct ViewFile {
     width: usize,
     /// For each column of the stream, which field it is here, if any.
     fields: Vec<Option<usize>>,
+    /// For those it does not have, what its folders say.
+    given: Vec<Option<String>>,
     rows: u64,
 }
 
@@ -215,6 +217,8 @@ impl<F: Format> Files<F> {
             columns.iter().enumerate().map(|(i, (n, _))| (n.clone(), i)).collect();
         let mut files = vec![];
         let mut found = vec![];
+        let given = given_columns(&entries, config.infer_types);
+        let mut inside = HashSet::new();
         for entry in entries {
             let opened = Opened::new(entry)?;
             let looked = self.format.look(&opened, sample, cancel)?;
@@ -226,6 +230,7 @@ impl<F: Format> Files<F> {
                     columns.len() - 1
                 });
                 columns[i].1.join(&guess);
+                inside.insert(name.clone());
                 mine.push(name);
             }
             *held += 1;
@@ -238,9 +243,16 @@ impl<F: Format> Files<F> {
                 whole: looked.whole || compression != Compression::None,
                 width: mine.len(),
                 fields: vec![],
+                given: vec![],
                 rows: looked.rows,
             });
             found.push(mine);
+        }
+        for (name, _) in &given {
+            at.entry(name.clone()).or_insert_with(|| {
+                columns.push((name.clone(), F::Guess::default()));
+                columns.len() - 1
+            });
         }
         let own_types = config.types.one.get(name).into_iter().flatten();
         let own_types = own_types.chain(config.types.all.iter().filter(|_| only_stream));
@@ -278,24 +290,32 @@ impl<F: Format> Files<F> {
         };
 
         for (file, names) in files.iter_mut().zip(&found) {
+            file.given = columns.iter().map(|(n, _)| file.entry.given(n)).collect();
             if !F::HEADER {
-                file.fields = (0..columns.len()).map(Some).collect();
+                // A row may have any column but those that only folders have.
+                let only = |n: &String| !inside.contains(n) && given.iter().any(|(g, _)| g == n);
+                let columns = columns.iter().enumerate();
+                file.fields = columns.map(|(i, (n, _))| (!only(n)).then_some(i)).collect();
                 continue;
             }
             let mut mine: HashMap<_, _> = names.iter().zip(0..).collect();
             file.fields = columns.iter().map(|(n, _)| mine.remove(n)).collect();
-            if let Some(k) = key.iter().find(|k| !names.contains(k)) {
+            if let Some(k) =
+                key.iter().find(|k| !names.contains(k) && file.entry.given(k).is_none())
+            {
                 return Err(schema_error(format!("{}: no key column {k:?}", file.entry.name)));
             }
         }
         let mut readers = vec![];
         for (i, (column, guess)) in columns.iter().enumerate() {
             let set = config.types.of(name).find(|(c, _)| c == column);
-            let ty = match (set, known.get(i)) {
-                (Some((_, ty)), _) => ty.clone(),
-                (None, Some(known)) => known.ty.clone(),
-                (None, None) if config.infer_types => guess.ty(),
-                (None, None) => ColumnType::Text,
+            let outside = given.iter().find(|(n, _)| n == column && !inside.contains(n));
+            let ty = match (set, known.get(i), outside) {
+                (Some((_, ty)), ..) => ty.clone(),
+                (None, Some(known), _) => known.ty.clone(),
+                (None, None, Some((_, ty))) => ty.clone(),
+                (None, None, None) if config.infer_types => guess.ty(),
+                (None, None, None) => ColumnType::Text,
             };
             readers.push(Reader { ty, strict: set.is_none(), nullable: !key.contains(column) });
         }
@@ -567,7 +587,7 @@ impl<F: Format> View<F> {
 
 /// The cursor of a row, `None` if it is null.
 fn key<'a>(
-    file: &ViewFile,
+    file: &'a ViewFile,
     row: &'a impl Row,
     column: usize,
     reader: &Reader,
@@ -575,7 +595,7 @@ fn key<'a>(
 ) -> Result<Option<Key<'a>>, Bad> {
     match file.fields[column] {
         Some(field) => row.key(field, reader, scratch),
-        None => Ok(None),
+        None => file.given[column].as_ref().map(|v| Key::parse(reader, v.as_bytes())).transpose(),
     }
 }
 
@@ -653,11 +673,17 @@ impl<F: Format> Snapshot for View<F> {
             }
             if bad.is_none() {
                 for (column, builder) in columns.iter().zip(built.columns()) {
-                    let Some(field) = file.fields[*column] else {
-                        builder.append_null();
-                        continue;
+                    let reader = &readers[*column];
+                    let done = match (file.fields[*column], &file.given[*column]) {
+                        (Some(field), _) => row.read(field, reader, &mut scratch, builder),
+                        (None, Some(v)) => reader.read(v.as_bytes(), &mut scratch, builder),
+                        (None, None) if !reader.nullable => Err(NULL_KEY),
+                        (None, None) => {
+                            builder.append_null();
+                            Ok(())
+                        }
                     };
-                    if let Err(why) = row.read(field, &readers[*column], &mut scratch, builder) {
+                    if let Err(why) = done {
                         bad = Some((*column, why));
                         break;
                     }

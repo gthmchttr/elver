@@ -3,6 +3,7 @@
 
 use crate::settings::Compress;
 use crate::sink::{self, Part};
+use crate::tree::STEPS;
 use crate::write::{compress, Target as Column};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::{Error, Result};
@@ -11,7 +12,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// Text collected by a lane before it is written.
+/// The largest block. Smaller ones compress worse.
 const BLOCK: usize = 1 << 20;
 
 /// How rows are written in one text format.
@@ -62,6 +63,8 @@ pub struct Body<F> {
     compression: Compress,
     /// What stands between two blocks, compressed.
     between: Vec<u8>,
+    /// Text collected by a lane before it is written.
+    block: usize,
 }
 
 /// Where the next block goes.
@@ -95,6 +98,7 @@ impl<F: Format> sink::Format for Text<F> {
             end: Mutex::new(End { at: 0, rows: part.rows_before, complete: false }),
             compression: part.compression,
             between,
+            block: usize::try_from(part.max_bytes / STEPS).unwrap_or(BLOCK).clamp(1 << 14, BLOCK),
         };
         if part.first {
             let mut out = vec![];
@@ -147,7 +151,7 @@ impl<F: Format> sink::Body for Body<F> {
     type Lane = Lane<F>;
 
     fn lane(self: &Arc<Self>) -> Result<Lane<F>> {
-        Ok(Lane { body: self.clone(), text: Vec::with_capacity(BLOCK + BLOCK / 4) })
+        Ok(Lane { body: self.clone(), text: Vec::with_capacity(self.block + self.block / 4) })
     }
 
     fn end(&self, complete: bool) -> Result<u64> {
@@ -155,6 +159,10 @@ impl<F: Format> sink::Body for Body<F> {
             self.append(self.format.end(), false)?;
         }
         Ok(self.end.lock().unwrap().at)
+    }
+
+    fn size(&self) -> u64 {
+        self.end.lock().unwrap().at
     }
 }
 
@@ -167,7 +175,7 @@ impl<F: Format> sink::Lane for Lane<F> {
     fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         let body = &self.body;
         body.format.rows(&body.names, batch, &body.columns, &mut self.text, |text| {
-            if text.len() >= BLOCK {
+            if text.len() >= body.block {
                 body.append(text, true)?;
                 text.clear();
             }

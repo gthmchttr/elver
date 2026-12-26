@@ -1,13 +1,14 @@
 //! The settings all file connectors share, checked and in the form they are used in.
 
+use crate::layout::{self, By, Template};
 use crate::value::parse_type;
-use elver_sdk::protocol::{ColumnType, Setting, SettingKind};
+use elver_sdk::protocol::{ColumnType, Setting, SettingKind, StreamId};
 use elver_sdk::{Error, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Reads a connector's own settings, or some of them.
 pub fn parse<T: DeserializeOwned>(config: &Value) -> Result<T> {
@@ -20,6 +21,8 @@ pub fn parse<T: DeserializeOwned>(config: &Value) -> Result<T> {
 pub struct Find {
     pub path: String,
     pub stream: Option<String>,
+    /// Folders like `country=IN` are a column.
+    pub partitions: bool,
     pub types: PerStream<ColumnType>,
     pub infer_types: bool,
     pub sample_rows: u64,
@@ -30,6 +33,8 @@ pub struct Find {
 struct RawFind {
     path: String,
     stream: Option<String>,
+    #[serde(default = "yes")]
+    partitions: bool,
     types: Option<Value>,
     #[serde(default = "yes")]
     infer_types: bool,
@@ -51,6 +56,12 @@ impl Find {
         vec![
             Setting::required("path", SettingKind::Text, &help),
             Setting::optional("stream", SettingKind::Text, stream),
+            Setting::optional(
+                "partitions",
+                SettingKind::Bool,
+                "folders like country=IN are parts of one stream, with a column for the country",
+            )
+            .default(true),
         ]
     }
 
@@ -76,9 +87,11 @@ impl Find {
 
     pub fn new(config: &Value) -> Result<Self> {
         let raw: RawFind = parse(config)?;
+        layout::local(&raw.path)?;
         Ok(Self {
             path: raw.path,
             stream: raw.stream,
+            partitions: raw.partitions,
             types: raw.types.as_ref().map(types).transpose()?.unwrap_or_default(),
             infer_types: raw.infer_types,
             sample_rows: match count("sample_rows", raw.sample_rows)? {
@@ -165,30 +178,58 @@ pub enum Compress {
 /// Where to write.
 #[derive(Debug, Clone)]
 pub struct Place {
-    pub path: String,
+    path: Template,
     /// `path` names a file rather than a folder.
     pub one_file: bool,
     pub compression: Compress,
+    pub partition_by: Vec<By>,
+    /// A file that has this many rows or bytes is followed by another one.
+    pub max_rows: u64,
+    pub max_bytes: u64,
 }
 
 #[derive(Deserialize)]
 struct RawPlace {
     path: String,
     compression: Option<Compress>,
+    partition_by: Option<Value>,
+    max_file_rows: Option<i64>,
+    max_file_size: Option<Value>,
 }
-
-const STREAM: &str = "{stream}";
 
 /// The name without the ending of a compressed file.
 pub fn uncompressed(name: &str) -> &str {
     name.strip_suffix(".gz").or(name.strip_suffix(".zst")).unwrap_or(name)
 }
 
+/// `256MB`, or a number of bytes. Units are powers of 1000, those with an i of 1024.
+fn size(value: &Value) -> Result<u64> {
+    let wrong = || Error::config("max_file_size must be a size like 256MB");
+    if let Some(n) = value.as_u64() {
+        return if n > 0 { Ok(n) } else { Err(wrong()) };
+    }
+    let text = value.as_str().ok_or_else(wrong)?.trim();
+    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let unit: u64 = match text[digits..].trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kb" => 1000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "kib" => 1 << 10,
+        "mib" => 1 << 20,
+        "gib" => 1 << 30,
+        _ => return Err(wrong()),
+    };
+    let n = text[..digits].parse::<u64>().ok().and_then(|n| n.checked_mul(unit));
+    n.filter(|n| *n > 0).ok_or_else(wrong)
+}
+
 impl Place {
     /// `ending` is for the example in the help.
     pub fn path(ending: &str) -> Setting {
         let help = format!(
-            "a folder, where each stream gets its own, or a file like out/{{stream}}{ending}"
+            "a folder, where each stream gets its own, or a file like out/{{stream}}{ending}; \
+             {{schema}} and {{table}} work too"
         );
         Setting::required("path", SettingKind::Text, &help)
     }
@@ -199,17 +240,38 @@ impl Place {
         Setting::optional("compression", SettingKind::Choice { options }, help)
     }
 
+    /// How a folder is divided.
+    pub fn layout() -> Vec<Setting> {
+        use SettingKind::*;
+        vec![
+            Setting::optional(
+                "partition_by",
+                Json,
+                "columns that get folders like country=IN; year(c), month(c), day(c) and hour(c) \
+                 divide by time",
+            ),
+            Setting::optional("max_file_rows", Int, "begin a new file after this many rows"),
+            Setting::optional(
+                "max_file_size",
+                Json,
+                "begin a new file at about this size, like 256MB",
+            ),
+        ]
+    }
+
     /// A path with one of `endings` is a file.
     pub fn new(config: &Value, endings: &[&str]) -> Result<Self> {
-        let RawPlace { path, compression } = parse(config)?;
-        let plain = uncompressed(&path);
-        let by_name = match &path[plain.len()..] {
+        let raw: RawPlace = parse(config)?;
+        let template = Template::new(&raw.path)?;
+        let plain = uncompressed(&raw.path);
+        let by_name = match &raw.path[plain.len()..] {
             ".gz" => Compress::Gzip,
             ".zst" => Compress::Zstd,
             _ => Compress::None,
         };
         let one_file = endings.iter().any(|e| plain.ends_with(e));
-        let compression = match compression {
+        // Parquet has other ones, which are for the columns inside the file.
+        let compression = match raw.compression {
             Some(c) if one_file && c != by_name => {
                 let why = "compression does not match the file name; end it in .gz or .zst";
                 return Err(Error::config(why));
@@ -218,25 +280,50 @@ impl Place {
             None if one_file => by_name,
             None => Compress::None,
         };
-        if !one_file && path.contains(STREAM) {
+        if !one_file && raw.path.rsplit('/').next().is_some_and(|last| last.contains("}.")) {
             let (last, first) = endings.split_last().unwrap_or((&"", &[]));
             return Err(Error::config(format!(
-                "a path with {{stream}} must end in {} or {last}, or .gz or .zst after that; for \
-                 a folder leave {{stream}} out, each stream gets its own",
+                "a file must end in {} or {last}, or .gz or .zst after that",
                 first.join(", ")
             )));
         }
-        Ok(Self { path, one_file, compression })
+        let mut partition_by = vec![];
+        for name in raw.partition_by.iter().flat_map(|v| names(v).map_or(vec![None], some)) {
+            let shape = || Error::config("partition_by must be a column or a list of columns");
+            let by = By::parse(&name.ok_or_else(shape)?)?;
+            if partition_by.iter().any(|b: &By| b.name() == by.name()) {
+                return Err(Error::config(format!("partition_by has {:?} twice", by.name())));
+            }
+            partition_by.push(by);
+        }
+        let max_rows = match raw.max_file_rows {
+            None => u64::MAX,
+            Some(n) if n > 0 => n.unsigned_abs(),
+            Some(_) => return Err(Error::config("max_file_rows must be more than 0")),
+        };
+        let max_bytes = raw.max_file_size.as_ref().map(size).transpose()?.unwrap_or(u64::MAX);
+        let place =
+            Self { path: template, one_file, compression, partition_by, max_rows, max_bytes };
+        if one_file && place.divided() {
+            return Err(Error::config(
+                "partition_by, max_file_rows and max_file_size make many files, but path is a \
+                 single one; set it to a folder",
+            ));
+        }
+        Ok(place)
+    }
+
+    /// A load may write more than one file.
+    pub fn divided(&self) -> bool {
+        !self.partition_by.is_empty() || (self.max_rows, self.max_bytes) != (u64::MAX, u64::MAX)
     }
 
     /// For bad rows. A path that is just one file belongs to the data, so they go into a file of
-    /// their own beside it.
+    /// their own beside it. They do not have the columns the data is divided by.
     pub fn for_errors(mut self) -> Self {
-        if self.one_file && !self.path.contains(STREAM) {
-            let folder = self.path.rfind('/').map_or(0, |i| i + 1);
-            let plain = uncompressed(&self.path).len();
-            let ending = self.path[folder..plain].rfind('.').map_or(plain, |i| folder + i);
-            self.path = format!("{}{STREAM}{}", &self.path[..folder], &self.path[ending..]);
+        self.partition_by.clear();
+        if self.one_file && !self.path.has_names() {
+            self.path = self.path.beside();
         }
         self
     }
@@ -247,17 +334,24 @@ impl Place {
         // Nothing is guessed: a content that looks like a number or a date is still text.
         let text = ["id", "source", "column_name", "reason", "raw", "format", "header"];
         let types = text.map(|c| (c.to_string(), Value::from("text"))).into_iter();
-        config["path"] = place.path.replace(STREAM, "*").into();
+        config["path"] = place.path.pattern().into();
         config["types"] = types.collect::<serde_json::Map<_, _>>().into();
         Ok(config)
     }
 
-    /// The file or folder of a stream, given the name it has in file names.
-    pub fn target(&self, stream: &str) -> PathBuf {
-        if self.one_file {
-            self.path.replace(STREAM, stream).into()
-        } else {
-            Path::new(&self.path).join(stream)
-        }
+    /// The file or folder of a stream.
+    pub fn target(&self, stream: &StreamId) -> Result<PathBuf> {
+        let path = self.path.fill(stream)?;
+        let own = self.one_file || self.path.has_names();
+        Ok(if own { path } else { path.join(layout::file_name(stream)) })
     }
+
+    /// Whether the path itself says which stream it is for.
+    pub fn names_streams(&self) -> bool {
+        self.path.has_names()
+    }
+}
+
+fn some(names: Vec<String>) -> Vec<Option<String>> {
+    names.into_iter().map(Some).collect()
 }

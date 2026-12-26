@@ -14,7 +14,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Mutex;
 
-struct Csv;
+struct Csv {
+    file_rows: u64,
+}
 
 impl Harness for Csv {
     fn command(&self) -> Command {
@@ -26,6 +28,7 @@ impl Harness for Csv {
             sink: dir.join("out"),
             seeded: Mutex::default(),
             next: AtomicU32::new(0),
+            file_rows: self.file_rows,
         }))
     }
 }
@@ -37,6 +40,7 @@ struct Files {
     /// Types and keys, by table, as a user would set them.
     seeded: Mutex<(Map<String, Value>, Map<String, Value>)>,
     next: AtomicU32,
+    file_rows: u64,
 }
 
 fn type_name(ty: &ColumnType) -> String {
@@ -94,7 +98,7 @@ impl Sandbox for Files {
         json!({"path": self.source, "types": seeded.0, "key": seeded.1})
     }
     fn sink_settings(&self) -> Value {
-        json!({"path": self.sink})
+        json!({"path": self.sink, "max_file_rows": self.file_rows})
     }
     fn seed(&self, table: &TableDef, rows: &[Row]) -> Result<()> {
         let fields = table.schema.fields.iter();
@@ -160,5 +164,11 @@ impl Sandbox for Files {
 
 #[test]
 fn conforms() {
-    conformance::run(&Csv, &Options::default()).assert();
+    conformance::run(&Csv { file_rows: 1_000_000 }, &Options::default()).assert();
+}
+
+/// Every load has several files, which must appear together.
+#[test]
+fn conforms_with_many_files() {
+    conformance::run(&Csv { file_rows: 3 }, &Options::default()).assert();
 }

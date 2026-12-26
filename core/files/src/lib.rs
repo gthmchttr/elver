@@ -3,6 +3,7 @@
 //!
 //! - [`settings`]: the settings every one of them has.
 //! - [`list`]: which files make up which stream.
+//! - [`layout`]: names in paths, and folders for rows with a value in common.
 //! - [`input`]: reading a file or a part of it, whatever it is compressed with.
 //! - [`open`]: one consistent view of many files, and resuming.
 //! - [`source`]: reading formats made of rows, in lanes, with cursors.
@@ -12,11 +13,13 @@
 
 pub mod cursor;
 pub mod input;
+pub mod layout;
 pub mod list;
 pub mod open;
 pub mod settings;
 pub mod sink;
 pub mod source;
 pub mod text;
+mod tree;
 pub mod value;
 pub mod write;

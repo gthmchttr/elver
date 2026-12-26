@@ -69,6 +69,11 @@ macro_rules! each {
 }
 
 impl Column {
+    /// An empty one. `ty` must come from a lane schema.
+    pub fn of(ty: &DataType) -> Self {
+        Self::new(ty, 0, 0)
+    }
+
     /// `ty` comes from a lane schema, so it is always one of these.
     fn new(ty: &DataType, rows: usize, bytes: usize) -> Self {
         match ty {
@@ -120,7 +125,8 @@ impl Column {
         }
     }
 
-    fn finish(&mut self) -> ArrayRef {
+    /// What was appended so far, which is then gone from here.
+    pub fn finish(&mut self) -> ArrayRef {
         each!(self, b => Arc::new(b.finish()))
     }
 }

@@ -19,7 +19,7 @@ pub fn source_settings() -> Vec<Setting> {
 
 pub fn sink_settings() -> Vec<Setting> {
     let options = ["lines", "array"].map(String::from).to_vec();
-    vec![
+    let own = vec![
         Place::path(".json"),
         Setting::optional(
             "format",
@@ -28,7 +28,8 @@ pub fn sink_settings() -> Vec<Setting> {
         )
         .default("lines"),
         Place::compression(),
-    ]
+    ];
+    [own, Place::layout()].concat()
 }
 
 #[derive(Deserialize)]

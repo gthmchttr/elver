@@ -20,8 +20,11 @@ streams: [orders]
 
 Set `stream: orders` to load everything `path` finds as one stream of that name.
 
-Folders are searched for `.parquet`, `.parq` and `.pq`. Names starting with a dot are ignored. Values
-that only stand in folder names, like `year=2024/`, are not loaded.
+Folders are searched for `.parquet`, `.parq` and `.pq`. Names starting with a dot are ignored.
+
+Folders like `country=IN` do not make streams of their own. Their files belong to the folder above, and
+`country` is a column. Its type is worked out like any other, and `partitions: false` turns this off.
+With `read: { cursor: day }` and folders like `day=2026-01-31`, `day` is the cursor.
 
 ### Settings
 
@@ -29,6 +32,7 @@ that only stand in folder names, like `year=2024/`, are not loaded.
 | --- | --- | --- |
 | `path` | required | a file, a folder or a pattern |
 | `stream` | | load everything as one stream with this name |
+| `partitions` | `true` | folders like `country=IN` are a column `country`, see above |
 | `key` | | the columns that identify a row, needed to merge into a destination |
 | `nanoseconds` | `error` | times finer than a microsecond: `error` refuses the row, `cut` drops the last digits, `text` loads all times of such columns as text |
 
@@ -71,8 +75,8 @@ the pipeline loads are read.
 time of change. Files may be deleted after a load. A file that was loaded and then changed is an
 error, since its rows would be loaded twice: write new rows to new files.
 
-`read: { cursor: updated_at }` keeps the rows after the last value. Row groups whose statistics show
-that they have none are not read.
+`read: { cursor: updated_at }` keeps the rows after the last value. Row groups are not read if
+their statistics or folder names show that they have none.
 
 If a file changes while it is read, the load fails and nothing is committed.
 
@@ -86,20 +90,63 @@ If a file changes while it is read, the load fails and nothing is committed.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a folder or a file |
+| `path` | required | a folder or a file on this machine; may hold `{stream}`, `{schema}`, `{table}` |
+| `partition_by` | | columns that get folders, see below |
+| `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
 | `compression` | `zstd` | `zstd`, `snappy`, `gzip`, `lz4` or `none`, for the columns inside the file |
 | `row_group_rows` | `500000` | most rows in one row group; one also ends at 128 MB |
 
 Types are written as Parquet has them, with `json` and `uuid` marked as such. `numeric` has no fixed
 number of digits, so it is written as text; Elver reads it back as `numeric`.
 
-- `write: append` adds a file, and needs a folder.
+- `write: append` adds a file, and needs a folder. With the settings below, it can be several.
 - `write: replace` replaces the file, or everything in the stream's folder. It refuses if someone
-  else's files are in there. A folder can only be replaced on a file system that can swap two
-  folders in one step (ext4, XFS, Btrfs and APFS can). On others, use `lake/{stream}.parquet`.
+  else's files are in there. A folder can only be replaced, or get several files at once, on a
+  file system that can swap two folders in one step (ext4, XFS, Btrfs and APFS can). On others, use `lake/{stream}.parquet`.
 
 A load becomes visible in one step, when it is complete. A program that is reading a folder at the
 moment it is replaced may find the old files gone, and should start again.
+
+### Folders and several files
+
+These settings are the same for all file connectors.
+
+```yaml
+to:
+  parquet:
+    path: "lake/{schema}/{table}"
+    partition_by: [country, month(day)]
+    max_file_size: 256MB
+```
+
+writes `lake/public/orders/country=IN/day_month=2026-01/public.orders-000001.parquet` and so on.
+
+**`path`** may hold `{stream}` (`public.orders`), `{schema}` (`public`) and `{table}` (`orders`).
+Without any, a folder gets one more for each stream.
+
+**`partition_by`** is a column or a list of them:
+
+| | Folder | Columns |
+| --- | --- | --- |
+| `country` | `country=IN` | anything but `real`, `double`, `json` and `binary` |
+| `year(day)` | `day_year=2026` | `date`, `timestamp`, `timestamptz` (in UTC) |
+| `month(day)` | `day_month=2026-01` | the same |
+| `day(at)` | `at_day=2026-01-31` | the same |
+| `hour(at)` | `at_hour=2026-01-31 10` | `timestamp`, `timestamptz` (in UTC) |
+
+- A column like `country` is in the folder name and not in the files. With `month(day)`, `day` stays
+  in the files.
+- Null is `__HIVE_DEFAULT_PARTITION__`, and characters that mean something in a path are written like
+  `%2F`. DuckDB, Spark and others read such folders.
+- Choose columns with few values: each has at least one file for each load. With many values, some
+  have more, as only 256 files are written at once.
+- To add rows with another `partition_by`, use `write: replace` or another path.
+
+**`max_file_rows`** is exact. **`max_file_size`** is about right, as rows are measured once they are
+written: `500KB`, `256MB`, `1GB`. Whichever is reached first begins a new file. All files of a load
+appear in one step.
+
+### The hidden folder
 
 What a load needs to know about the last one is in `.elver` beside the target, such as
 `lake/.elver/orders`. Do not delete it while a load runs. To start over, delete both that and the

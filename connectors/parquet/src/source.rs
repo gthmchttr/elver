@@ -3,7 +3,7 @@
 use crate::config::{Nanoseconds, ENDINGS};
 use crate::convert::{column_type, common, convert, Converted};
 use elver_files::cursor::{self, Filter, Key};
-use elver_files::list::Entry;
+use elver_files::list::{given_columns, Entry};
 use elver_files::open::{self, Opening, HELD};
 use elver_files::settings::Find;
 use elver_files::value::{Number, Reader, NULL_KEY};
@@ -125,6 +125,8 @@ struct ViewFile {
     metadata: ArrowReaderMetadata,
     /// For each column of the stream, which one it is here, if any.
     roots: Vec<Option<usize>>,
+    /// For those it does not have, what its folders say.
+    given: Vec<Option<String>>,
     rows: u64,
 }
 
@@ -168,6 +170,7 @@ impl Parquet {
         cancel: &Cancel,
     ) -> Result<ViewStream> {
         let mut fields = known.to_vec();
+        let given = given_columns(&entries, true);
         let mut files = vec![];
         for entry in entries {
             cancel.check()?;
@@ -208,7 +211,13 @@ impl Parquet {
                 entry,
                 metadata,
                 roots: vec![],
+                given: vec![],
             });
+        }
+        for (name, ty) in given {
+            if fields.iter().all(|f| f.name != name) {
+                fields.push(protocol::Field::new(name, ty, true));
+            }
         }
         if fields.is_empty() {
             let why = format!("stream {name:?} has no columns, or there are no files");
@@ -232,7 +241,9 @@ impl Parquet {
             let here = file.metadata.schema().fields();
             let find = |name: &str| here.iter().position(|f| f.name() == name);
             file.roots = fields.iter().map(|f| find(&f.name)).collect();
-            if let Some(k) = key.iter().find(|k| find(k).is_none()) {
+            file.given = fields.iter().map(|f| file.entry.given(&f.name)).collect();
+            let missing = |k: &&String| find(k).is_none() && file.entry.given(k).is_none();
+            if let Some(k) = key.iter().find(missing) {
                 return Err(schema_error(format!("{}: no key column {k:?}", file.entry.name)));
             }
         }
@@ -478,7 +489,18 @@ impl Work<'_> {
             for &column in columns {
                 let to = self.stream.lane.field(column);
                 let Some(root) = file.roots[column] else {
-                    out.columns.push(new_null_array(to.data_type(), out.rows));
+                    let (rows, ty) = (out.rows, to.data_type());
+                    let value = file.given[column].as_ref();
+                    let reader = &self.stream.readers[column];
+                    let array = match value.map(|v| reader.repeat(v, rows, ty)) {
+                        Some(Ok(array)) => array,
+                        Some(Err(why)) => {
+                            (0..rows).for_each(|r| _ = out.bad.entry(r).or_insert((column, why)));
+                            new_null_array(ty, rows)
+                        }
+                        None => new_null_array(ty, rows),
+                    };
+                    out.columns.push(array);
                     out.raw.push(None);
                     continue;
                 };
@@ -509,9 +531,21 @@ impl Work<'_> {
         Ok(())
     }
 
+    /// All rows have the value that the folder of the file is named after.
+    fn told(&self, file: &ViewFile, column: usize) -> Result<Option<Statistics>> {
+        let Some(value) = &file.given[column] else { return Ok(None) };
+        let groups = file.metadata.metadata().num_row_groups();
+        let (reader, lane) = (&self.stream.readers[column], self.stream.lane.field(column));
+        // One that does not fit is reported when it is read.
+        let Ok(array) = reader.repeat(value, groups, lane.data_type()) else { return Ok(None) };
+        let keys = || Keys::new(&reader.ty, &array);
+        let (exact, nulls) = (vec![true; groups], vec![Some(0); groups]);
+        Ok(Some(Statistics { min: keys()?, max: keys()?, exact, nulls }))
+    }
+
     /// `None` if they cannot be trusted or compared.
     fn statistics(&self, file: &ViewFile, column: usize) -> Result<Option<Statistics>> {
-        let Some(root) = file.roots[column] else { return Ok(None) };
+        let Some(root) = file.roots[column] else { return self.told(file, column) };
         let field = file.metadata.schema().field(root);
         let plain = match field.data_type() {
             DataType::Dictionary(_, values) => values.as_ref(),
@@ -610,7 +644,7 @@ impl View {
         let mut unknown = vec![];
         for (f, file) in work.stream.files.iter().enumerate() {
             let groups = file.metadata.metadata().row_groups();
-            if file.roots[column].is_none() {
+            if file.roots[column].is_none() && file.given[column].is_none() {
                 out.has_nulls |= file.rows > 0;
                 continue;
             }

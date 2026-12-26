@@ -34,7 +34,7 @@ pub fn source_settings() -> Vec<Setting> {
 }
 
 pub fn sink_settings() -> Vec<Setting> {
-    vec![
+    let own = vec![
         Place::path(".parquet"),
         Setting::optional(
             "compression",
@@ -44,7 +44,8 @@ pub fn sink_settings() -> Vec<Setting> {
         .default("zstd"),
         Setting::optional("row_group_rows", SettingKind::Int, "most rows in one row group")
             .default(500_000),
-    ]
+    ];
+    [own, Place::layout()].concat()
 }
 
 /// What to do with a time that microseconds cannot hold.
