@@ -686,6 +686,8 @@ impl<F: Format> Target for Locked<F> {
         let find = |name: &str| lane.fields().iter().position(|f| f.name() == name);
         let mut fields = schema.fields.clone();
         if load.changes {
+            // A deleted row has nothing but its key, whatever the source requires of its rows.
+            fields.iter_mut().for_each(|f| f.nullable |= !load.key.contains(&f.name));
             fields.push(Field::new(DELETED, ColumnType::Bool, false));
             fields.push(Field::new(SEQUENCE, ColumnType::Int64, false));
         }

@@ -310,7 +310,9 @@ fn with_change_columns(table: &TableDef) -> Result<TableDef> {
 }
 
 fn history(ctx: &Ctx) -> CheckResult {
-    let table = pairs("history");
+    let mut table = pairs("history");
+    // The source allows no nulls here, yet a deleted row has nothing but its key.
+    table.schema.fields[1].nullable = false;
     let first = vec![change(1, Some("a"), 1), change(1, Some("b"), 2), change(2, None, 3)];
     let second = vec![change(1, None, 4), change(2, Some("back"), 5)];
     for (run, rows) in [("a", &first), ("b", &second)] {
