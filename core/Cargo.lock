@@ -620,11 +620,14 @@ dependencies = [
 name = "elver-testkit"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "elver-protocol",
  "elver-sdk",
+ "flate2",
  "serde",
  "serde_json",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]

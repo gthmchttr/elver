@@ -15,6 +15,8 @@ pub struct Kept {
     pub column: Option<String>,
     pub reason: String,
     pub raw: Option<String>,
+    /// What comes before the first row of its file.
+    pub header: Option<String>,
 }
 
 /// The rejected rows of the first stream, which must have been planned with `keep_rejected`.
@@ -39,7 +41,8 @@ pub fn kept(source: &Client, lanes: &Path) -> Result<Vec<Kept>> {
         let line = if let Cell::Int(n) = at("line") { Some(n) } else { None };
         let reason = text("reason").unwrap_or_default();
         let (source, column) = (text("source"), text("column_name"));
-        Kept { source, line, column, reason, raw: text("raw") }
+        let (raw, header) = (text("raw"), text("header"));
+        Kept { source, line, column, reason, raw, header }
     };
     Ok(rows?.into_iter().map(kept).collect())
 }

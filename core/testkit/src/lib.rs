@@ -1,11 +1,15 @@
 //! Testing connectors from the outside: the [`conformance`] suite that judges them, and [`Load`],
 //! a minimal, strict load driver. The real runner adds retries, chunking and persistent state on
-//! top of the same sequence.
+//! top of the same sequence. A connector's own tests take [`driver`] for single steps, [`files`] if
+//! it is for files, and [`text`] to write and read values.
 
 pub mod conformance;
 pub mod data;
+pub mod driver;
 pub mod errors;
+pub mod files;
 pub mod peer;
+pub mod text;
 
 use elver_protocol::{client::Client, *};
 use serde_json::{json, Value};
@@ -90,14 +94,7 @@ impl Load<'_> {
         for stream in 0..self.streams.len() as u32 {
             let target_partitions = self.partitions;
             let max_rejected = self.max_rejected;
-            let spec = ReadSpec {
-                columns: None,
-                window: None,
-                target_partitions,
-                max_rejected,
-                required: vec![],
-                keep_rejected: false,
-            };
+            let spec = ReadSpec { max_rejected, ..driver::spec(target_partitions) };
             match self.source.call(Request::PlanRead { stream, spec })? {
                 Response::ReadPlan(plan) => plans.push(plan),
                 other => return unexpected(other),

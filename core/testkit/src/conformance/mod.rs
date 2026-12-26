@@ -61,6 +61,18 @@ pub enum Change {
     },
 }
 
+impl Change {
+    /// The row that is to be removed and the one that is to be added.
+    pub fn parts(&self) -> (Option<&Row>, Option<&Row>) {
+        match self {
+            Self::Insert(row) => (None, Some(row)),
+            Self::Update(row) => (Some(row), Some(row)),
+            Self::Delete(row) => (Some(row), None),
+            Self::Rekey { from, to } => (Some(from), Some(to)),
+        }
+    }
+}
+
 /// What a sandbox could do about a situation it was asked to create.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Staged {

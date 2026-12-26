@@ -274,20 +274,11 @@ fn edits(everything: bool, tag: i64) -> Vec<Change> {
 fn after(table: &TableDef, rows: &[Row], changes: &[Change]) -> Vec<Row> {
     let mut rows = rows.to_vec();
     for change in changes {
-        let gone = match change {
-            Change::Insert(_) => None,
-            Change::Update(r) | Change::Delete(r) => Some(r),
-            Change::Rekey { from, .. } => Some(from),
-        };
+        let (gone, new) = change.parts();
         if let Some(gone) = gone {
             rows.retain(|r| table.key_of(r) != table.key_of(gone));
         }
-        match change {
-            Change::Insert(r) | Change::Update(r) | Change::Rekey { to: r, .. } => {
-                rows.push(r.clone());
-            }
-            Change::Delete(_) => {}
-        }
+        rows.extend(new.cloned());
     }
     rows
 }
@@ -407,15 +398,6 @@ fn cursor_columns() -> [(T, [Cell; 5]); 5] {
     ]
 }
 
-fn decimal_text(unscaled: i128, scale: i8) -> String {
-    let scale = usize::from(scale.max(0) as u8);
-    let digits = format!("{:0>width$}", unscaled.unsigned_abs(), width = scale + 1);
-    let (whole, part) = digits.split_at(digits.len() - scale);
-    let sign = if unscaled < 0 { "-" } else { "" };
-    let dot = if part.is_empty() { "" } else { "." };
-    format!("{sign}{whole}{dot}{part}")
-}
-
 fn cursor_value(ty: &T, cell: &Cell) -> Option<CursorValue> {
     Some(match (ty, cell) {
         (T::Int16 | T::Int32 | T::Int64, Cell::Int(v)) => CursorValue::Int(*v),
@@ -424,7 +406,7 @@ fn cursor_value(ty: &T, cell: &Cell) -> Option<CursorValue> {
             CursorValue::TimestampMicros { micros: *v, utc: *utc }
         }
         (T::Decimal { scale, .. }, Cell::Decimal(v)) => {
-            CursorValue::Decimal(decimal_text(v.parse().ok()?, *scale))
+            CursorValue::Decimal(crate::text::decimal(v, *scale))
         }
         (T::NumericText, Cell::Text(v)) => CursorValue::Decimal(v.clone()),
         (T::Text, Cell::Text(v)) => CursorValue::Text(v.clone()),
