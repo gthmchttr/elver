@@ -1,8 +1,7 @@
 //! TODO: what this connector reads from and writes to. See docs/connectors.md for the rules.
 
 use elver_sdk::protocol::{Capabilities, OpenSpec, StreamInfo};
-use elver_sdk::{serve, Cancel, Connector, Error, Result, Sink, Snapshot, Source, Target};
-use serde_json::Value;
+use elver_sdk::{serve, Cancel, Config, Connector, Error, Result, Sink, Snapshot, Source, Target};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -23,10 +22,10 @@ impl Connector for Example {
         // declare with `limit` each feature this system cannot support, with a reason a user sees.
         Capabilities::default()
     }
-    fn source(&self, _config: Value) -> Result<Box<dyn Source>> {
+    fn source(&self, _config: &Config) -> Result<Box<dyn Source>> {
         Ok(Box::new(ExampleSource))
     }
-    fn sink(&self, _config: Value) -> Result<Box<dyn Sink>> {
+    fn sink(&self, _config: &Config) -> Result<Box<dyn Sink>> {
         Ok(Box::new(ExampleSink))
     }
 }

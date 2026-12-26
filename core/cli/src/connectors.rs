@@ -1,7 +1,7 @@
 //! Finds connector programs, and talks to one directly where the runner has no use for that.
 
 use crate::ui::{clean, Ui};
-use elver_config::Endpoint;
+use elver_config::Pipeline;
 use elver_protocol::*;
 use elver_runner::{Cancel, Changed, Failure, Patience};
 use std::io::{BufRead, BufReader};
@@ -182,7 +182,7 @@ pub fn failure(what: impl Into<String>, class: ErrorClass, next: impl Into<Strin
 pub struct Scrub(Vec<(String, String)>);
 
 impl Scrub {
-    pub fn new(ends: &[&Endpoint]) -> Self {
+    pub fn new<'a>(settings: impl IntoIterator<Item = &'a serde_json::Value>) -> Self {
         fn collect(name: &str, v: &serde_json::Value, out: &mut Vec<(String, String)>) {
             match v {
                 // Names of types are in many messages, and hide nothing.
@@ -200,7 +200,7 @@ impl Scrub {
             }
         }
         let mut values = vec![];
-        ends.iter().for_each(|e| collect("setting", &e.settings, &mut values));
+        settings.into_iter().for_each(|v| collect("setting", v, &mut values));
         // Shorter ones would turn up inside ordinary words.
         values.retain(|(v, _)| v.chars().count() >= 3);
         values.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
@@ -263,13 +263,13 @@ impl Connector {
 
     pub fn configured(
         connectors: &Connectors,
+        pipeline: &Pipeline,
         role: Role,
-        end: &Endpoint,
         cancel: &Cancel,
     ) -> Result<Self> {
         let side = if role == Role::Source { "source" } else { "destination" };
-        let connector = Self::start(connectors, side, &end.connector, cancel)?;
-        connector.call(Request::Configure { role, config: end.settings.clone() })?;
+        let connector = Self::start(connectors, side, &pipeline.end(role).connector, cancel)?;
+        connector.call(pipeline.configure(role))?;
         Ok(connector)
     }
 
@@ -289,7 +289,7 @@ mod tests {
     use super::*;
 
     fn scrub(settings: serde_json::Value) -> Scrub {
-        Scrub::new(&[&Endpoint { connector: "test".into(), settings }])
+        Scrub::new([&settings])
     }
 
     #[test]

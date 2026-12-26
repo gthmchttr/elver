@@ -1,4 +1,4 @@
-use elver_config::{Error, Limit, Pipeline, Profile, Read, Stream};
+use elver_config::{Error, Limit, Own, Pipeline, Profile, Read, Stream};
 use elver_protocol::{StreamId, WriteMode};
 use serde_json::json;
 
@@ -50,6 +50,7 @@ fn plain(source: &str) -> Stream {
         columns: None,
         max_rejected: Limit::NONE,
         errors: None,
+        own: Own::default(),
     }
 }
 
@@ -257,6 +258,8 @@ fn each_mistake_has_its_message() {
         ("from: Postgres".into(), "from: is not a connector name"),
         ("from: ../evil".into(), "from: is not a connector name"),
         ("from: { x: 5 }".into(), "settings of x must be `name: value`"),
+        (s("[a: { from: 5 }]"), "from: of a stream takes settings of the connector"),
+        (s("[a]\nsettings: { to: { x: 1 } }"), "belong to the connector under `to` at the top"),
         (s("[]"), "streams is empty"),
         (s("public.orders"), "streams must be a list"),
         (s("{ a: 1 }"), "streams must be a list"),
@@ -389,6 +392,8 @@ fn no_value_appears_in_an_error_or_debug_output() {
         let out = format!("{e} {e:?}");
         assert!(!out.contains("hunter"), "{text}\n{out}");
     }
+    let p = ok(&format!("{ENDS}streams: [a: {{ from: {{ p: {SECRET} }} }}]"));
+    assert!(!format!("{p:?}").contains("hunter"));
     let p = ok("from: { x: { p: ${SECRET} } }\nto: { y: { p: s3cr3t-hunter2 } }\nstreams: [a]");
     assert!(!format!("{p:?} {p:#?}").contains("hunter"));
 }
@@ -444,4 +449,12 @@ fn bad_rows_have_a_limit_and_a_place() {
     }
     assert!(Limit::Percent(2.0).exceeded(3, 100) && !Limit::Percent(2.0).exceeded(2, 100));
     assert!(!Limit::Percent(2.0).exceeded(0, 0) && !Limit::All.exceeded(9, 9));
+}
+
+#[test]
+fn a_stream_has_settings_of_its_own_for_both_connectors() {
+    let all = streams("[a: { from: { path: ${PG_URL}, n: 1 }, to: { by: [x, y], z: null } }, b]");
+    assert_eq!(all[0].own.from, json!({"path": env("PG_URL").unwrap(), "n": 1}));
+    assert_eq!(all[0].own.to, json!({"by": ["x", "y"], "z": null}));
+    assert_eq!(all[1].own, Own::default());
 }

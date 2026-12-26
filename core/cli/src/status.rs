@@ -21,7 +21,7 @@ pub struct Known {
 
 /// Also works where the variables a run needs are not set, since only the name matters.
 pub fn name(file: &Path) -> Result<Known, elver_config::Error> {
-    let known = |p: Pipeline| Known { name: p.name, scrub: Scrub::new(&[&p.source, &p.sink]) };
+    let known = |p: Pipeline| Known { scrub: Scrub::new(p.all_settings()), name: p.name };
     Pipeline::load(file).map(known).or_else(|e| {
         let text = std::fs::read_to_string(file).map_err(|_| e.clone())?;
         let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

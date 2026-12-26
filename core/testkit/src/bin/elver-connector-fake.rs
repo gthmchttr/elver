@@ -7,9 +7,11 @@ use elver_sdk::arrow::array::{AsArray, Int64Array, StringArray};
 use elver_sdk::arrow::datatypes::{Int64Type, SchemaRef};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{self, *};
-use elver_sdk::{serve, Cancel, Connector, LaneWriter, Snapshot, Source, StageWriter, Target};
+use elver_sdk::{
+    serve, Cancel, Config, Connector, LaneWriter, Snapshot, Source, StageWriter, Target,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::PathBuf;
@@ -44,15 +46,17 @@ impl Connector for Fake {
         env!("CARGO_PKG_VERSION")
     }
     fn capabilities(&self) -> Capabilities {
-        let fault = || Setting::optional("fault", SettingKind::Text, "Where to fail");
+        let fault = || Setting::optional("fault", SettingKind::Text, "Where to fail").shared();
         let caps = Capabilities {
             source_settings: vec![
-                Setting::required("rows", SettingKind::Int, "How many rows to generate"),
-                Setting::optional("batch", SettingKind::Int, "Rows per batch").default(1000),
+                Setting::required("rows", SettingKind::Int, "How many rows to generate").shared(),
+                Setting::optional("batch", SettingKind::Int, "Rows per batch")
+                    .default(1000)
+                    .shared(),
                 fault(),
             ],
             sink_settings: vec![
-                Setting::required("dir", SettingKind::Text, "Where to keep the totals"),
+                Setting::required("dir", SettingKind::Text, "Where to keep the totals").shared(),
                 fault(),
             ],
             ..Capabilities::default()
@@ -66,17 +70,17 @@ impl Connector for Fake {
             .limit(Feature::Chunks, "only totals are kept")
             .limit(Feature::CommitTogether, "each target is its own file")
     }
-    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
-        let config: SourceConfig = parse(config)?;
+    fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
+        let config: SourceConfig = parse(config.all()?.clone())?;
         Ok(Box::new(config))
     }
-    fn sink(&self, config: Value) -> Result<Box<dyn elver_sdk::Sink>> {
-        let config: SinkConfig = parse(config)?;
+    fn sink(&self, config: &Config) -> Result<Box<dyn elver_sdk::Sink>> {
+        let config: SinkConfig = parse(config.all()?.clone())?;
         Ok(Box::new(config))
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(config: Value) -> Result<T> {
+fn parse<T: serde::de::DeserializeOwned>(config: serde_json::Value) -> Result<T> {
     serde_json::from_value(config).map_err(|e| Error::config(e.to_string()))
 }
 

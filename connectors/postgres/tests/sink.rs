@@ -821,3 +821,39 @@ fn a_refused_row_is_not_shown() {
     assert!(e.message.contains("Key (id) already exists"), "{e}");
     assert!(!e.message.contains("70707"), "{e}");
 }
+
+/// `json_type` of the tables that have one of their own, however they are written.
+#[test]
+fn each_table_can_have_its_own_json_type() {
+    let db = Database::new();
+    let own = [("s.b", json!({ "json_type": "jsonb", "lock_timeout": 5 }))];
+    let json = |name| TableDef::new(name, &[("id", T::Int64), ("j", T::Json)], &["id"]);
+    let kind = |table: &str, column: &str| {
+        let sql = "SELECT format_type(atttypid, NULL) FROM pg_attribute WHERE attrelid";
+        db.value(&format!("{sql} = 's.{table}'::regclass AND attname = '{column}'")).unwrap()
+    };
+    let rows = [vec![Cell::Int(1), Cell::text("{\"a\": 1}")]];
+    for (run, mode) in [(0, WriteMode::Replace), (1, WriteMode::Merge), (2, WriteMode::Append)] {
+        for name in ["a", "b"] {
+            let sink = connector_for(Role::Sink, &db.settings(), &own).unwrap();
+            let status = lock(&sink, &[stream(&format!("s.{name}"))], &run.to_string()).unwrap();
+            let mut table = json(name);
+            // The last one adds a column.
+            let mut rows = rows.to_vec();
+            if run == 2 {
+                table.schema.fields.push(Field::new("more", T::Json, true));
+                rows[0].push(Cell::text("[]"));
+            }
+            let now = status[0].schema.as_ref();
+            let alter = now.map(|now| table.schema.changes_for(now).unwrap()).unwrap_or_default();
+            if mode != WriteMode::Merge {
+                table.key.clear();
+            }
+            stage(&sink, &table, &[&rows], mode, alter).unwrap();
+            commit(&sink, 1).unwrap();
+        }
+        assert_eq!((kind("a", "j"), kind("b", "j")), ("json".into(), "jsonb".into()), "{mode:?}");
+    }
+    assert_eq!((kind("a", "more"), kind("b", "more")), ("json".into(), "jsonb".into()));
+    assert_eq!(db.value("SELECT count(*)::text FROM s.b").unwrap(), "2");
+}

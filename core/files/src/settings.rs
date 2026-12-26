@@ -3,7 +3,7 @@
 use crate::layout::{self, By, Template};
 use crate::value::parse_type;
 use elver_sdk::protocol::{ColumnType, Setting, SettingKind, StreamId};
-use elver_sdk::{Error, Result};
+use elver_sdk::{ByStream, Config, Error, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
@@ -27,6 +27,22 @@ pub struct Find {
     pub infer_types: bool,
     pub sample_rows: u64,
     pub key: PerStream<()>,
+    /// The columns named are for just one stream, so all of them must be there.
+    pub exact: bool,
+}
+
+/// How to read a stream.
+#[derive(Debug, Clone)]
+pub struct Reading<F> {
+    pub find: Find,
+    pub format: F,
+}
+
+/// How to write a stream.
+#[derive(Debug, Clone)]
+pub struct Writing<F> {
+    pub place: Place,
+    pub format: F,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +59,9 @@ struct RawFind {
     key: Option<Value>,
 }
 
+/// Not a setting, so no user can have set it.
+const EXACT: &str = "";
+
 fn yes() -> bool {
     true
 }
@@ -55,7 +74,7 @@ impl Find {
         let stream = "load everything `path` finds as one stream with this name";
         vec![
             Setting::required("path", SettingKind::Text, &help),
-            Setting::optional("stream", SettingKind::Text, stream),
+            Setting::optional("stream", SettingKind::Text, stream).shared(),
             Setting::optional(
                 "partitions",
                 SettingKind::Bool,
@@ -85,6 +104,29 @@ impl Find {
         out
     }
 
+    /// How to read each stream. A stream with a path of its own is everything found there.
+    pub fn each<F>(
+        config: &Config,
+        format: impl Fn(&Value) -> Result<F>,
+    ) -> Result<ByStream<Reading<F>>> {
+        let all = config.each(|c| Ok(c.clone()))?;
+        let own = config.map(|who, config| {
+            let mut config = config.clone();
+            let Some(stream) = who.filter(|w| w.name != "*") else { return Ok(config) };
+            let same = |name: &str| all.all().is_some_and(|all| all[name] == config[name]);
+            let (path, exact) = (same("path"), !same("types") || !same("key"));
+            if !path {
+                config["stream"] = stream.name.clone().into();
+            }
+            config[EXACT] = exact.into();
+            Ok(config)
+        })?;
+        own.each(|c| {
+            let exact = c[EXACT] == true;
+            Ok(Reading { find: Self { exact, ..Self::new(c)? }, format: format(c)? })
+        })
+    }
+
     pub fn new(config: &Value) -> Result<Self> {
         let raw: RawFind = parse(config)?;
         layout::local(&raw.path)?;
@@ -99,6 +141,7 @@ impl Find {
                 n => n,
             },
             key: raw.key.as_ref().map(key).transpose()?.unwrap_or_default(),
+            exact: false,
         })
     }
 }
@@ -224,6 +267,13 @@ fn size(value: &Value) -> Result<u64> {
     n.filter(|n| *n > 0).ok_or_else(wrong)
 }
 
+impl<F> Writing<F> {
+    /// For bad rows.
+    pub fn for_errors(self) -> Self {
+        Self { place: self.place.for_errors(), ..self }
+    }
+}
+
 impl Place {
     /// `ending` is for the example in the help.
     pub fn path(ending: &str) -> Setting {
@@ -329,7 +379,11 @@ impl Place {
     }
 
     /// The settings to read saved bad rows with, from what a source knows of the sink's.
-    pub fn saved(mut config: Value, endings: &[&str]) -> Result<Value> {
+    pub fn saved(config: &Config, endings: &[&str]) -> Result<Config> {
+        config.map(|_, config| Self::saved_in(config.clone(), endings))
+    }
+
+    fn saved_in(mut config: Value, endings: &[&str]) -> Result<Value> {
         let place = Self::new(&config, endings)?.for_errors();
         // Nothing is guessed: a content that looks like a number or a date is still text.
         let text = ["id", "source", "column_name", "reason", "raw", "format", "header"];

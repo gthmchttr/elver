@@ -1,5 +1,6 @@
 use crate::protocol::{settings, *};
 use crate::reject::Kept;
+use crate::Config;
 use crate::{convert, lane, Cancel, Connector, LaneWriter, Sink, Snapshot, Source, Target};
 use arrow::datatypes::SchemaRef;
 use serde_json::Value;
@@ -244,7 +245,7 @@ impl<'a> Session<'a> {
                     .ok_or_else(|| Error::config("incompatible protocol version"))?,
                 capabilities: self.capabilities.clone(),
             }),
-            Request::Configure { role, config } => {
+            Request::Configure { role, config, streams } => {
                 let caps = &self.capabilities;
                 let (feature, accepted) = match role {
                     Role::Source => (Feature::Source, &caps.source_settings),
@@ -252,21 +253,33 @@ impl<'a> Session<'a> {
                 };
                 caps.require(feature)?;
                 remember_secrets(accepted, &config);
-                let config = settings::validate(accepted, config)?;
-                match role {
-                    Role::Source => self.source = Some(self.connector.source(config)?),
-                    Role::Sink => self.sink = Some(self.connector.sink(config)?),
-                    Role::Errors => self.sink = Some(self.connector.errors(config)?),
+                streams.iter().for_each(|s| remember_secrets(accepted, &s.settings));
+                let config = Config::new(accepted, config, streams)?;
+                let config = match role {
                     Role::Saved => {
                         self.capabilities.require(Feature::Source)?;
                         let known = &self.capabilities.source_settings;
-                        let mut config = config;
-                        if let Some(all) = config.as_object_mut() {
-                            all.retain(|k, v| !v.is_null() && known.iter().any(|s| s.name == *k));
-                        }
-                        let config = settings::validate(known, config)?;
-                        self.source = Some(self.connector.saved(config)?);
+                        config.map(|_, config| {
+                            let mut config = config.clone();
+                            if let Some(all) = config.as_object_mut() {
+                                all.retain(|k, v| {
+                                    !v.is_null() && known.iter().any(|s| s.name == *k)
+                                });
+                            }
+                            settings::validate(known, config)
+                        })?
                     }
+                    _ => config,
+                };
+                match role {
+                    Role::Source => self.source = Some(self.connector.source(&config)?),
+                    Role::Sink => self.sink = Some(self.connector.sink(&config)?),
+                    Role::Errors => self.sink = Some(self.connector.errors(&config)?),
+                    Role::Saved => self.source = Some(self.connector.saved(&config)?),
+                }
+                if config.ignored() {
+                    let why = "this connector does not support settings of single streams";
+                    return Err(Error::fatal(why));
                 }
                 Response::Ok
             }

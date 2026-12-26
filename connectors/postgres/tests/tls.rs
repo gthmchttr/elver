@@ -304,7 +304,8 @@ fn impostor(params: &'static rcgen::SignatureAlgorithm, then: Then) -> (u16, Log
         let hello = String::from_utf8(hello[end + 5..].to_vec()).unwrap();
         let mut tied = String::new();
         if then == Then::Lie {
-            let nonce = hello.split("r=").nth(1).unwrap();
+            // The nonce may end in the same letters.
+            let nonce = hello.split_once("r=").unwrap().1;
             let challenge = format!("r={nonce}abc,s=c2FsdA==,i=4096");
             tls.write_all(&authentication(11, challenge.as_bytes())).unwrap();
             let (_, proof) = read_message(&mut tls);

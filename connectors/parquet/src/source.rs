@@ -5,7 +5,7 @@ use crate::convert::{column_type, common, convert, Converted};
 use elver_files::cursor::{self, Key};
 use elver_files::list::{given_columns, Entry};
 use elver_files::open::{self, Looked as _, HELD};
-use elver_files::settings::Find;
+use elver_files::settings::Reading;
 use elver_files::value::{Number, Reader, NULL_KEY};
 use elver_sdk::arrow::array::*;
 use elver_sdk::arrow::compute::{cast, filter_record_batch};
@@ -13,7 +13,7 @@ use elver_sdk::arrow::datatypes::*;
 use elver_sdk::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use elver_sdk::protocol::{self, *};
 use elver_sdk::reject::{json_object, json_value};
-use elver_sdk::{Cancel, LaneWriter, Reject, Snapshot, Source};
+use elver_sdk::{ByStream, Cancel, LaneWriter, Reject, Snapshot, Source};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
@@ -38,10 +38,7 @@ const MIN_PIECE: u64 = 1 << 20;
 const BATCH_BYTES: u64 = 4 << 20;
 const BATCH_ROWS: u64 = 64 << 10;
 
-pub struct Parquet {
-    pub find: Find,
-    pub nanoseconds: Nanoseconds,
-}
+pub struct Parquet(pub ByStream<Reading<Nanoseconds>>);
 
 /// A file that several lanes read at once. They cannot share a position in it.
 struct Shared(Arc<File>, u64);
@@ -132,7 +129,8 @@ struct ViewFile {
 type ViewStream = open::Stream<ViewFile>;
 
 struct View {
-    nanoseconds: Nanoseconds,
+    /// Of each stream.
+    nanoseconds: Vec<Nanoseconds>,
     cancel: Cancel,
     streams: Vec<ViewStream>,
     end: ReadEnd,
@@ -142,7 +140,7 @@ impl Parquet {
     /// Looks at all files of a stream and works out its columns. `known` are columns of earlier
     /// reads, which come first.
     fn view(
-        &self,
+        Reading { find, format: nanoseconds }: &Reading<Nanoseconds>,
         mut stream: open::Wanted<'_>,
         held: &mut usize,
         cancel: &Cancel,
@@ -163,7 +161,7 @@ impl Parquet {
                     let why = format!("{}: two columns are named {:?}", entry.name, f.name());
                     return Err(schema_error(why));
                 }
-                let ty = column_type(f, self.nanoseconds).map_err(at)?;
+                let ty = column_type(f, *nanoseconds).map_err(at)?;
                 let Some(old) = fields.iter_mut().find(|o| o.name == *f.name()) else {
                     // Rows of the files before this one have no value for it.
                     let nullable = f.is_nullable() || !files.is_empty() || !known.is_empty();
@@ -173,7 +171,7 @@ impl Parquet {
                 old.nullable |= f.is_nullable();
                 old.ty = match common(&old.ty, &ty) {
                     Some(ty) => ty,
-                    None if self.both_times(&old.ty, &ty) => ColumnType::Text,
+                    None if both_times(*nanoseconds, &old.ty, &ty) => ColumnType::Text,
                     None => {
                         let why = format!(
                             "{}: column {:?} is {ty:?}, but {:?} in the files before it",
@@ -205,7 +203,7 @@ impl Parquet {
         }
 
         let names: Vec<_> = fields.iter().map(|f| f.name.as_str()).collect();
-        let key = open::key(&self.find, &stream, std::iter::empty(), &names)?;
+        let key = open::key(find, &stream, std::iter::empty(), &names)?;
         for file in &mut files {
             let here = file.metadata.schema().fields();
             let find = |name: &str| here.iter().position(|f| f.name() == name);
@@ -222,13 +220,13 @@ impl Parquet {
         });
         Ok(open::Stream::new(name, files, columns.collect(), key))
     }
+}
 
-    /// Times that are text only because some files have finer ones.
-    fn both_times(&self, a: &ColumnType, b: &ColumnType) -> bool {
-        use ColumnType::{Text, Time, Timestamp};
-        self.nanoseconds == Nanoseconds::Text
-            && matches!((a, b), (Text, Time | Timestamp { .. }) | (Time | Timestamp { .. }, Text))
-    }
+/// Times that are text only because some files have finer ones.
+fn both_times(nanoseconds: Nanoseconds, a: &ColumnType, b: &ColumnType) -> bool {
+    use ColumnType::{Text, Time, Timestamp};
+    nanoseconds == Nanoseconds::Text
+        && matches!((a, b), (Text, Time | Timestamp { .. }) | (Time | Timestamp { .. }, Text))
 }
 
 impl open::Looked for ViewFile {
@@ -245,25 +243,27 @@ impl open::Looked for ViewFile {
 
 impl Source for Parquet {
     fn check(&self, _: &Cancel) -> Result<()> {
-        let streams = open::streams(&self.find, NAME, &ENDINGS)?;
+        let streams = open::streams(&self.0, NAME, &ENDINGS)?;
         streams.values().flatten().take(1).try_for_each(|f| f.open().map(drop))
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
-        open::discover(&self.find, NAME, &ENDINGS, |stream| {
-            self.view(stream, &mut HELD.clone(), cancel)
+        open::discover(&self.0, NAME, &ENDINGS, |stream, read| {
+            Self::view(read, stream, &mut HELD.clone(), cancel)
         })
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
         let mut held = 0;
-        let (streams, end) = open::open(&self.find, NAME, &ENDINGS, spec, cancel, |stream| {
+        let (streams, end) = open::open(&self.0, NAME, &ENDINGS, spec, cancel, |stream, read| {
             if stream.first {
                 held = 0;
             }
-            self.view(stream, &mut held, cancel)
+            Self::view(read, stream, &mut held, cancel)
         })?;
-        let (nanoseconds, cancel) = (self.nanoseconds, cancel.clone());
+        let format = |s: &ViewStream| Ok(self.0.of(&s.id)?.format);
+        let nanoseconds = streams.iter().map(format).collect::<Result<_>>()?;
+        let cancel = cancel.clone();
         let mut view = View { nanoseconds, cancel, streams, end };
         for (i, open) in spec.streams.iter().enumerate() {
             if let Some(cursor) = &open.cursor {
@@ -543,7 +543,7 @@ impl Work<'_> {
 
 impl View {
     fn work(&self, stream: usize) -> Work<'_> {
-        let (nanoseconds, cancel) = (self.nanoseconds, &self.cancel);
+        let (nanoseconds, cancel) = (self.nanoseconds[stream], &self.cancel);
         Work { stream: &self.streams[stream], nanoseconds, cancel }
     }
 

@@ -26,6 +26,8 @@ pub(super) const CASES: &[Case] = &[
     Case { name: "only protocol on stdout, exits holding a lock", needs: &[Sink], run: raw_sink },
     Case { name: "secrets stay out of errors and logs", needs: &[Source], run: source_secrets },
     Case { name: "sink secrets stay out of errors and logs", needs: &[Sink], run: sink_secrets },
+    Case { name: "a stream has settings of its own", needs: &[Source], run: source_settings },
+    Case { name: "a target has settings of its own", needs: &[Sink], run: sink_settings },
 ];
 
 fn cancel_and_time(conn: &Conn, waiting: client::InFlight) -> Result<()> {
@@ -165,7 +167,7 @@ impl Drop for Raw {
 fn raw(ctx: &Ctx, role: Role, config: Value) -> Result<Raw> {
     let mut raw = Raw::spawn(ctx)?;
     raw.call(Request::Hello { protocol: PROTOCOL })?;
-    raw.call(Request::Configure { role, config })?;
+    raw.call(Request::Configure { role, config, streams: vec![] })?;
     raw.call(Request::Check)?;
     Ok(raw)
 }
@@ -193,6 +195,36 @@ fn raw_sink(ctx: &Ctx) -> CheckResult {
     sink.call(Request::LockTarget { pipeline, streams, run_id: "quiet".into() })?;
     sink.abandon()?;
     drive::lock_after_crash(&Conn::sink(ctx)?, &["quiet"], "next")?;
+    Ok(Done::Checked)
+}
+
+fn source_settings(ctx: &Ctx) -> CheckResult {
+    own_settings(ctx, Role::Source, &ctx.caps().source_settings, ctx.sandbox.source_settings())
+}
+fn sink_settings(ctx: &Ctx) -> CheckResult {
+    own_settings(ctx, Role::Sink, &ctx.caps().sink_settings, ctx.sandbox.sink_settings())
+}
+
+/// Whatever is not declared to be for the whole connection can be set for one stream.
+fn own_settings(ctx: &Ctx, role: Role, known: &[Setting], config: Value) -> CheckResult {
+    let configure = |settings: Value| {
+        let streams = vec![StreamSettings { stream: drive::stream_id("own"), settings }];
+        let conn = Conn::spawn(ctx)?;
+        conn.call(Request::Configure { role, config: config.clone(), streams }).map(drop)
+    };
+    configure(json!({}))?;
+    for setting in known {
+        let value = Some(&config[&setting.name]).filter(|v| !v.is_null());
+        let value = value.or(setting.default.as_ref()).cloned().unwrap_or_default();
+        let name = &setting.name;
+        match configure(json!({ name.as_str(): value })) {
+            Ok(()) => ensure!(!setting.shared, "{name:?} is shared, but one stream could set it"),
+            Err(e) => {
+                ensure!(setting.shared, "{name:?} cannot be set for one stream: {e}");
+                ensure!(e.class == ErrorClass::Config, "{name:?}: not a config error: {e}");
+            }
+        }
+    }
     Ok(Done::Checked)
 }
 
@@ -229,7 +261,7 @@ fn secrets(ctx: &Ctx, role: Role) -> CheckResult {
     for config in [wrong, config.clone()] {
         let conn = Conn::spawn(ctx)?;
         let requests = [
-            Request::Configure { role, config },
+            Request::Configure { role, config, streams: vec![] },
             Request::Check,
             match role {
                 Role::Source => Request::Discover,

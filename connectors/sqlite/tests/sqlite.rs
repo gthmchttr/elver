@@ -18,7 +18,7 @@ const LIMIT: Duration = Duration::from_secs(30);
 fn connector_with(role: Role, config: Value) -> Client {
     let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-sqlite"));
     let client = Client::spawn(command, LIMIT).unwrap();
-    client.call(Request::Configure { role, config }).unwrap();
+    client.call(Request::Configure { role, config, streams: vec![] }).unwrap();
     client
 }
 
@@ -477,6 +477,33 @@ fn types_can_be_given_for_columns_that_store_something_else() {
         let e = source.call(Request::Discover).unwrap_err();
         assert_eq!(e.class, ErrorClass::Config, "{e}");
     }
+}
+
+/// A name alone is that column wherever it is, and a stream may say something else.
+#[test]
+fn types_of_all_tables_and_of_one() {
+    let files = Files::new();
+    let sql = "CREATE TABLE a (at INTEGER, n TEXT); CREATE TABLE b (At INTEGER, n TEXT);
+        INSERT INTO a VALUES (1, '1'); INSERT INTO b VALUES (1, '1')";
+    let path = files.db("t.db", sql);
+    let found = |all: Value, own: Value| -> Result<Vec<Vec<T>>> {
+        let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-sqlite"));
+        let client = Client::spawn(command, LIMIT)?;
+        let config = json!({ "path": path, "types": all });
+        let stream = StreamId { namespace: None, name: "b".into() };
+        let streams = vec![StreamSettings { stream, settings: json!({ "types": own }) }];
+        client.call(Request::Configure { role: Role::Source, config, streams })?;
+        let Response::Streams { streams } = client.call(Request::Discover)? else { panic!() };
+        let types = |s: StreamInfo| s.schema.fields.into_iter().map(|f| f.ty).collect();
+        Ok(streams.into_iter().map(types).collect())
+    };
+    let utc = T::Timestamp { utc: true };
+    let all = found(json!({ "at": "unix_seconds" }), json!({ "n": "int16" })).unwrap();
+    assert_eq!(all, [[utc.clone(), T::Text], [T::Int64, T::Int16]]);
+    let one = found(json!({ "at": "unix_seconds", "a.n": "int32" }), Value::Null).unwrap();
+    assert_eq!(one, [[T::Timestamp { utc: true }, T::Int32], [T::Int64, T::Text]]);
+    let e = found(Value::Null, json!({ "nope": "int16" })).unwrap_err();
+    assert!(e.message.contains("there is no column \"nope\""), "{e}");
 }
 
 fn window(cursor: &str, lower: CursorValue) -> ReadSpec {
@@ -974,7 +1001,7 @@ fn wrong_settings_and_names_are_explained() {
         config.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-sqlite"));
         let client = Client::spawn(command, LIMIT).unwrap();
-        client.call(Request::Configure { role: Role::Source, config }).unwrap_err()
+        client.call(Request::Configure { role: Role::Source, config, streams: vec![] }).unwrap_err()
     };
     for (more, words) in [
         (json!({ "path": "" }), "path must name a database file"),

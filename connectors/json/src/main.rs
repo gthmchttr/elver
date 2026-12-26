@@ -6,10 +6,10 @@ mod input;
 mod parse;
 mod source;
 
-use elver_files::settings::{Find, Place};
+use elver_files::settings::{Find, Place, Writing};
 use elver_files::text::Text;
 use elver_sdk::protocol::{Capabilities, Feature};
-use elver_sdk::{serve, Connector, Result, Sink, Source};
+use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
 use serde_json::Value;
 use std::process::ExitCode;
 
@@ -39,21 +39,23 @@ impl Connector for Json {
                 "every stream has its own files, and a file system changes one name at a time",
             )
     }
-    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
-        let format = source::Json { config: config::Read::new(&config)? };
-        Ok(Box::new(elver_files::source::Files { find: Find::new(&config)?, format }))
+    fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
+        let reads = Find::each(config, |c| Ok(source::Json { config: config::Read::new(c)? }))?;
+        Ok(Box::new(elver_files::source::Files(reads)))
     }
-    fn sink(&self, config: Value) -> Result<Box<dyn Sink>> {
-        let place = Place::new(&config, &config::ENDINGS)?;
-        let format = Text(format::Format { shape: config::shape(&config)? });
-        Ok(Box::new(elver_files::sink::Files { place, format }))
+    fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
+        Ok(Box::new(elver_files::sink::Files(config.each(writing)?)))
     }
-    fn errors(&self, config: Value) -> Result<Box<dyn Sink>> {
-        let place = Place::new(&config, &config::ENDINGS)?;
-        let format = Text(format::Format { shape: config::shape(&config)? });
-        Ok(Box::new(elver_files::sink::Files { place: place.for_errors(), format }))
+    fn errors(&self, config: &Config) -> Result<Box<dyn Sink>> {
+        let writes = config.each(|c| Ok(writing(c)?.for_errors()))?;
+        Ok(Box::new(elver_files::sink::Files(writes)))
     }
-    fn saved(&self, config: Value) -> Result<Box<dyn Source>> {
-        self.source(Place::saved(config, &config::ENDINGS)?)
+    fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
+        self.source(&Place::saved(config, &config::ENDINGS)?)
     }
+}
+
+fn writing(c: &Value) -> Result<Writing<Text<format::Format>>> {
+    let format = Text(format::Format { shape: config::shape(c)? });
+    Ok(Writing { place: Place::new(c, &config::ENDINGS)?, format })
 }

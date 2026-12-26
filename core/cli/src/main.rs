@@ -304,7 +304,7 @@ fn execute(
 ) -> Result<Outcome, Refusal> {
     let mut load = |file: &Path| {
         let pipeline = Pipeline::load(file).map_err(Refusal::File)?;
-        connectors.scrub = Scrub::new(&[&pipeline.source, &pipeline.sink]);
+        connectors.scrub = Scrub::new(pipeline.all_settings());
         connectors.home = home(file);
         Ok::<_, Refusal>(pipeline)
     };

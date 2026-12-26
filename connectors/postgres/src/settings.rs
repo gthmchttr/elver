@@ -54,7 +54,7 @@ const TLS_MODES: [&str; 5] = ["disable", "prefer", "require", "verify-ca", "veri
 pub fn connection() -> Vec<Setting> {
     use SettingKind::{Choice, Int, Text};
     let modes = Choice { options: TLS_MODES.map(String::from).to_vec() };
-    vec![
+    let all = vec![
         Setting::optional(
             "url",
             Text,
@@ -84,7 +84,8 @@ pub fn connection() -> Vec<Setting> {
         Setting::optional("sslcert", Text, "PEM file with a client certificate; needs sslkey"),
         Setting::optional("sslkey", Text, "PEM file with the key of the client certificate"),
         Setting::optional("connect_timeout", Int, "seconds to wait for one server; default 10"),
-    ]
+    ];
+    all.into_iter().map(Setting::shared).collect()
 }
 
 fn percent_decode(text: &str) -> Result<String> {

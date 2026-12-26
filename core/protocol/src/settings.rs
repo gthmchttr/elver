@@ -24,6 +24,10 @@ pub struct Setting {
     pub name: String,
     pub kind: SettingKind,
     pub required: bool,
+    /// Belongs to the connection or the whole database, so that one stream cannot have its own.
+    /// All others can be set for each stream.
+    #[serde(default)]
+    pub shared: bool,
     /// Never logged, and removed from every error message.
     pub secret: bool,
     pub default: Option<Value>,
@@ -33,7 +37,7 @@ pub struct Setting {
 impl Setting {
     pub fn required(name: &str, kind: SettingKind, help: &str) -> Self {
         let (name, help) = (name.into(), help.into());
-        Self { name, kind, required: true, secret: false, default: None, help }
+        Self { name, kind, required: true, shared: false, secret: false, default: None, help }
     }
     pub fn optional(name: &str, kind: SettingKind, help: &str) -> Self {
         Self { required: false, ..Self::required(name, kind, help) }
@@ -41,6 +45,10 @@ impl Setting {
     pub fn default(mut self, value: impl Into<Value>) -> Self {
         self.default = Some(value.into());
         self.required = false;
+        self
+    }
+    pub fn shared(mut self) -> Self {
+        self.shared = true;
         self
     }
     pub fn secret(mut self) -> Self {

@@ -209,7 +209,7 @@ fn servers_that_make_no_sense() {
         let config = json!({
             "host": "127.0.0.1", "port": port, "password": "secret", "sslmode": "disable",
         });
-        source.call(Request::Configure { role: Role::Source, config }).unwrap();
+        source.call(Request::Configure { role: Role::Source, config, streams: vec![] }).unwrap();
         let e = source.call(Request::Check).unwrap_err();
         assert!(e.message.contains("Postgres") || e.message.contains("server"), "{e}");
         // It is still there to say so.

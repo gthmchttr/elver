@@ -15,7 +15,7 @@ fn spawn(program: &str) -> Client {
 }
 fn configured(role: Role, config: Value) -> Client {
     let c = spawn(LEDGER);
-    c.call(Request::Configure { role, config }).unwrap();
+    c.call(Request::Configure { role, config, streams: vec![] }).unwrap();
     c
 }
 fn streams(names: &[&str]) -> Vec<StreamId> {
@@ -247,7 +247,12 @@ fn a_chunk_commits_once() {
 #[test]
 fn limits_are_refused_with_their_reason() {
     let fake = spawn(FAKE);
-    fake.call(Request::Configure { role: Role::Source, config: json!({"rows": 1}) }).unwrap();
+    fake.call(Request::Configure {
+        role: Role::Source,
+        config: json!({"rows": 1}),
+        streams: vec![],
+    })
+    .unwrap();
     let open = StreamOpen { stream: streams(&["numbers"]).remove(0), cursor: None };
     let mode = ReadMode::Resume { position: None, max_rows: None };
     let e = fake.call(Request::OpenRead(OpenSpec { streams: vec![open], mode })).unwrap_err();
@@ -259,10 +264,10 @@ fn settings_are_checked_and_secrets_never_echoed() {
     let c = spawn(LEDGER);
     let role = Role::Source;
     let config = json!({"dirr": "/x", "password": 5});
-    let e = c.call(Request::Configure { role, config }).unwrap_err().message;
+    let e = c.call(Request::Configure { role, config, streams: vec![] }).unwrap_err().message;
     assert!(e.contains(r#"did you mean "dir"?"#) && e.contains("must be text"), "{e}");
     let config = json!({"dir": "/x", "password": "hunter2"});
-    c.call(Request::Configure { role, config }).unwrap();
+    c.call(Request::Configure { role, config, streams: vec![] }).unwrap();
     assert_eq!(c.call(Request::Check).unwrap_err().message, "login failed with ***");
 }
 

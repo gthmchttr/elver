@@ -674,7 +674,7 @@ fn orderable(f: &Field) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elver_config::{Endpoint, Options};
+    use elver_config::{Endpoint, Options, Own};
 
     fn id(namespace: Option<&str>, name: &str) -> StreamId {
         StreamId { namespace: namespace.map(String::from), name: name.into() }
@@ -689,6 +689,7 @@ mod tests {
             columns: None,
             max_rejected: Limit::NONE,
             errors: None,
+            own: Own::default(),
         }
     }
     fn pipeline(streams: Vec<Stream>) -> Pipeline {

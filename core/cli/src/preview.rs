@@ -54,7 +54,7 @@ pub fn preview(
         vec![failure(connectors.scrub.apply(&e.message), e.class, next)]
     };
     let waiting = ui.waiting(format!("reading from {}", end.connector));
-    let source = Connector::configured(connectors, Role::Source, end, cancel).map_err(fail)?;
+    let source = Connector::configured(connectors, pipeline, Role::Source, cancel).map_err(fail)?;
     let found = match source.call(Request::Discover).map_err(fail)? {
         Response::Streams { streams } => streams,
         other => return source.unexpected(&other).map_err(fail),

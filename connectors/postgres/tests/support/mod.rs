@@ -103,9 +103,15 @@ pub fn connector(role: Role, config: &Value) -> Client {
 }
 
 pub fn try_connector(role: Role, config: &Value) -> Result<Client> {
+    connector_for(role, config, &[])
+}
+
+/// With settings of single streams.
+pub fn connector_for(role: Role, config: &Value, own: &[(&str, Value)]) -> Result<Client> {
     let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-postgres"));
     let client = Client::spawn(command, LIMIT)?;
-    client.call(Request::Configure { role, config: config.clone() })?;
+    let own = own.iter().map(|(s, v)| StreamSettings { stream: stream(s), settings: v.clone() });
+    client.call(Request::Configure { role, config: config.clone(), streams: own.collect() })?;
     Ok(client)
 }
 

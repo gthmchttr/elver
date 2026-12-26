@@ -56,9 +56,11 @@ impl Connector for Ledger {
     }
     fn capabilities(&self) -> Capabilities {
         let common = vec![
-            Setting::required("dir", SettingKind::Text, "Directory of the database"),
-            Setting::optional("password", SettingKind::Text, "Only checked, never used").secret(),
-            Setting::optional("fault", SettingKind::Text, "How to misbehave"),
+            Setting::required("dir", SettingKind::Text, "Directory of the database").shared(),
+            Setting::optional("password", SettingKind::Text, "Only checked, never used")
+                .secret()
+                .shared(),
+            Setting::optional("fault", SettingKind::Text, "How to misbehave").shared(),
         ];
         Capabilities {
             source_settings: common.clone(),
@@ -66,11 +68,11 @@ impl Connector for Ledger {
             ..Capabilities::default()
         }
     }
-    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
-        Ok(Box::new(parse::<Config>(config)?))
+    fn source(&self, config: &elver_sdk::Config) -> Result<Box<dyn Source>> {
+        Ok(Box::new(parse::<Config>(config.all()?.clone())?))
     }
-    fn sink(&self, config: Value) -> Result<Box<dyn elver_sdk::Sink>> {
-        Ok(Box::new(parse::<Config>(config)?))
+    fn sink(&self, config: &elver_sdk::Config) -> Result<Box<dyn elver_sdk::Sink>> {
+        Ok(Box::new(parse::<Config>(config.all()?.clone())?))
     }
 }
 

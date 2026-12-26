@@ -20,7 +20,15 @@ use ColumnType as T;
 fn start(role: Role, config: Value) -> Result<Client> {
     let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-csv"));
     let client = Client::spawn(command, Duration::from_secs(20))?;
-    client.call(Request::Configure { role, config })?;
+    client.call(Request::Configure { role, config, streams: vec![] })?;
+    Ok(client)
+}
+
+fn start_with(role: Role, config: &Value, own: &[(&str, Value)]) -> Result<Client> {
+    let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-csv"));
+    let client = Client::spawn(command, Duration::from_secs(20))?;
+    let own = own.iter().map(|(s, v)| StreamSettings { stream: id(s), settings: v.clone() });
+    client.call(Request::Configure { role, config: config.clone(), streams: own.collect() })?;
     Ok(client)
 }
 
@@ -452,7 +460,9 @@ struct Loader {
 
 impl Loader {
     fn lock(config: &Value, stream: &str, run: &str) -> Result<(Self, TargetStatus)> {
-        let client = start(Role::Sink, config.clone())?;
+        Self::with(start(Role::Sink, config.clone())?, stream, run)
+    }
+    fn with(client: Client, stream: &str, run: &str) -> Result<(Self, TargetStatus)> {
         let status = lock(&client, &[id(stream)], run)?.remove(0);
         let (run, dir) = (run.into(), tempdir()?);
         Ok((Self { client, run, dir, lanes: Default::default() }, status))
@@ -956,13 +966,22 @@ fn rows_that_end_early_are_bad_or_filled_up() {
 fn saved_rows_are_found_again() {
     let dir = tempdir().unwrap();
     let d = dir.path();
-    for (path, file, header) in [
-        (d.join("out"), "out/t_errors/t_errors-000001.csv", true),
-        (d.join("{stream}.tsv"), "t_errors.tsv", true),
-        (d.join("one.csv.gz"), "t_errors.csv.gz", false),
+    for (path, file, header, own) in [
+        (d.join("out"), "out/t_errors/t_errors-000001.csv", true, false),
+        (d.join("{stream}.tsv"), "t_errors.tsv", true, false),
+        (d.join("one.csv.gz"), "t_errors.csv.gz", false, false),
+        // The same as settings of the stream.
+        (d.join("own"), "own/t_errors/t_errors-000001.csv", false, true),
+        (d.join("tab/{stream}.tsv"), "tab/t_errors.tsv", true, true),
+        (d.join("own/one.csv"), "own/t_errors.csv", true, true),
     ] {
         let config = json!({"path": path, "header": header, "null": "-"});
-        let sink = start(Role::Errors, config.clone()).unwrap();
+        let sink = if own {
+            let own = [("t_errors", config.clone())];
+            start_with(Role::Errors, &json!({"path": d.join("data")}), &own).unwrap()
+        } else {
+            start(Role::Errors, config.clone()).unwrap()
+        };
         let (pipeline, run_id) = ("p".into(), "r".into());
         let streams = vec![id("t_errors")];
         sink.call(Request::LockTarget { pipeline, streams, run_id }).unwrap();
@@ -1163,4 +1182,95 @@ fn a_cursor_may_be_the_name_of_a_folder() {
     };
     let max = cursors[0].as_ref().unwrap().max.clone();
     assert!(matches!(max, Some(CursorValue::Date(20456))), "{max:?}");
+}
+
+#[test]
+fn every_stream_is_read_with_its_own_settings() {
+    let dir = tempdir().unwrap();
+    let write = |name: &str, text: &str| put(&dir.path().join(name), text.as_bytes()).unwrap();
+    write("in/a.csv", "id,v\n1,x\n");
+    write("in/b.csv", "1;x\n2;y\n");
+    write("in/old.csv", "id\n1\n");
+    write("more/2024.csv", "id,price\n1,1.5\n");
+    write("more/2025.csv", "id,price\n2,2.5\n");
+    let config = json!({"path": dir.path().join("in")});
+    let own = [
+        ("a", json!({})),
+        ("b", json!({"delimiter": ";", "header": false, "columns": ["n", "w"], "key": "n"})),
+        // Two files that are called something else.
+        ("old", json!({"path": dir.path().join("more"), "types": {"price": "decimal(5,2)"}})),
+    ];
+    let source = start_with(Role::Source, &config, &own).unwrap();
+    source.call(Request::Check).unwrap();
+    let Response::Streams { streams } = source.call(Request::Discover).unwrap() else { panic!() };
+    let found: Vec<_> = streams.iter().map(|s| (&*s.id.name, names(&s.schema))).collect();
+    let expected = [("a", vec!["id", "v"]), ("b", vec!["n", "w"]), ("old", vec!["id", "price"])];
+    assert_eq!(found, expected);
+    assert_eq!(streams[1].primary_key, ["n"]);
+    assert_eq!(streams[2].schema.fields[1].ty, T::Decimal { precision: 5, scale: 2 });
+
+    // In one view, each lane still reads its stream the right way.
+    let open = |s: &str| StreamOpen { stream: id(s), cursor: None };
+    let streams = vec![open("b"), open("old"), open("a")];
+    source.call(Request::OpenRead(OpenSpec { streams, mode: ReadMode::Table })).unwrap();
+    let mut rows = vec![];
+    for stream in 0..3 {
+        let spec = ReadSpec {
+            columns: None,
+            window: None,
+            target_partitions: 1,
+            max_rejected: 0,
+            required: vec![],
+            keep_rejected: false,
+        };
+        let answer = source.call(Request::PlanRead { stream, spec }).unwrap();
+        let Response::ReadPlan(mut plan) = answer else { panic!("{answer:?}") };
+        let lane = LaneSpec::new(dir.path(), &format!("l{stream}")).unwrap();
+        let capture = Capture::bind(&lane).unwrap();
+        let partition = plan.partitions.remove(0);
+        let waiting = source.send(Request::ReadPartition { stream, partition, lane }).unwrap();
+        let schema = plan.lane_schema().unwrap();
+        let sent = capture.accept(|| None).and_then(|s| capture.read(s, &schema)).unwrap();
+        waiting.wait().unwrap();
+        rows.push(sorted(sent));
+    }
+    assert_eq!(rows[0], [[int(1), t("x")], [int(2), t("y")]]);
+    assert_eq!(rows[1], [[int(1), Cell::decimal(150)], [int(2), Cell::decimal(250)]]);
+    assert_eq!(rows[2], [[int(1), t("x")]]);
+
+    // A mistake in the settings of one stream is about that stream.
+    let wrong = [("a", json!({"types": {"nope": "int64"}}))];
+    let e = start_with(Role::Source, &config, &wrong).unwrap().call(Request::Discover).unwrap_err();
+    assert!(e.message.contains("\"a\" has no column \"nope\""), "{e}");
+    let e = start_with(Role::Source, &config, &[("a", json!({"delimitr": ";"}))]).err().unwrap();
+    assert!(e.message.contains("\"a\"") && e.message.contains("did you mean"), "{e}");
+    // No path for all, as each has its own.
+    let own = [("x", json!({"path": dir.path().join("in/a.csv")}))];
+    let source = start_with(Role::Source, &json!({}), &own).unwrap();
+    let Response::Streams { streams } = source.call(Request::Discover).unwrap() else { panic!() };
+    assert_eq!((streams.len(), &*streams[0].id.name), (1, "x"));
+}
+
+#[test]
+fn every_stream_is_written_with_its_own_settings() {
+    let dir = tempdir().unwrap();
+    let config = json!({"path": dir.path().join("out")});
+    let own = [
+        ("a", json!({"partition_by": "id"})),
+        ("b", json!({"path": dir.path().join("b/{stream}.csv.gz"), "delimiter": ";"})),
+        ("*", json!({})),
+    ];
+    let table = pairs();
+    for name in ["a", "b", "c"] {
+        let sink = start_with(Role::Sink, &config, &own).unwrap();
+        sink.call(Request::Check).unwrap();
+        let (l, status) = Loader::with(sink, name, name).unwrap();
+        l.prepare(&table, WriteMode::Replace, &status).unwrap();
+        l.write(&table, 0, &[pair(1, "x"), pair(2, "y")]).unwrap();
+        l.commit(0, true, 2).unwrap();
+    }
+    let list = |folder: &str| visible(&dir.path().join(folder)).unwrap().len();
+    assert_eq!((list("out/a/id=1"), list("out/a/id=2"), list("out/c")), (1, 1, 1));
+    let text = content(&dir.path().join("b/b.csv.gz")).unwrap();
+    assert!(text.contains("1;x"), "{text}");
 }

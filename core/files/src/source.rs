@@ -4,12 +4,12 @@ use crate::cursor::{self, Key};
 use crate::input::{Compression, Head, Part};
 use crate::list::{given_columns, Entry};
 use crate::open::{self, Looked as _, HELD};
-use crate::settings::Find;
+use crate::settings::Reading;
 use crate::value::{Bad, Reader, NULL_KEY, REQUIRED, UTF8};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::*;
 use elver_sdk::rows::Column;
-use elver_sdk::{Cancel, LaneWriter, Raw, Reject, Snapshot, Source};
+use elver_sdk::{ByStream, Cancel, LaneWriter, Raw, Reject, Snapshot, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -154,10 +154,7 @@ pub struct Looked<G> {
 }
 
 /// A source that reads files of one format.
-pub struct Files<F> {
-    pub find: Find,
-    pub format: F,
-}
+pub struct Files<F>(pub ByStream<Reading<F>>);
 
 /// A file of an open view.
 struct ViewFile {
@@ -179,7 +176,8 @@ struct ViewFile {
 type ViewStream = open::Stream<ViewFile>;
 
 struct View<F> {
-    format: F,
+    /// Of each stream.
+    formats: Vec<F>,
     cancel: Cancel,
     streams: Vec<ViewStream>,
     end: ReadEnd,
@@ -193,14 +191,13 @@ impl<F: Format> Files<F> {
     /// Looks at all files of a stream and works out its columns. `known` are columns of earlier
     /// reads, which come first and keep their types.
     fn view(
-        &self,
+        Reading { find: config, format }: &Reading<F>,
         mut stream: open::Wanted<'_>,
         held: &mut usize,
         cancel: &Cancel,
     ) -> Result<ViewStream> {
         let entries = std::mem::take(&mut stream.entries);
         let (name, known) = (stream.name, stream.known);
-        let config = &self.find;
         let sample = (config.sample_rows / entries.len().max(1) as u64)
             .max(MIN_SAMPLE.min(config.sample_rows));
         let mut columns: Vec<(String, F::Guess)> =
@@ -213,7 +210,7 @@ impl<F: Format> Files<F> {
         let mut inside = HashSet::new();
         for entry in entries {
             let opened = Opened::new(entry)?;
-            let looked = self.format.look(&opened, sample, cancel)?;
+            let looked = format.look(&opened, sample, cancel)?;
             let Some(names) = looked.columns else { continue };
             let mut mine = vec![];
             for (name, guess) in names {
@@ -314,25 +311,28 @@ impl open::Looked for ViewFile {
 
 impl<F: Format> Source for Files<F> {
     fn check(&self, _: &Cancel) -> Result<()> {
-        let streams = open::streams(&self.find, F::NAME, F::ENDINGS)?;
+        let streams = open::streams(&self.0, F::NAME, F::ENDINGS)?;
         streams.values().flatten().take(1).try_for_each(|f| f.open().map(drop))
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
-        open::discover(&self.find, F::NAME, F::ENDINGS, |stream| {
-            self.view(stream, &mut HELD.clone(), cancel)
+        open::discover(&self.0, F::NAME, F::ENDINGS, |stream, read| {
+            Self::view(read, stream, &mut HELD.clone(), cancel)
         })
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
         let mut held = 0;
-        let (streams, end) = open::open(&self.find, F::NAME, F::ENDINGS, spec, cancel, |stream| {
-            if stream.first {
-                held = 0;
-            }
-            self.view(stream, &mut held, cancel)
-        })?;
-        let mut view = View { format: self.format.clone(), cancel: cancel.clone(), streams, end };
+        let (streams, end) =
+            open::open(&self.0, F::NAME, F::ENDINGS, spec, cancel, |stream, read| {
+                if stream.first {
+                    held = 0;
+                }
+                Self::view(read, stream, &mut held, cancel)
+            })?;
+        let format = |s: &ViewStream| Ok(self.0.of(&s.id)?.format.clone());
+        let formats = streams.iter().map(format).collect::<Result<_>>()?;
+        let mut view = View { formats, cancel: cancel.clone(), streams, end };
         for (i, open) in spec.streams.iter().enumerate() {
             if let Some(cursor) = &open.cursor {
                 view.streams[i].bounds = Some(view.find_bounds(i, cursor)?);
@@ -445,7 +445,7 @@ impl Headers {
 
 impl<F: Format> View<F> {
     fn work(&self, stream: usize) -> Work<'_, F> {
-        Work { stream: &self.streams[stream], format: &self.format, cancel: &self.cancel }
+        Work { stream: &self.streams[stream], format: &self.formats[stream], cancel: &self.cancel }
     }
 
     /// Divides all rows of a stream into at most `lanes` lists of similar size.
@@ -468,7 +468,7 @@ impl<F: Format> View<F> {
             let n = (range.end - range.start).div_ceil(size).min(lanes);
             let (entry, compression) = (entry.clone(), file.compression);
             let opened = Opened { entry, file: file.open()?, compression };
-            let cuts = self.format.split(&opened, range, n, &self.cancel);
+            let cuts = self.formats[stream].split(&opened, range, n, &self.cancel);
             let cuts = cuts.map_err(|e| e.context(&file.entry.name))?;
             pieces.extend(cuts.into_iter().map(|r| (r.end - r.start, Piece(i, r.start, r.end))));
         }

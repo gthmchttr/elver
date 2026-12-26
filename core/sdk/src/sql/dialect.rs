@@ -7,6 +7,8 @@ use arrow::datatypes::SchemaRef;
 #[derive(Debug, Clone)]
 pub struct Stage {
     pub table: Table,
+    /// Where its rows go.
+    pub target: Table,
     /// The columns of the table, and of every batch its writers receive.
     pub schema: Schema,
     pub batches: SchemaRef,
@@ -37,6 +39,8 @@ pub trait Dialect: Send + 'static {
 
     /// The name of a type in `CREATE TABLE`. Together with [`describe`](Self::describe) it must
     /// round-trip, or every load would seem to change the schema.
+    ///
+    /// If a user can choose it for single tables, override what creates and alters them too.
     fn type_name(&self, ty: &ColumnType) -> String;
     /// The table as it is now, seen from inside the open transaction. `None` if it does not exist.
     fn describe(&mut self, table: &Table) -> Result<Option<Schema>>;

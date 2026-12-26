@@ -2,12 +2,12 @@
 
 use crate::cursor::Filter;
 use crate::list::{list, Entry, Streams};
-use crate::settings::Find;
+use crate::settings::{Find, Reading};
 use crate::value::Reader;
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::convert::to_arrow;
 use elver_sdk::protocol::*;
-use elver_sdk::Cancel;
+use elver_sdk::{ByStream, Cancel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -34,10 +34,14 @@ pub struct Wanted<'a> {
     pub entries: Vec<Entry>,
     /// Columns of earlier reads, which come first and keep their types.
     pub known: &'a [Field],
-    /// `path` finds no other stream, so settings for all are for this one.
+    /// Settings for all are for this one: no other is found, or it has its own.
     pub only: bool,
     /// Of this attempt. Nothing from the last one is still needed.
     pub first: bool,
+}
+
+pub fn id(name: &str) -> StreamId {
+    StreamId { namespace: None, name: name.into() }
 }
 
 /// A file that was looked at and opened, and has columns.
@@ -77,7 +81,7 @@ impl<F: Looked> Stream<F> {
         let field = |(n, r): &(String, Reader)| Field::new(n, r.ty.clone(), r.nullable);
         let schema = Schema { fields: columns.iter().map(field).collect() };
         Self {
-            id: StreamId { namespace: None, name: name.into() },
+            id: id(name),
             files,
             lane: to_arrow(&schema),
             schema,
@@ -148,21 +152,23 @@ pub fn key<'a>(
     Ok(if whole { key.into_iter().cloned().collect() } else { vec![] })
 }
 
-/// Looks at every stream.
-pub fn discover<F: Looked>(
-    find: &Find,
+/// Looks at every stream. `view` also gets how it is read.
+pub fn discover<F: Looked, R>(
+    reads: &ByStream<Reading<R>>,
     format: &str,
     endings: &[&str],
-    mut view: impl FnMut(Wanted<'_>) -> Result<Stream<F>>,
+    mut view: impl FnMut(Wanted<'_>, &Reading<R>) -> Result<Stream<F>>,
 ) -> Result<Vec<StreamInfo>> {
-    let streams = streams(find, format, endings)?;
+    let streams = streams(reads, format, endings)?;
     let only = streams.len() == 1;
     let mut out: Vec<StreamInfo> = vec![];
     // An empty folder has no columns, so there is nothing to say about it.
     for (name, entries) in streams.into_iter().filter(|(_, files)| !files.is_empty()) {
         let est_bytes = Some(entries.iter().map(|f| f.size).sum());
+        let read = reads.of(&id(&name))?;
+        let only = only || read.find.exact;
         // As if it was the first each time, since nothing is kept.
-        let view = view(Wanted { name: &name, entries, known: &[], only, first: true })?;
+        let view = view(Wanted { name: &name, entries, known: &[], only, first: true }, read)?;
         out.push(StreamInfo {
             id: view.id,
             schema: view.schema,
@@ -172,30 +178,59 @@ pub fn discover<F: Looked>(
         });
     }
     if out.is_empty() {
-        return Err(nothing(find, format));
+        return Err(nothing(reads, format));
     }
     let known: HashSet<_> =
         out.iter().flat_map(|s| &s.schema.fields).map(|f| f.name.as_str()).collect();
-    let set = find.types.all.iter().map(|(c, _)| ("types", c));
-    let mut set = set.chain(find.key.all.iter().map(|(c, ())| ("key", c)));
-    if let Some((setting, c)) = set.find(|(_, c)| !known.contains(c.as_str())) {
-        return Err(Error::config(format!("{setting} names {c:?}, which no stream has")));
+    for (_, Reading { find, .. }) in reads.iter() {
+        let set = find.types.all.iter().map(|(c, _)| ("types", c));
+        let mut set = set.chain(find.key.all.iter().map(|(c, ())| ("key", c)));
+        if let Some((setting, c)) = set.find(|(_, c)| !known.contains(c.as_str())) {
+            return Err(Error::config(format!("{setting} names {c:?}, which no stream has")));
+        }
     }
     Ok(out)
 }
 
-pub fn nothing(find: &Find, format: &str) -> Error {
-    Error::config(format!("no {format} files found at {}", find.path))
+fn nothing<R>(reads: &ByStream<Reading<R>>, format: &str) -> Error {
+    let mut paths: Vec<_> = reads.iter().map(|(_, read)| read.find.path.as_str()).collect();
+    paths.dedup();
+    Error::config(format!("no {format} files found at {}", paths.join(", ")))
+}
+
+/// The files of every stream, each found the way that stream is read.
+fn list_all<R>(reads: &ByStream<Reading<R>>, endings: &[&str]) -> Result<Streams> {
+    let mut out = Streams::new();
+    // Many streams may differ in other settings only, and folders can be big.
+    let mut listed: Vec<(&Find, Streams)> = vec![];
+    for (_, read) in reads.iter() {
+        let find = &read.find;
+        let same = |other: &Find| {
+            (&other.path, &other.stream, other.partitions)
+                == (&find.path, &find.stream, find.partitions)
+        };
+        let at = match listed.iter().position(|(other, _)| same(other)) {
+            Some(at) => at,
+            None => {
+                listed.push((find, list(find, endings)?));
+                listed.len() - 1
+            }
+        };
+        let ours = listed[at].1.iter().filter(|(name, _)| reads.is_for(read, &id(name)));
+        out.extend(ours.map(|(name, files)| (name.clone(), files.clone())));
+    }
+    Ok(out)
 }
 
 /// All streams, of which there is at least one.
-pub fn streams(find: &Find, format: &str, endings: &[&str]) -> Result<Streams> {
-    let streams = list(find, endings)?;
+pub fn streams<R>(reads: &ByStream<Reading<R>>, format: &str, endings: &[&str]) -> Result<Streams> {
+    let streams = list_all(reads, endings)?;
     if streams.is_empty() {
-        return Err(nothing(find, format));
+        return Err(nothing(reads, format));
     }
-    let named = find.types.one.keys().chain(find.key.one.keys());
-    if let Some(name) = named.into_iter().find(|n| !streams.contains_key(*n)) {
+    let finds = reads.iter().map(|(_, read)| &read.find);
+    let mut named = finds.flat_map(|f| f.types.one.keys().chain(f.key.one.keys()));
+    if let Some(name) = named.find(|n| !streams.contains_key(*n)) {
         let known: Vec<_> = streams.keys().take(10).map(String::as_str).collect();
         let known = known.join(", ");
         let why = format!("types or key is set for {name:?}, but the streams are {known}");
@@ -205,16 +240,16 @@ pub fn streams(find: &Find, format: &str, endings: &[&str]) -> Result<Streams> {
 }
 
 /// Calls `view` for each stream asked for, with the files it has to read.
-pub fn open<F: Looked>(
-    find: &Find,
+pub fn open<F: Looked, R>(
+    reads: &ByStream<Reading<R>>,
     format: &str,
     endings: &[&str],
     spec: &OpenSpec,
     cancel: &Cancel,
-    mut view: impl FnMut(Wanted<'_>) -> Result<Stream<F>>,
+    mut view: impl FnMut(Wanted<'_>, &Reading<R>) -> Result<Stream<F>>,
 ) -> Result<(Vec<Stream<F>>, ReadEnd)> {
     for _ in 0..10 {
-        if let Some(found) = attempt(find, format, endings, spec, &mut view)? {
+        if let Some(found) = attempt(reads, format, endings, spec, &mut view)? {
             return Ok(found);
         }
         cancel.check()?;
@@ -226,12 +261,12 @@ pub fn open<F: Looked>(
 
 /// One attempt at a view. Listing twice, with everything opened in between, proves that all files
 /// were in this state at one moment.
-fn attempt<F: Looked>(
-    find: &Find,
+fn attempt<F: Looked, R>(
+    reads: &ByStream<Reading<R>>,
     format: &str,
     endings: &[&str],
     spec: &OpenSpec,
-    view: &mut impl FnMut(Wanted<'_>) -> Result<Stream<F>>,
+    view: &mut impl FnMut(Wanted<'_>, &Reading<R>) -> Result<Stream<F>>,
 ) -> Result<Option<(Vec<Stream<F>>, ReadEnd)>> {
     let (position, max_rows) = match &spec.mode {
         ReadMode::Table => (None, None),
@@ -248,8 +283,8 @@ fn attempt<F: Looked>(
     };
     // Files that were loaded may have been moved away since, even all of them.
     let listing = || match &position {
-        Some(p) if !p.is_empty() => list(find, endings),
-        _ => streams(find, format, endings),
+        Some(p) if !p.is_empty() => list_all(reads, endings),
+        _ => streams(reads, format, endings),
     };
     let before = listing()?;
     let mut views = vec![];
@@ -270,7 +305,9 @@ fn attempt<F: Looked>(
             entries = new_files(entries, done)?;
         }
         let known = done.map_or(&[][..], |d| &d.columns);
-        views.push(view(Wanted { name, entries, known, only: before.len() == 1, first: i == 0 })?);
+        let read = reads.of(&id(name))?;
+        let only = before.len() == 1 || read.find.exact;
+        views.push(view(Wanted { name, entries, known, only, first: i == 0 }, read)?);
     }
     if listing()? != before {
         return Ok(None);
@@ -363,12 +400,14 @@ mod tests {
         mut meanwhile: impl FnMut(),
     ) -> Result<(Vec<String>, ReadEnd)> {
         let find = Find::new(&json!({ "path": folder }))?;
+        let reads = Reading { find, format: () }.into();
         let stream = StreamId { namespace: None, name: "t".into() };
         let spec = OpenSpec { streams: vec![StreamOpen { stream, cursor: None }], mode };
-        let (views, end) = open(&find, "CSV", &[".csv"], &spec, &Cancel::default(), |wanted| {
-            meanwhile();
-            Ok(Stream::new("t", wanted.entries, vec![], vec![]))
-        })?;
+        let (views, end) =
+            open(&reads, "CSV", &[".csv"], &spec, &Cancel::default(), |wanted, _| {
+                meanwhile();
+                Ok(Stream::new("t", wanted.entries, vec![], vec![]))
+            })?;
         let names = views[0].files.iter().map(|e| e.name.clone()).collect();
         Ok((names, end))
     }

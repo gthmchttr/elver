@@ -6,8 +6,7 @@ mod source;
 mod types;
 
 use elver_sdk::protocol::{settings::Setting, settings::SettingKind, Capabilities, Feature};
-use elver_sdk::{serve, Connector, Result, Sink, Source};
-use serde_json::Value;
+use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -27,13 +26,15 @@ impl Connector for DuckDb {
         let settings = || {
             use SettingKind::{Int, Text};
             vec![
-                Setting::required("path", Text, "the database file"),
+                Setting::required("path", Text, "the database file").shared(),
                 Setting::optional(
                     "memory_limit",
                     Text,
                     "most memory DuckDB may use, such as 4GB; by default 80% of the machine's",
-                ),
-                Setting::optional("threads", Int, "threads DuckDB uses; by default one per core"),
+                )
+                .shared(),
+                Setting::optional("threads", Int, "threads DuckDB uses; by default one per core")
+                    .shared(),
             ]
         };
         let capabilities = Capabilities {
@@ -46,10 +47,10 @@ impl Connector for DuckDb {
             "DuckDB keeps no change log to continue from; use a cursor column",
         )
     }
-    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
-        Ok(Box::new(source::DuckDbSource(db::Settings::new(&config)?)))
+    fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
+        Ok(Box::new(source::DuckDbSource(db::Settings::new(config.all()?)?)))
     }
-    fn sink(&self, config: Value) -> Result<Box<dyn Sink>> {
-        Ok(Box::new(sink::DuckDbSink(db::Settings::new(&config)?)))
+    fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
+        Ok(Box::new(sink::DuckDbSink(db::Settings::new(config.all()?)?)))
     }
 }

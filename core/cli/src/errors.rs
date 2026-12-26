@@ -26,7 +26,15 @@ pub fn errors(
     from: Option<&str>,
     cancel: &Cancel,
 ) -> Result<Outcome, Vec<Failure>> {
-    let table = table(pipeline, stream)?;
+    let (table, one) = table(pipeline, stream)?;
+    // Only this stream matters, so what it has for itself is as if it was for all.
+    let mut pipeline = pipeline.clone();
+    pipeline.streams.clear();
+    if let (Some(all), Some(own)) = (pipeline.sink.settings.as_object_mut(), one.own.to.as_object())
+    {
+        all.extend(own.clone());
+    }
+    let pipeline = &pipeline;
     let end = &pipeline.sink;
     connectors.require(&[&end.connector])?;
     let fail = |e: Error| {
@@ -38,7 +46,7 @@ pub fn errors(
         vec![failure(connectors.scrub.apply(&e.message), e.class, next)]
     };
     let waiting = ui.waiting(format!("reading from {}", end.connector));
-    let saved = Connector::configured(connectors, Role::Saved, end, cancel).map_err(fail)?;
+    let saved = Connector::configured(connectors, pipeline, Role::Saved, cancel).map_err(fail)?;
     let mut why = None;
     let found = match saved.call(Request::Discover) {
         Ok(Response::Streams { streams }) => streams,
@@ -126,7 +134,7 @@ pub fn errors(
 }
 
 /// Where the bad rows of a stream are, which may be named as in the source or the destination.
-fn table(pipeline: &Pipeline, stream: &str) -> Result<StreamId, Vec<Failure>> {
+fn table(pipeline: &Pipeline, stream: &str) -> Result<(StreamId, Stream), Vec<Failure>> {
     let refuse = |what: String, next: &str| Err(vec![failure(what, ErrorClass::Config, next)]);
     let known = |s: &&Stream| {
         let named = |id: &StreamId| label(id) == stream || id.name == stream;
@@ -154,7 +162,7 @@ fn table(pipeline: &Pipeline, stream: &str) -> Result<StreamId, Vec<Failure>> {
     };
     one.source.name = one.target.name.clone();
     match one.errors_target() {
-        Some(target) => Ok(target),
+        Some(target) => Ok((target, one)),
         None => {
             let what = format!("the bad rows of {stream} are not saved");
             refuse(what, "set `errors: true` in the settings and run it again")

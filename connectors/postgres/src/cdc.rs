@@ -19,9 +19,9 @@ use crate::source::{self, chosen, View};
 use crate::types::column_list;
 use crate::wire::{code, garbled, literal, Connection};
 use elver_sdk::arrow::datatypes::SchemaRef;
-use elver_sdk::protocol::{Field, Partition, ReadEnd, ReadSpec, Schema, StreamPlan};
+use elver_sdk::protocol::{Field, Partition, ReadEnd, ReadSpec, Schema, StreamId, StreamPlan};
 use elver_sdk::sql::{quote, Table};
-use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Result, Snapshot};
+use elver_sdk::{ByStream, Cancel, Error, ErrorClass, LaneWriter, Result, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::hash::{BuildHasher, Hasher};
@@ -31,12 +31,12 @@ use std::time::{Duration, Instant};
 /// How long to wait for a connection that died to let go of the slot.
 const PATIENCE: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// Made by the user. By default Elver makes its own.
     pub publication: Option<String>,
     /// Rows of partitions that were dropped stay in the destination.
-    pub keep_dropped_partitions: bool,
+    pub keep_dropped_partitions: ByStream<bool>,
 }
 
 pub type Read<'a> = (&'a Settings, &'a Options, &'a [Table], &'a Cancel);
@@ -824,7 +824,9 @@ fn follow(
     for ((was, now), relation) in tracked.iter().zip(&now).zip(&relations) {
         same_table(&mut db, was, now, relation)?;
         let gone = was.files.iter().find(|f| now.files.iter().all(|n| n.0 != f.0));
-        if let (Some((gone, _)), false) = (gone, options.keep_dropped_partitions) {
+        let id = StreamId { namespace: was.schema.clone(), name: was.name.clone() };
+        let keep = *options.keep_dropped_partitions.of(&id)?;
+        if let (Some((gone, _)), false) = (gone, keep) {
             // With the setting this position can be used again.
             *useless = None;
             return Err(position_lost(format!(

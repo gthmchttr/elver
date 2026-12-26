@@ -28,7 +28,7 @@ fn connector(role: Role, path: &Path) -> Client {
     let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-duckdb"));
     let client = Client::spawn(command, LIMIT).unwrap();
     let config = json!({ "path": path });
-    client.call(Request::Configure { role, config }).unwrap();
+    client.call(Request::Configure { role, config, streams: vec![] }).unwrap();
     client
 }
 
@@ -695,7 +695,11 @@ fn settings_reach_duckdb_and_bad_ones_are_named() {
     let check = |settings: serde_json::Value| {
         let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-duckdb"));
         let client = Client::spawn(command, LIMIT).unwrap();
-        client.call(Request::Configure { role: Role::Source, config: settings })?;
+        client.call(Request::Configure {
+            role: Role::Source,
+            config: settings,
+            streams: vec![],
+        })?;
         client.call(Request::Check)
     };
     check(json!({ "path": path, "memory_limit": "256MB", "threads": 1 })).unwrap();

@@ -29,9 +29,30 @@ streams:
       columns: [tenant, id, name] # load only these
       max_rejected: 100           # bad rows to allow; also a share like 2%, or all
       errors: true                # save bad rows in customers_errors
+      from: { … }                 # settings of the two connectors, for
+      to: { … }                   # this stream only
 ```
 To take many streams, write `streams: all` (or `"*"`, **with** the quotes), or `public.*` for one
 schema. Settings work there too (`- "*": { write: append }`), except `as`.
+
+**`from` and `to` in a stream** take the connector's own settings, in place of those at the top:
+```yaml
+from: { csv: { path: exports } }
+to: { parquet: { path: lake } }
+streams:
+  - all
+  - orders:
+      from: { delimiter: ";" }
+      to: { partition_by: country, max_file_size: 256MB }
+  - customers:
+      from: { path: "crm/2025-*.csv" }  # all files found there are this stream
+      to: { path: "crm/{stream}.parquet", compression: snappy }
+```
+- What a stream does not set stays as it is at the top. `null` returns a setting to its default.
+- The most specific entry counts: a stream's name, then `schema.*`, then `all`.
+- Bad rows of a stream are saved with its `to` settings.
+- Settings of the connection, such as an address or a database file, are the same for all streams.
+  `elver connectors <name>` shows which those are.
 
 A cursor is a column that only grows, such as an increasing id or the time of the last change. Each
 run reads the rows above the highest value loaded so far.

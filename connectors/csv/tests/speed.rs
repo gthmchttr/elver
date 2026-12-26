@@ -18,7 +18,7 @@ fn speed() {
     let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-csv"));
     let source = Client::spawn(command, Duration::from_secs(10)).unwrap();
     let config = json!({"path": file});
-    source.call(Request::Configure { role: Role::Source, config }).unwrap();
+    source.call(Request::Configure { role: Role::Source, config, streams: vec![] }).unwrap();
     let Ok(Response::Streams { mut streams }) = source.call(Request::Discover) else { panic!() };
     println!("{:?}", streams[0]);
 

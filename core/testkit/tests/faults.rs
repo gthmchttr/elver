@@ -16,7 +16,7 @@ fn stream() -> [StreamId; 1] {
 
 fn start(role: Role, config: Value) -> Client {
     let c = Client::spawn(Command::new(env!("CARGO_BIN_EXE_elver-connector-fake")), LIMIT).unwrap();
-    c.call(Request::Configure { role, config }).unwrap();
+    c.call(Request::Configure { role, config, streams: vec![] }).unwrap();
     c
 }
 fn source(fault: Option<&str>) -> Client {

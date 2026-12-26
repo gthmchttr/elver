@@ -124,7 +124,7 @@ impl PgType {
 }
 
 /// The type of a column that Elver creates, exactly as Postgres writes it back.
-pub fn name(ty: &T, json: &str) -> String {
+pub fn name(ty: &T, jsonb: bool) -> String {
     match ty {
         T::Bool => "boolean",
         T::Int16 => "smallint",
@@ -141,7 +141,8 @@ pub fn name(ty: &T, json: &str) -> String {
         T::Timestamp { utc: false } => "timestamp without time zone",
         T::Timestamp { utc: true } => "timestamp with time zone",
         T::Uuid => "uuid",
-        T::Json => json,
+        T::Json if jsonb => "jsonb",
+        T::Json => "json",
     }
     .into()
 }

@@ -32,7 +32,7 @@ use ColumnType as T;
 fn start(role: Role, config: Value) -> Result<Client> {
     let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-parquet"));
     let client = Client::spawn(command, Duration::from_secs(20))?;
-    client.call(Request::Configure { role, config })?;
+    client.call(Request::Configure { role, config, streams: vec![] })?;
     Ok(client)
 }
 

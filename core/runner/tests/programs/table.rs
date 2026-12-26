@@ -9,10 +9,12 @@ use elver_sdk::arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray}
 use elver_sdk::arrow::datatypes::{Int64Type, SchemaRef, TimestampMicrosecondType};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{self, *};
-use elver_sdk::{serve, Cancel, Connector, LaneWriter, Snapshot, Source, StageWriter, Target};
+use elver_sdk::{
+    serve, ByStream, Cancel, Config, Connector, LaneWriter, Snapshot, Source, StageWriter, Target,
+};
 use elver_sdk::{Raw, Reject};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -36,12 +38,29 @@ fn store(path: &Path, v: &impl Serialize) -> Result<()> {
 
 #[derive(Clone, Deserialize)]
 struct Dir {
+    #[serde(skip)]
+    refuse: Option<ByStream<Option<String>>>,
     dir: PathBuf,
     /// Milliseconds to sleep per batch.
     slow: u64,
 }
 
 impl Dir {
+    fn new(config: &Config) -> Result<Self> {
+        let dir = serde_json::from_value(config.all()?.clone());
+        let mut dir: Self = dir.map_err(|e| Error::config(e.to_string()))?;
+        dir.refuse = Some(config.each(|c| Ok(c["refuse"].as_str().map(String::from)))?);
+        Ok(dir)
+    }
+
+    /// Fails for a stream that has its own reason to.
+    fn refused(&self, stream: &StreamId) -> Result<()> {
+        match self.refuse.as_ref().map(|r| r.of(stream)).transpose()?.cloned().flatten() {
+            Some(why) => Err(Error::config(why)),
+            None => Ok(()),
+        }
+    }
+
     fn fault(&self, name: &str) -> bool {
         let path = self.dir.join(format!("fault-{name}"));
         let left = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
@@ -138,8 +157,11 @@ impl Connector for Table {
     }
     fn capabilities(&self) -> Capabilities {
         let settings = vec![
-            Setting::required("dir", SettingKind::Text, "Directory of the database"),
-            Setting::optional("slow", SettingKind::Int, "Milliseconds per batch").default(0),
+            Setting::required("dir", SettingKind::Text, "Directory of the database").shared(),
+            Setting::optional("slow", SettingKind::Int, "Milliseconds per batch")
+                .default(0)
+                .shared(),
+            Setting::optional("refuse", SettingKind::Text, "Why a stream cannot be used"),
         ];
         let caps = Capabilities {
             source_settings: settings.clone(),
@@ -155,13 +177,11 @@ impl Connector for Table {
             caps
         }
     }
-    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
-        let dir: Dir = serde_json::from_value(config).map_err(|e| Error::config(e.to_string()))?;
-        Ok(Box::new(dir))
+    fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
+        Ok(Box::new(Dir::new(config)?))
     }
-    fn sink(&self, config: Value) -> Result<Box<dyn elver_sdk::Sink>> {
-        let dir: Dir = serde_json::from_value(config).map_err(|e| Error::config(e.to_string()))?;
-        Ok(Box::new(dir))
+    fn sink(&self, config: &Config) -> Result<Box<dyn elver_sdk::Sink>> {
+        Ok(Box::new(Dir::new(config)?))
     }
 }
 
@@ -194,6 +214,7 @@ impl Source for Dir {
         self.open_alone("exclusive-use")?;
         let mut all: Tables = load(&self.dir.join("source.json"))?;
         let mut take = |s: &StreamOpen| {
+            self.refused(&s.stream)?;
             all.remove(&s.stream.name).ok_or_else(|| Error::config("no such table"))
         };
         Ok(Box::new(View {
@@ -326,6 +347,7 @@ impl elver_sdk::Sink for Dir {
         _: &Cancel,
     ) -> Result<Box<dyn Target>> {
         self.open_alone("exclusive-use")?;
+        streams.iter().try_for_each(|s| self.refused(s))?;
         let name = if apart() { &streams[0].name } else { "target" };
         let lock = File::create(self.dir.join(format!("{name}.lock")))?;
         lock.try_lock().map_err(|e| Error::new(ErrorClass::Transient, format!("locked: {e}")))?;

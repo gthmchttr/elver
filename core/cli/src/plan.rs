@@ -28,8 +28,8 @@ pub fn check(
     let ends = [(Role::Source, &pipeline.source), (Role::Sink, &pipeline.sink)];
     connectors.require(&ends.map(|(_, end)| end.connector.as_str()))?;
     let connect = |i: usize| {
-        let (role, end) = ends[i];
-        let connector = Connector::configured(connectors, role, end, cancel)?;
+        let role = ends[i].0;
+        let connector = Connector::configured(connectors, pipeline, role, cancel)?;
         connector.call(Request::Check)?;
         Ok::<_, Error>(connector)
     };

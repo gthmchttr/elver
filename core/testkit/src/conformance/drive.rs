@@ -40,14 +40,14 @@ impl Conn {
     pub fn source(ctx: &Ctx) -> Result<Self> {
         let conn = Self::spawn(ctx)?;
         let config = ctx.sandbox.source_settings();
-        conn.call(Request::Configure { role: Role::Source, config })?;
+        conn.call(Request::Configure { role: Role::Source, config, streams: vec![] })?;
         Ok(conn)
     }
 
     pub fn sink(ctx: &Ctx) -> Result<Self> {
         let conn = Self::spawn(ctx)?;
         let config = ctx.sandbox.sink_settings();
-        conn.call(Request::Configure { role: Role::Sink, config })?;
+        conn.call(Request::Configure { role: Role::Sink, config, streams: vec![] })?;
         Ok(conn)
     }
 

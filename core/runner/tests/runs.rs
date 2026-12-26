@@ -887,3 +887,44 @@ fn one_database_on_both_ends_is_refused_at_once_if_it_opens_only_once() {
         assert_eq!(f.class, ErrorClass::Transient, "{f}");
     }
 }
+
+/// Each connector gets what a stream has for itself under the name the stream has there.
+#[test]
+fn settings_of_one_stream_reach_only_that_stream() {
+    let d = dir();
+    set_source(d.path(), &with_bad(0..9, &[3]));
+    let refuse = |why: &str| json!({ "refuse": why });
+    let mut p = table(d.path(), Some(Read::Full), None);
+    p.streams[0].target.name = "copy".into();
+    p.streams[0].errors = Some(id("{stream}_bad"));
+    p.streams[0].max_rejected = Limit::SAVED;
+    let mut other = stream("u");
+    other.errors = p.streams[0].errors.clone();
+    other.own = Own { from: refuse("not u"), to: refuse("not u") };
+    // The source has no `u`, so only `t` is loaded; what is for `u` does not matter to it.
+    let configured = |p: &Pipeline, role| match p.configure(role) {
+        Request::Configure { streams, .. } => streams,
+        other => panic!("{other:?}"),
+    };
+    assert!(configured(&p, Role::Sink).is_empty());
+    let mut both = p.clone();
+    both.streams.push(other);
+    let of = |role| configured(&both, role).into_iter().map(|s| s.stream.name).collect::<Vec<_>>();
+    assert_eq!(of(Role::Source), ["t", "u"]);
+    assert_eq!(of(Role::Sink), ["copy", "u", "copy_bad", "u_bad"]);
+    assert_eq!(of(Role::Errors), ["copy_bad", "u_bad"]);
+
+    let refused = |p: &Pipeline| run(d.path(), p).unwrap_err().remove(0).what;
+    p.streams[0].own.from = refuse("source says no");
+    // A source is only asked for a stream when that is loaded.
+    assert!(bad(d.path(), &p).what.contains("source says no"));
+    p.streams[0].own = Own { from: Value::Null, to: refuse("sink says no") };
+    assert!(refused(&p).contains("sink says no"));
+    // Others win over those for all.
+    p.sink.settings["refuse"] = "all".into();
+    p.streams[0].own.to = json!({ "refuse": null });
+    good(d.path(), &p);
+    p.streams[0].own.to = json!({ "dir": "/" });
+    let e = refused(&p);
+    assert!(e.contains("\"copy\"") && e.contains("for the whole connection"), "{e}");
+}

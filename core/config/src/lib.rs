@@ -7,7 +7,7 @@ mod error;
 mod parse;
 mod yaml;
 
-use elver_protocol::{StreamId, WriteMode};
+use elver_protocol::{Request, Role, StreamId, StreamSettings, WriteMode};
 use serde_json::Value;
 
 pub use error::{Error, Problem};
@@ -53,6 +53,66 @@ pub struct Stream {
     pub max_rejected: Limit,
     /// Where to save them. [`STREAM_NAME`] in it stands for the target's name.
     pub errors: Option<StreamId>,
+    pub own: Own,
+}
+
+/// What a stream has in place of the settings of the two connectors. Null if nothing.
+#[derive(Clone, PartialEq, Default)]
+pub struct Own {
+    pub from: Value,
+    pub to: Value,
+}
+
+impl std::fmt::Debug for Own {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Own({}, {})", !self.from.is_null(), !self.to.is_null())
+    }
+}
+
+impl Pipeline {
+    /// The connector for this role.
+    pub fn end(&self, role: Role) -> &Endpoint {
+        match role {
+            Role::Source => &self.source,
+            Role::Sink | Role::Errors | Role::Saved => &self.sink,
+        }
+    }
+
+    /// Tells the connector for this role all of its settings.
+    pub fn configure(&self, role: Role) -> Request {
+        let targets = self.streams.iter().map(|s| (s.target.clone(), &s.own.to));
+        let errors = self.streams.iter().filter_map(|s| {
+            let mut stream = s.errors_target()?;
+            if s.target.name == "*" {
+                stream.name = "*".into();
+            }
+            Some((stream, &s.own.to))
+        });
+        let settings: Vec<_> = match role {
+            Role::Source => self.streams.iter().map(|s| (s.source.clone(), &s.own.from)).collect(),
+            // Bad rows may be saved in the same commit.
+            Role::Sink => targets.chain(errors).collect(),
+            Role::Errors => errors.collect(),
+            // Those are looked at one by one.
+            Role::Saved => vec![],
+        };
+        let own = |(stream, settings): (StreamId, &Value)| StreamSettings {
+            stream,
+            settings: settings.clone(),
+        };
+        let mut streams: Vec<_> = settings.into_iter().map(own).collect();
+        // Those without any are named too, or they could get what `all` or `schema.*` has.
+        if streams.iter().all(|s| s.settings.is_null()) {
+            streams.clear();
+        }
+        Request::Configure { role, config: self.end(role).settings.clone(), streams }
+    }
+
+    /// Every value given to a connector, for hiding them.
+    pub fn all_settings(&self) -> impl Iterator<Item = &Value> {
+        let own = self.streams.iter().flat_map(|s| [&s.own.from, &s.own.to]);
+        [&self.source.settings, &self.sink.settings].into_iter().chain(own)
+    }
 }
 
 pub const STREAM_NAME: &str = "{stream}";

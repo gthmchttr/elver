@@ -4,7 +4,7 @@ use crate::env::{self, Lookup};
 use crate::error::{nearest, shown, Pos, Problems};
 use crate::yaml::{self, Key, Kind, Node};
 use crate::{
-    Endpoint, Error, Limit, Options, Pipeline, Problem, Profile, Read, Stream, STREAM_NAME,
+    Endpoint, Error, Limit, Options, Own, Pipeline, Problem, Profile, Read, Stream, STREAM_NAME,
 };
 use elver_protocol::{StreamId, WriteMode};
 use serde_json::{Map, Value};
@@ -12,7 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const TOP: &[&str] = &["name", "from", "to", "streams", "settings"];
-const STREAM: &[&str] = &["as", "read", "write", "key", "columns", "max_rejected", "errors"];
+const STREAM: &[&str] =
+    &["as", "from", "to", "read", "write", "key", "columns", "max_rejected", "errors"];
 /// What applies to the whole load, so that a stream cannot set it.
 const LOAD: &[&str] = &["profile", "parallelism", "together"];
 
@@ -57,6 +58,7 @@ struct Choices {
     columns: Option<Vec<String>>,
     max_rejected: Option<Limit>,
     errors: Option<Option<StreamId>>,
+    own: Own,
 }
 
 struct File<'a, 'p> {
@@ -266,6 +268,7 @@ impl File<'_, '_> {
             key: own.key.or(d.key),
             columns: own.columns.or(d.columns),
             max_rejected: limit,
+            own: own.own,
         };
         Some((pos, stream))
     }
@@ -304,13 +307,17 @@ impl File<'_, '_> {
         let entries = self.entries(node, "settings").unwrap_or_default();
         let (load, shared): (Vec<_>, Vec<_>) =
             entries.into_iter().partition(|(key, _)| LOAD.contains(&key.text.as_str()));
-        let known = [&STREAM[1..], LOAD].concat();
+        let known = [&STREAM[3..], LOAD].concat();
         let mut kept = vec![];
         for (key, value) in shared {
             match key.text.as_str() {
                 "as" => {
                     let why = "`as` gives one stream another name, so it belongs to a stream";
                     self.add(key.pos, why);
+                }
+                side @ ("from" | "to") => {
+                    let why = "for all streams belong to the connector under";
+                    self.add(key.pos, format!("settings {why} `{side}` at the top of the file"));
                 }
                 text if known.contains(&text) => kept.push((key, value)),
                 _ => self.unknown(&key, "setting", &known),
@@ -351,6 +358,8 @@ impl File<'_, '_> {
                     }
                     c.target = id.map(|id| (pos, id));
                 }
+                "from" => c.own.from = self.own(value, "from"),
+                "to" => c.own.to = self.own(value, "to"),
                 "read" => c.read = self.read_mode(value),
                 "write" => {
                     let modes = [
@@ -367,6 +376,20 @@ impl File<'_, '_> {
             }
         }
         c
+    }
+
+    /// What a stream has in place of a connector's settings. The connector knows which it may.
+    fn own(&mut self, node: Node, side: &str) -> Value {
+        let pos = node.pos;
+        match node.kind {
+            Kind::Map(_) => json(node).unwrap_or_default(),
+            Kind::Bad => Value::Null,
+            _ => {
+                let why = "of a stream takes settings of the connector, as in";
+                self.add(pos, format!("{side}: {why} {side}: {{ name: value }}"));
+                Value::Null
+            }
+        }
     }
 
     fn limit(&mut self, node: Node) -> Option<Limit> {

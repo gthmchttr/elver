@@ -1,7 +1,7 @@
 //! The settings, as users write them.
 
 use crate::sink::Format;
-use elver_files::settings::{parse, Compress, Find, Place};
+use elver_files::settings::{parse, Compress, Find, Place, Writing};
 use elver_sdk::protocol::{Setting, SettingKind};
 use elver_sdk::{Error, Result};
 use parquet::basic::{Compression, GzipLevel, ZstdLevel};
@@ -75,13 +75,13 @@ enum Codec {
     None,
 }
 
-pub fn sink(mut config: Value) -> Result<(Place, Format)> {
+pub fn sink(config: &Value) -> Result<Writing<Format>> {
     #[derive(Deserialize)]
     struct Raw {
         compression: Codec,
         row_group_rows: i64,
     }
-    let raw: Raw = parse(&config)?;
+    let raw: Raw = parse(config)?;
     let rows = usize::try_from(raw.row_group_rows).ok().filter(|n| *n > 0);
     let format = Format {
         compression: match raw.compression {
@@ -95,6 +95,7 @@ pub fn sink(mut config: Value) -> Result<(Place, Format)> {
             .ok_or_else(|| Error::config("row_group_rows must be a whole number, 1 or more"))?,
     };
     // Files are never compressed as a whole.
+    let mut config = config.clone();
     if let Some(all) = config.as_object_mut() {
         all.remove("compression");
     }
@@ -104,5 +105,5 @@ pub fn sink(mut config: Value) -> Result<(Place, Format)> {
             "path cannot end in .gz or .zst: Parquet compresses inside the file, see compression",
         ));
     }
-    Ok((place, format))
+    Ok(Writing { place, format })
 }

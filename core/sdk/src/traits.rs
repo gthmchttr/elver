@@ -1,5 +1,5 @@
 use crate::protocol::*;
-use crate::{Cancel, LaneWriter, Result};
+use crate::{Cancel, Config, LaneWriter, Result};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use serde_json::Value;
@@ -10,18 +10,19 @@ pub trait Connector: Send + Sync {
     fn name(&self) -> &str;
     fn version(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
-    /// `config` has been validated against `source_settings`, with defaults filled in.
-    fn source(&self, config: Value) -> Result<Box<dyn Source>>;
+    /// `config` has been validated against `source_settings`, with defaults filled in. Take what
+    /// single streams may have for themselves from [`Config::each`].
+    fn source(&self, config: &Config) -> Result<Box<dyn Source>>;
     /// `config` has been validated against `sink_settings`, with defaults filled in.
-    fn sink(&self, config: Value) -> Result<Box<dyn Sink>>;
+    fn sink(&self, config: &Config) -> Result<Box<dyn Sink>>;
     /// A sink for rejected rows, configured like the one for the data beside it. Only needed if a
     /// sink may have a place for just one stream.
-    fn errors(&self, config: Value) -> Result<Box<dyn Sink>> {
+    fn errors(&self, config: &Config) -> Result<Box<dyn Sink>> {
         self.sink(config)
     }
     /// Reads what [`errors`](Self::errors) or the sink has saved. `config` has those settings of
     /// the sink that `source_settings` has too, and defaults for the others.
-    fn saved(&self, config: Value) -> Result<Box<dyn Source>> {
+    fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
         self.source(config)
     }
 }

@@ -276,15 +276,15 @@ impl Runner {
         cancel: &Cancel,
     ) -> Result<(Plan, Pair), Vec<Failure>> {
         let patience = Patience::UntilCancelled(cancel.clone());
-        let start = |role, endpoint| {
-            let connector = Connector::configured(self, role, endpoint, &patience)?;
+        let start = |role| {
+            let connector = Connector::configured(self, role, pipeline, &patience)?;
             connector.call(Request::Check, &patience)?;
             Ok(connector)
         };
         // Side by side, so problems of both are known at once and nobody waits twice.
         let (source, sink) = std::thread::scope(|s| {
-            let source = s.spawn(|| start(Role::Source, &pipeline.source));
-            let sink = start(Role::Sink, &pipeline.sink);
+            let source = s.spawn(|| start(Role::Source));
+            let sink = start(Role::Sink);
             (source.join().expect("does not panic"), sink)
         });
         let pair = match (source, sink) {

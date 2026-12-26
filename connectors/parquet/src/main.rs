@@ -6,12 +6,10 @@ mod nested;
 mod sink;
 mod source;
 
-use elver_files::settings::Find;
-use elver_files::settings::Place;
+use elver_files::settings::{Find, Place};
 use elver_sdk::protocol::{Capabilities, Feature};
-use elver_sdk::{serve, Connector, Error, Result, Sink, Source};
+use elver_sdk::{serve, Config, Connector, Error, Result, Sink, Source};
 use parquet::errors::ParquetError;
-use serde_json::Value;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -40,20 +38,18 @@ impl Connector for Parquet {
                 "every stream has its own files, and a file system changes one name at a time",
             )
     }
-    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
-        let nanoseconds = config::nanoseconds(&config)?;
-        Ok(Box::new(source::Parquet { find: Find::new(&config)?, nanoseconds }))
+    fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
+        Ok(Box::new(source::Parquet(Find::each(config, config::nanoseconds)?)))
     }
-    fn sink(&self, config: Value) -> Result<Box<dyn Sink>> {
-        let (place, format) = config::sink(config)?;
-        Ok(Box::new(elver_files::sink::Files { place, format }))
+    fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
+        Ok(Box::new(elver_files::sink::Files(config.each(config::sink)?)))
     }
-    fn errors(&self, config: Value) -> Result<Box<dyn Sink>> {
-        let (place, format) = config::sink(config)?;
-        Ok(Box::new(elver_files::sink::Files { place: place.for_errors(), format }))
+    fn errors(&self, config: &Config) -> Result<Box<dyn Sink>> {
+        let writes = config.each(|c| Ok(config::sink(c)?.for_errors()))?;
+        Ok(Box::new(elver_files::sink::Files(writes)))
     }
-    fn saved(&self, config: Value) -> Result<Box<dyn Source>> {
-        self.source(Place::saved(config, &config::ENDINGS)?)
+    fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
+        self.source(&Place::saved(config, &config::ENDINGS)?)
     }
 }
 

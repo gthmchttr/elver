@@ -5,6 +5,7 @@
 //! connector only reads, stages and commits.
 
 pub mod cancel;
+mod config;
 pub mod convert;
 pub mod lane;
 pub mod reject;
@@ -15,6 +16,7 @@ pub mod traits;
 
 pub use arrow;
 pub use cancel::Cancel;
+pub use config::{ByStream, Config};
 pub use elver_protocol as protocol;
 pub use lane::LaneWriter;
 pub use protocol::{Error, ErrorClass, Result};

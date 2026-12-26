@@ -322,6 +322,7 @@ impl<D: Dialect> Inner<D> {
         }
         Ok(Stage {
             table: self.staging(i, &chunk.to_string()),
+            target: self.places[i].table.clone(),
             batches: convert::to_arrow(&schema),
             schema,
             durable: load.mode == WriteMode::Replace,

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 fn start(role: Role, config: Value) -> Client {
     let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-json"));
     let client = Client::spawn(command, Duration::from_secs(10)).unwrap();
-    client.call(Request::Configure { role, config }).unwrap();
+    client.call(Request::Configure { role, config, streams: vec![] }).unwrap();
     client
 }
 

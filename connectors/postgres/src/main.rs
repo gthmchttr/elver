@@ -17,8 +17,7 @@ mod wire;
 
 use elver_sdk::protocol::settings::{Setting, SettingKind};
 use elver_sdk::protocol::Capabilities;
-use elver_sdk::{serve, Connector, Result, Sink, Source};
-use serde_json::Value;
+use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
 use settings::Settings;
 use std::process::ExitCode;
 
@@ -42,7 +41,8 @@ impl Connector for Postgres {
                 "publication",
                 SettingKind::Text,
                 "for reading changes: a publication that you made; by default Elver makes its own",
-            ),
+            )
+            .shared(),
             Setting::optional(
                 "keep_dropped_partitions",
                 SettingKind::Bool,
@@ -66,20 +66,25 @@ impl Connector for Postgres {
         ]);
         Capabilities { source_settings, sink_settings, ..Capabilities::default() }
     }
-    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
+    fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
         Ok(Box::new(source::PostgresSource {
-            settings: Settings::new(&config)?,
+            settings: Settings::new(config.all()?)?,
             changes: cdc::Options {
-                publication: config["publication"].as_str().map(Into::into),
-                keep_dropped_partitions: config["keep_dropped_partitions"] == true,
+                publication: config.all()?["publication"].as_str().map(Into::into),
+                keep_dropped_partitions: config
+                    .each(|c| Ok(c["keep_dropped_partitions"] == true))?,
             },
         }))
     }
-    fn sink(&self, config: Value) -> Result<Box<dyn Sink>> {
+    fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
         Ok(Box::new(sink::PostgresSink {
-            settings: Settings::new(&config)?,
-            json: config["json_type"].as_str().unwrap_or("json").into(),
-            lock_timeout: config["lock_timeout"].as_i64().unwrap_or(300).clamp(1, 86_400),
+            settings: Settings::new(config.all()?)?,
+            tables: config.each(|c| {
+                Ok(sink::Options {
+                    jsonb: c["json_type"] == "jsonb",
+                    lock_timeout: c["lock_timeout"].as_i64().unwrap_or(300).clamp(1, 86_400),
+                })
+            })?,
         }))
     }
 }

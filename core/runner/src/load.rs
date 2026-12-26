@@ -125,9 +125,9 @@ impl Run<'_> {
     pub fn pair(&mut self) -> Result<&Pair> {
         if self.pair.is_none() {
             let patience = self.patience();
-            let start = |role, end| Connector::configured(self.runner, role, end, &patience);
-            let source = start(Role::Source, &self.pipeline.source)?;
-            let sink = start(Role::Sink, &self.pipeline.sink)?;
+            let start = |role| Connector::configured(self.runner, role, self.pipeline, &patience);
+            let source = start(Role::Source)?;
+            let sink = start(Role::Sink)?;
             self.moved = 0;
             self.pair = Some(Pair { source, sink });
         }
@@ -635,9 +635,7 @@ impl Run<'_> {
         let patience = self.patience();
         let sink = match self.apart.take() {
             Some(sink) => sink,
-            None => {
-                Connector::configured(self.runner, Role::Errors, &self.pipeline.sink, &patience)?
-            }
+            None => Connector::configured(self.runner, Role::Errors, self.pipeline, &patience)?,
         };
         // Never the same twice: the next attempt may come to this commit with other rows.
         let run_id = format!("{}-e{i}-{}", load.session, load.chunk);
@@ -928,8 +926,7 @@ impl Run<'_> {
             // Under the same name, or an unfinished replace would be cleared away.
             let session = load.session.clone();
             let ask = || {
-                let sink =
-                    Connector::configured(self.runner, Role::Sink, &self.pipeline.sink, patience)?;
+                let sink = Connector::configured(self.runner, Role::Sink, self.pipeline, patience)?;
                 sink.call(lock_request(&self.plan.pipeline, load.unit, &session), patience)?;
                 let (run_id, chunk) = (load.session.clone(), load.chunk);
                 match sink.call(Request::LookupCommit { run_id, chunk }, patience)? {

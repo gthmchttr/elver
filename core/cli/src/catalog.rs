@@ -207,13 +207,15 @@ fn settings(style: Style, title: &str, settings: &[Setting]) -> String {
             "required" => style.bold(text),
             _ => style.dim(text),
         }),
+        text_column("set per").paint(Style::dim),
         wrapped_column("meaning"),
     ];
     let (required, optional): (Vec<_>, Vec<_>) = settings.iter().partition(|s| s.required);
     let rows = required.into_iter().chain(optional).map(|s| {
         let needed = if s.required { "required" } else { "optional" };
         let secret = if s.secret { "; secret, so keep it in an environment variable" } else { "" };
-        vec![Some(clean(&s.name)), Some(needed.into()), Some(meaning(s) + secret)]
+        let per = if s.shared { "connection" } else { "stream" };
+        vec![Some(clean(&s.name)), Some(needed.into()), Some(per.into()), Some(meaning(s) + secret)]
     });
     format!("\n{title}\n{}", table(style, &columns, &rows.collect::<Vec<_>>()).0)
 }

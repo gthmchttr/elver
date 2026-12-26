@@ -39,6 +39,10 @@ pub enum Request {
     Configure {
         role: Role,
         config: Value,
+        /// What single streams have in place of `config`: of the source by the name there, of the
+        /// sink by the name of the target.
+        #[serde(default)]
+        streams: Vec<StreamSettings>,
     },
     Check,
     Discover,
@@ -293,6 +297,29 @@ pub enum CursorValue {
 pub struct OpenSpec {
     pub streams: Vec<StreamOpen>,
     pub mode: ReadMode,
+}
+
+/// Settings of a stream, or of several: the name `*` stands for all, or all in a namespace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamSettings {
+    pub stream: StreamId,
+    pub settings: Value,
+}
+
+impl StreamId {
+    /// Which of `patterns` says most about this stream: its full name, its name in any namespace,
+    /// everything in its namespace, or everything.
+    pub fn best<'a>(patterns: impl Iterator<Item = &'a Self>, stream: &Self) -> Option<usize> {
+        let rank = |p: &Self| match (&p.namespace, &*p.name) {
+            _ if p == stream => Some(0),
+            (None, "*") => Some(3),
+            (None, name) if name == stream.name => Some(1),
+            (Some(_), "*") if p.namespace == stream.namespace => Some(2),
+            _ => None,
+        };
+        let ranked = patterns.enumerate().filter_map(|(i, p)| Some((rank(p)?, i)));
+        ranked.min().map(|(_, i)| i)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -7,8 +7,7 @@ mod source;
 mod types;
 
 use elver_sdk::protocol::{settings::Setting, settings::SettingKind, Capabilities, Feature};
-use elver_sdk::{serve, Connector, Result, Sink, Source};
-use serde_json::Value;
+use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -33,20 +32,22 @@ impl Connector for Sqlite {
         use SettingKind::{Int, Json, Text};
         let settings = || {
             vec![
-                Setting::required("path", Text, "the database file"),
+                Setting::required("path", Text, "the database file").shared(),
                 Setting::optional(
                     "busy_timeout",
                     Int,
                     "seconds to wait while another program holds the database",
                 )
-                .default(10),
+                .default(10)
+                .shared(),
             ]
         };
         let mut source_settings = settings();
         source_settings.push(Setting::optional(
             "types",
             Json,
-            "types of columns, overriding their declarations, as {\"table.column\": \"type\"}",
+            "types of columns, overriding their declarations, as {\"column\": \"type\"}, or \
+             \"table.column\" for one table",
         ));
         let capabilities = Capabilities {
             source_settings,
@@ -61,10 +62,10 @@ impl Connector for Sqlite {
             "SQLite keeps no change log to continue from; use a cursor column",
         )
     }
-    fn source(&self, config: Value) -> Result<Box<dyn Source>> {
-        Ok(Box::new(source::SqliteSource::new(&config, readers())?))
+    fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
+        Ok(Box::new(source::SqliteSource::new(config, readers())?))
     }
-    fn sink(&self, config: Value) -> Result<Box<dyn Sink>> {
-        Ok(Box::new(sink::SqliteSink(db::Settings::new(&config)?)))
+    fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
+        Ok(Box::new(sink::SqliteSink(db::Settings::new(config.all()?)?)))
     }
 }

@@ -23,13 +23,13 @@
 //! then has links to the old files too.
 
 use crate::layout::{file_name, unfold, By, Part as Of};
-use crate::settings::{Compress, Place};
+use crate::settings::{Compress, Place, Writing};
 use crate::tree::{sync_folders, Names, Plan, Tree};
 use crate::write::Target as Column;
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::*;
-use elver_sdk::{Cancel, StageWriter, Target};
+use elver_sdk::{ByStream, Cancel, StageWriter, Target};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -95,10 +95,7 @@ pub trait Lane: Send + 'static {
 }
 
 /// A sink for files of one format.
-pub struct Files<F> {
-    pub place: Place,
-    pub format: F,
-}
+pub struct Files<F>(pub ByStream<Writing<F>>);
 
 /// What is known about a target.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -234,21 +231,24 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
+fn can_write(target: &Path) -> Result<()> {
+    let mut folder = parent(target);
+    while !folder.exists() {
+        folder = parent(folder);
+    }
+    if !folder.is_dir() {
+        return Err(Error::config(format!("{} is not a folder", folder.display())));
+    }
+    let probe = folder.join(format!("{HOME}-check-{}", std::process::id()));
+    File::create(&probe)
+        .map_err(|e| Error::config(format!("cannot write to {}: {e}", folder.display())))?;
+    remove(&probe)
+}
+
 impl<F: Format> elver_sdk::Sink for Files<F> {
     fn check(&self, _: &Cancel) -> Result<()> {
         let example = StreamId { namespace: Some("check".into()), name: "check".into() };
-        let target = self.place.target(&example)?;
-        let mut folder = parent(&target);
-        while !folder.exists() {
-            folder = parent(folder);
-        }
-        if !folder.is_dir() {
-            return Err(Error::config(format!("{} is not a folder", folder.display())));
-        }
-        let probe = folder.join(format!("{HOME}-check-{}", std::process::id()));
-        File::create(&probe)
-            .map_err(|e| Error::config(format!("cannot write to {}: {e}", folder.display())))?;
-        remove(&probe)
+        self.0.iter().try_for_each(|(_, write)| can_write(&write.place.target(&example)?))
     }
 
     fn lock(
@@ -261,7 +261,7 @@ impl<F: Format> elver_sdk::Sink for Files<F> {
         let [stream] = streams else {
             return Err(Error::fatal("only one target can be locked at a time"));
         };
-        let config = self.place.clone();
+        let Writing { place: config, format } = self.0.of(stream)?.clone();
         let mut target = config.target(stream)?;
         if fs::symlink_metadata(&target).is_ok_and(|m| m.is_symlink()) {
             // Replace what the link points at, not the link.
@@ -286,13 +286,13 @@ impl<F: Format> elver_sdk::Sink for Files<F> {
         })?;
 
         let mut locked = Locked {
-            format: self.format.clone(),
             names: Names {
                 stream: file_name(stream),
-                ending: self.format.ending(),
+                ending: format.ending(),
                 endings: F::ENDINGS,
                 compression: config.compression,
             },
+            format,
             number: Arc::default(),
             config,
             run_id: run_id.into(),

@@ -12,7 +12,9 @@ use elver_sdk::protocol::{
 use elver_sdk::reject::json_object;
 use elver_sdk::rows::{is_json, Column as Builder};
 use elver_sdk::sql::{condition, quote};
-use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source};
+use elver_sdk::{
+    ByStream, Cancel, Config, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source,
+};
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -27,9 +29,15 @@ const EXACT: i64 = 1 << 53;
 
 pub struct SqliteSource {
     settings: Settings,
-    /// By lower-case `table.column`.
-    types: HashMap<String, (T, Form)>,
+    types: ByStream<Types>,
     readers: u32,
+}
+
+/// By lower-case `table.column`, or `column` for every table that has it.
+type Types = HashMap<String, (T, Form)>;
+
+fn id(table: &str) -> StreamId {
+    StreamId { namespace: None, name: table.into() }
 }
 
 /// A table or view as it is in the file.
@@ -50,13 +58,21 @@ struct Column {
 }
 
 impl SqliteSource {
-    pub fn new(config: &Value, readers: u32) -> Result<Self> {
-        let settings = Settings::new(config)?;
+    pub fn new(config: &Config, readers: u32) -> Result<Self> {
+        let settings = Settings::new(config.all()?)?;
+        Ok(Self { settings, types: config.each(Self::types)?, readers })
+    }
+
+    fn types(config: &Value) -> Result<Types> {
         let mut types = HashMap::new();
         let given = match &config["types"] {
             Value::Null => None,
             Value::Object(given) => Some(given),
-            _ => return Err(Error::config("types must map \"table.column\" to a type")),
+            _ => {
+                return Err(Error::config(
+                    "types must map \"column\" or \"table.column\" to a type",
+                ))
+            }
         };
         for (column, ty) in given.into_iter().flatten() {
             let Some(named) = ty.as_str().and_then(types::named) else {
@@ -69,7 +85,7 @@ impl SqliteSource {
             };
             types.insert(column.to_ascii_lowercase(), named);
         }
-        Ok(Self { settings, types, readers })
+        Ok(types)
     }
 
     fn open_read(&self) -> Result<Connection> {
@@ -178,11 +194,13 @@ impl SqliteSource {
         let is_rowid =
             has_rowid && key.len() == 1 && db::query(connection, index, &[name])?.is_empty();
 
+        let set = self.types.of(&id(name))?;
         let mut columns = vec![];
         let mut unknown = vec![];
         for row in &rows {
             let (column, declared) = (text(row, 0), text(row, 1));
-            let overridden = self.types.get(&format!("{name}.{column}").to_ascii_lowercase());
+            let full = format!("{name}.{column}").to_ascii_lowercase();
+            let overridden = set.get(&full).or_else(|| set.get(&column.to_ascii_lowercase()));
             let (ty, form) = match overridden {
                 Some((ty, form)) => (ty.clone(), *form),
                 None => {
@@ -271,7 +289,15 @@ impl Source for SqliteSource {
         let _guard = cancel.on_cancel(move || interrupt.interrupt());
         connection.execute_batch("BEGIN").map_err(db::failed)?;
         let mut found = vec![];
-        let mut unused: Vec<&String> = self.types.keys().collect();
+        // One for all streams may be about any table, one that a stream has for itself only that.
+        let all = self.types.all();
+        let set = self.types.iter().flat_map(|(who, types)| {
+            types.keys().map(move |column| {
+                let own = !all.is_some_and(|all| all.contains_key(column));
+                (who.filter(|w| own && w.name != "*"), column)
+            })
+        });
+        let mut unused: Vec<_> = set.collect();
         for name in relations(&connection).map_err(|e| self.settings.context(e))? {
             cancel.check()?;
             let relation = match self.describe(&connection, &name) {
@@ -285,7 +311,10 @@ impl Source for SqliteSource {
             };
             for c in &relation.columns {
                 let full = format!("{name}.{}", c.name).to_ascii_lowercase();
-                unused.retain(|u| **u != full);
+                unused.retain(|(who, column)| {
+                    let known = **column == full || **column == c.name.to_ascii_lowercase();
+                    !known || who.is_some_and(|w| w.name != name)
+                });
             }
             let est_rows = relation.rowid.and_then(|rowid| {
                 let sql = format!("SELECT max({rowid}) FROM {}", quote(&name));
@@ -300,7 +329,7 @@ impl Source for SqliteSource {
                 est_bytes: None,
             });
         }
-        if let Some(column) = unused.first() {
+        if let Some((_, column)) = unused.first() {
             return Err(Error::config(format!("types: there is no column {column:?}")));
         }
         Ok(found)

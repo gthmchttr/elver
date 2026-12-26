@@ -9,8 +9,8 @@ use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::cancel::HookGuard;
 use elver_sdk::protocol::{ColumnType, Field, Schema, SchemaChange, Slot, StreamId, StreamLoad};
 use elver_sdk::sql::{quote, Apply, Dialect, SqlTarget, Stage, Table};
-use elver_sdk::{Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
-use std::collections::HashMap;
+use elver_sdk::{ByStream, Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,14 @@ const PATIENCE: Duration = Duration::from_secs(3);
 
 pub struct PostgresSink {
     pub settings: Settings,
-    pub json: String,
+    pub tables: ByStream<Options>,
+}
+
+/// What each table may have for itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// Of new JSON columns.
+    pub jsonb: bool,
     /// Seconds that a statement may wait for others to release a table.
     pub lock_timeout: i64,
 }
@@ -37,15 +44,19 @@ impl Sink for PostgresSink {
         run_id: &str,
         cancel: &Cancel,
     ) -> Result<Box<dyn Target>> {
+        let options = streams.iter().map(|s| Ok((s, *self.tables.of(s)?)));
+        let options: Vec<(&StreamId, Options)> = options.collect::<Result<_>>()?;
+        let lock_timeout = options.iter().map(|(_, o)| o.lock_timeout).max().unwrap_or(300);
+        let jsonb = options.iter().filter(|(_, o)| o.jsonb).map(|(s, _)| table(s)).collect();
         let mut connection = Connection::open(&self.settings, cancel)?;
-        connection.batch(&format!("SET lock_timeout = '{}s'", self.lock_timeout))?;
+        connection.batch(&format!("SET lock_timeout = '{lock_timeout}s'"))?;
         // Asks the server to stop instead of cutting the connection, which is still needed to clean
         // up and to find out what became of a commit.
         let canceller: Canceller = connection.canceller();
         let db = Db {
             settings: connection.same_server(),
             shared: Arc::new(Mutex::new(Shared { connection, copying: false })),
-            json: self.json.clone(),
+            jsonb,
             cancel: cancel.clone(),
             targets: vec![],
             data: None,
@@ -85,11 +96,26 @@ impl Tally {
     }
 }
 
+fn table(stream: &StreamId) -> Table {
+    let schema = stream.namespace.clone().unwrap_or_else(|| "public".into());
+    Table { namespace: Some(schema), name: stream.name.clone() }
+}
+
+/// The columns as `CREATE TABLE` takes them.
+fn definitions(schema: &Schema, jsonb: bool) -> Vec<String> {
+    let column = |f: &Field| {
+        let not_null = if f.nullable { "" } else { " NOT NULL" };
+        format!("{} {}{not_null}", quote(&f.name), types::name(&f.ty, jsonb))
+    };
+    schema.fields.iter().map(column).collect()
+}
+
 struct Db {
     shared: Arc<Mutex<Shared>>,
     /// For the connections of lanes, to the very same server.
     settings: Settings,
-    json: String,
+    /// Tables whose new JSON columns are `jsonb`.
+    jsonb: HashSet<Table>,
     cancel: Cancel,
     /// In the order in which they are locked.
     targets: Vec<Table>,
@@ -292,7 +318,7 @@ impl Dialect for Db {
     }
 
     fn type_name(&self, ty: &ColumnType) -> String {
-        types::name(ty, &self.json)
+        types::name(ty, false)
     }
 
     fn describe(&mut self, table: &Table) -> Result<Option<Schema>> {
@@ -319,7 +345,8 @@ impl Dialect for Db {
         let jsonb = match &*self.direct.lock().map_err(|_| poisoned())? {
             Some(Direct::Yes(jsonb)) if stage.direct => jsonb.clone(),
             _ => {
-                let jsonb = |f: &Field| f.ty == ColumnType::Json && self.json == "jsonb";
+                let jsonb =
+                    |f: &Field| f.ty == ColumnType::Json && self.jsonb.contains(&stage.target);
                 stage.schema.fields.iter().map(jsonb).collect()
             }
         };
@@ -353,12 +380,12 @@ impl Dialect for Db {
 
     /// `public` rather than the search path, which differs between users and servers.
     fn resolve(&mut self, stream: &StreamId) -> Result<Table> {
-        let schema = stream.namespace.clone().unwrap_or_else(|| "public".into());
+        let table = table(stream);
+        let schema = table.namespace.clone().unwrap_or_default();
         let exists = "SELECT 'true' FROM pg_namespace WHERE nspname = $1";
         if !self.is(exists, &[&schema])? {
             self.execute(&format!("CREATE SCHEMA IF NOT EXISTS {}", quote(&schema)), &[])?;
         }
-        let table = Table { namespace: Some(schema), name: stream.name.clone() };
         self.data.get_or_insert_with(|| table.clone());
         Ok(table)
     }
@@ -401,16 +428,21 @@ impl Dialect for Db {
         end(&mut shared).or_else(|e| if code(&e) == "57014" { end(&mut shared) } else { Err(e) })
     }
 
+    fn create_table(&mut self, table: &Table, schema: &Schema, key: &[String]) -> Result<()> {
+        let mut parts = definitions(schema, self.jsonb.contains(table));
+        if !key.is_empty() {
+            let key = column_list(key.iter().map(String::as_str));
+            parts.push(format!("PRIMARY KEY ({key})"));
+        }
+        self.execute(&format!("CREATE TABLE {} ({})", table.sql(), parts.join(", ")), &[])
+    }
+
     /// Not written to the server's log unless it is needed after a crash, which saves half the
     /// work. It is dropped soon, so nothing should tidy it up either.
     fn create_stage(&mut self, stage: &Stage) -> Result<()> {
         let logged =
             stage.durable || *self.direct.lock().map_err(|_| poisoned())? == Some(Direct::Swap);
-        let column = |f: &Field| {
-            let not_null = if f.nullable { "" } else { " NOT NULL" };
-            format!("{} {}{not_null}", quote(&f.name), self.type_name(&f.ty))
-        };
-        let columns: Vec<_> = stage.schema.fields.iter().map(column).collect();
+        let columns = definitions(&stage.schema, self.jsonb.contains(&stage.target));
         let (kind, options) = match logged {
             true => ("", ""),
             false => ("UNLOGGED ", " WITH (autovacuum_enabled = false)"),
@@ -431,14 +463,15 @@ impl Dialect for Db {
         changes: &[SchemaChange],
     ) -> Result<()> {
         let relation = self.find(table)?;
+        let jsonb = self.jsonb.contains(table);
         let mut steps = vec![];
         for change in changes {
             steps.push(match change {
                 SchemaChange::AddColumn { field } => {
-                    format!("ADD COLUMN {} {}", quote(&field.name), self.type_name(&field.ty))
+                    format!("ADD COLUMN {} {}", quote(&field.name), types::name(&field.ty, jsonb))
                 }
                 SchemaChange::Widen { column, to } => {
-                    let (column, to) = (quote(column), self.type_name(to));
+                    let (column, to) = (quote(column), types::name(to, jsonb));
                     format!("ALTER COLUMN {column} TYPE {to} USING {column}::{to}")
                 }
                 // Part of what a primary key means. A null in it fails later, and says so.
