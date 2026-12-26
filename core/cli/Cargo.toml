@@ -23,7 +23,7 @@ elver-runner = { path = "../runner", version = "0.1.0" }
 arrow = { version = "60.2.0", default-features = false, features = ["ipc"] }
 clap = { version = "4.6", default-features = false, features = ["std", "color", "derive", "help", "usage", "error-context", "suggestions", "wrap_help"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
-rustix = { version = "1.1", features = ["termios"] }
+rustix = { version = "1.1", features = ["process", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # The certificates of the system, so that a company's own proxy works.
 rustls-native-certs = "0.8"

@@ -19,6 +19,8 @@ for to in csv json sqlite duckdb parquet; do
     printf 'from: { csv: { path: orders.csv } }\nto: { %s: { path: out.%s } }\nstreams: [orders]\n' "$to" "$to" >"$to.yaml"
     "$@" run "$to.yaml" >"$to.said"
     grep -q '^Loaded 1 stream\. 2 rows' "$to.said" || { cat "$to.said" >&2; exit 1; }
-    [ "$(stat -c %u "out.$to")" = "$(id -u)" ] || { echo "smoke-load.sh: out.$to belongs to somebody else" >&2; exit 1; }
+    # `stat` has other options on macOS.
+    # shellcheck disable=SC2012 # the name is known
+    [ "$(ls -ln "out.$to" | awk '{ print $3 }')" = "$(id -u)" ] || { echo "smoke-load.sh: out.$to belongs to somebody else" >&2; exit 1; }
     echo "csv to $to: 2 rows"
 done

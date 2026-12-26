@@ -3,14 +3,17 @@
 
 use crate::layout::{folder, By, Part as Of};
 use crate::settings::{uncompressed, Compress};
-use crate::sink::{Body, Context, Format, Lane, Part};
+use crate::sink::{flush, Body, Context, Format, Lane, Part};
 use crate::write::{Cells, Target as Column};
 use elver_sdk::arrow::array::UInt32Array;
 use elver_sdk::arrow::compute::take_record_batch;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::{Error, ErrorClass, Result, StageWriter};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -58,6 +61,8 @@ pub struct Plan<F> {
     pub names: Names,
     /// Where all files go.
     pub root: PathBuf,
+    /// The folder they are added to.
+    pub joins: Option<PathBuf>,
     /// The number of the newest file.
     pub number: Arc<AtomicU64>,
     /// With all columns.
@@ -79,12 +84,16 @@ pub struct Tree<F: Format> {
     pub broken: AtomicBool,
 }
 
+/// What is in the folders looked at so far.
+type Listed = HashMap<PathBuf, HashSet<OsString>>;
+
 struct Shelf<B> {
     /// By folder, relative to the root.
     open: HashMap<String, Arc<Shared<B>>>,
     clock: u64,
     /// Finished ones, relative to the root.
     done: Vec<PathBuf>,
+    names: Listed,
 }
 
 struct Shared<B> {
@@ -142,7 +151,12 @@ impl<F: Format> Tree<F> {
         let columns = plan.part.fields.iter().zip(&plan.part.columns);
         part.columns = columns.filter(|(f, _)| left(&f.name)).map(|(_, c)| c.clone()).collect();
         fs::create_dir_all(&plan.root).at(&plan.root)?;
-        let shelf = Mutex::new(Shelf { open: HashMap::new(), clock: 0, done: vec![] });
+        let shelf = Mutex::new(Shelf {
+            open: HashMap::new(),
+            clock: 0,
+            done: vec![],
+            names: Listed::new(),
+        });
         let (rows, broken) = (AtomicU64::new(0), AtomicBool::new(false));
         Ok(Self { plan, part, by, shelf, rows, broken })
     }
@@ -156,7 +170,32 @@ impl<F: Format> Tree<F> {
         result.map_err(|e| e.context(self.plan.root.display()))
     }
 
-    fn create(&self, inside: &str, part: &Part) -> Result<Shared<F::Body>> {
+    /// Refuses a folder that the file system takes for one with another name. On most Macs `v=IN` is
+    /// `v=in`, and its rows would come back with the wrong value.
+    fn distinct(&self, inside: &str, names: &mut Listed) -> Result<()> {
+        let root = &self.plan.root;
+        for base in std::iter::once(root).chain(&self.plan.joins) {
+            let mut folder = base.clone();
+            for part in inside.split('/').filter(|p| !p.is_empty()) {
+                let there = match names.entry(folder.clone()) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(list(&folder).at(root)?),
+                };
+                folder.push(part);
+                if there.insert(part.into()) && folder.symlink_metadata().is_ok() {
+                    let why =
+                        "partition_by: two values of a column differ only in capital letters \
+                               or in how accents are stored, and this file system cannot keep a \
+                               folder for each";
+                    return Err(Error::new(ErrorClass::BadData, why));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create(&self, inside: &str, part: &Part, names: &mut Listed) -> Result<Shared<F::Body>> {
+        self.distinct(inside, names)?;
         let root = &self.plan.root;
         let folder = root.join(inside);
         fs::create_dir_all(&folder).at(root)?;
@@ -196,7 +235,7 @@ impl<F: Format> Tree<F> {
                 }
             }
         }
-        let file = Arc::new(self.create(inside, &self.part)?);
+        let file = Arc::new(self.create(inside, &self.part, &mut shelf.names)?);
         take(&file);
         shelf.open.insert(inside.into(), file.clone());
         Ok(file)
@@ -216,7 +255,7 @@ impl<F: Format> Tree<F> {
         }
         let root = &self.plan.root;
         let size = self.failed(file.body.end(true))?;
-        file.file.sync_all().at(root)?;
+        flush(&file.file).at(root)?;
         if file.file.metadata().at(root)?.len() != size {
             let why = "refusing to commit: a staged file does not have the size that was written";
             return Err(Error::fatal(why));
@@ -232,7 +271,7 @@ impl<F: Format> Tree<F> {
         let mut shelf = hold(&self.shelf);
         if shelf.open.is_empty() && shelf.done.is_empty() {
             // It is in no folder that could tell the others.
-            let file = Arc::new(self.create("", &self.plan.part)?);
+            let file = Arc::new(self.create("", &self.plan.part, &mut shelf.names)?);
             shelf.open.insert(String::new(), file);
         }
         // They stay until all are done, in case this is tried again.
@@ -328,6 +367,13 @@ fn cut(part: Of, shown: &[u8]) -> usize {
     }
 }
 
+fn list(folder: &Path) -> std::io::Result<HashSet<OsString>> {
+    match fs::read_dir(folder) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(HashSet::new()),
+        entries => entries?.map(|e| Ok(e?.file_name())).collect(),
+    }
+}
+
 /// Makes all names below a folder survive a power failure.
 pub fn sync_folders(root: &Path) -> Result<()> {
     for entry in fs::read_dir(root).at(root)? {
@@ -336,7 +382,7 @@ pub fn sync_folders(root: &Path) -> Result<()> {
             sync_folders(&entry.path())?;
         }
     }
-    File::open(root).and_then(|f| f.sync_all()).at(root)
+    File::open(root).and_then(|f| flush(&f)).at(root)
 }
 
 struct Held<B: Body> {

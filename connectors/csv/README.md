@@ -166,6 +166,7 @@ Without any, a folder gets one more for each stream.
   `%2F`. DuckDB, Spark and others read such folders.
 - Choose columns with few values: each has at least one file for each load. With many values, some
   have more, as only 256 files are written at once.
+- Most Macs take `country=IN` and `country=in` for the same folder. A load with both is refused there.
 - To add rows with another `partition_by`, use `write: replace` or another path.
 
 **`max_file_rows`** is exact. **`max_file_size`** is about right, as rows are measured once they are

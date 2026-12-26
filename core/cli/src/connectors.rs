@@ -24,6 +24,8 @@ struct Logs(Arc<()>);
 pub struct Connectors {
     /// Next to this program.
     own: Option<PathBuf>,
+    /// Where Homebrew links connectors, if it installed this program.
+    homebrew: Option<PathBuf>,
     variable: Option<PathBuf>,
     path: Vec<PathBuf>,
     /// Where connectors run, so that a relative path in a pipeline file always means the same.
@@ -36,11 +38,12 @@ pub struct Connectors {
 impl Connectors {
     pub fn new(ui: Arc<Ui>) -> Self {
         let whole = |dir: PathBuf| std::path::absolute(&dir).unwrap_or(dir);
-        let own = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_path_buf()));
+        let own = this_program().ok().and_then(|p| Some(p.parent()?.to_path_buf()));
         let variable = std::env::var_os(VARIABLE).filter(|v| !v.is_empty());
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::split_paths(&path).filter(|p| !p.as_os_str().is_empty());
         Self {
+            homebrew: own.as_deref().and_then(cellar).map(|prefix| prefix.join("bin")),
             own,
             variable: variable.map(|v| whole(v.into())),
             path: path.map(whole).collect(),
@@ -52,7 +55,7 @@ impl Connectors {
     }
 
     fn dirs(&self) -> impl Iterator<Item = &PathBuf> {
-        self.own.iter().chain(&self.variable).chain(&self.path)
+        self.own.iter().chain(&self.homebrew).chain(&self.variable).chain(&self.path)
     }
 
     /// The directory this program is in.
@@ -163,6 +166,23 @@ impl Connectors {
         while self.logging() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+}
+
+/// Homebrew keeps each version of a program in a directory of its own, as in
+/// `/opt/homebrew/Cellar/elver/0.1.0`, and links what is in there from `/opt/homebrew/bin`. Returns
+/// `/opt/homebrew`.
+pub fn cellar(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "Cellar"))?.parent()
+}
+
+/// The file this program is in. Linux follows links to it by itself, macOS does not.
+pub fn this_program() -> std::io::Result<PathBuf> {
+    let path = std::env::current_exe()?;
+    if path.is_symlink() {
+        path.canonicalize()
+    } else {
+        Ok(path)
     }
 }
 

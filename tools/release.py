@@ -27,7 +27,8 @@ import tarfile
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin",
+           "aarch64-apple-darwin")
 # The workflows that must have passed, by file name.
 REQUIRED = ("ci.yml", "connectors.yml")
 RULE = "-" * 80

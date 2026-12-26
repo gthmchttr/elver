@@ -12,6 +12,7 @@ releases="https://github.com/gthmchttr/elver/releases"
 # For mirrors and tests: a place laid out like the releases page.
 base="${ELVER_BASE_URL:-$releases}"
 min_glibc_minor=28
+min_macos=11
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
@@ -46,12 +47,25 @@ sha256() {
 }
 
 platform() {
-    [ "$(uname -s)" = Linux ] || die "releases are for Linux only; on $(uname -s), build from source"
+    system="$(uname -s)"
+    case "$system" in
+        Linux | Darwin) ;;
+        *) die "releases are for Linux and macOS only; on $system, build from source" ;;
+    esac
     case "$(uname -m)" in
         x86_64 | amd64) arch=x86_64 ;;
         aarch64 | arm64) arch=aarch64 ;;
         *) die "no release for $(uname -m) processors; build from source" ;;
     esac
+    if [ "$system" = Darwin ]; then
+        version_number="$(sw_vers -productVersion)"
+        [ "${version_number%%.*}" -ge "$min_macos" ] ||
+            die "releases need macOS $min_macos or newer; this system has $version_number"
+        # In a shell that runs under Rosetta, an Apple processor calls itself x86_64.
+        if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then arch=aarch64; fi
+        target="$arch-apple-darwin"
+        return
+    fi
     libc="$(getconf GNU_LIBC_VERSION 2>/dev/null)" ||
         die "releases need glibc 2.$min_glibc_minor or newer; this system has no glibc (Alpine and \
 other musl systems are not supported)"

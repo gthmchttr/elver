@@ -5,6 +5,9 @@
                                     connector, or one per server version
     service.py start NAME VERSION   start that server, wait until it answers, and put its address
                                     into $GITHUB_ENV (VERSION may be empty: nothing to start)
+    service.py matrix-macos NAMES   JSON list of jobs on macOS, which has no Docker: one per connector
+                                    whose tests can run there
+    service.py start-macos NAME     the same as start, there
 """
 
 import json
@@ -38,6 +41,24 @@ def matrix(names, root=ROOT):
     return jobs
 
 
+def matrix_macos(names, root=ROOT):
+    known = services(root)
+    return [{"connector": n} for n in names if not known.get(n) or "macos" in known[n]]
+
+
+def tell(service):
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+        f.write(f"{service['variable']}={service['url']}\n")
+
+
+def start_macos(name, root=ROOT):
+    service = services(root)[name]
+    if service:
+        script = os.path.join(root, service["macos"])
+        subprocess.run([script, str(service["port"]), *service.get("args", [])], check=True)
+        tell(service)
+
+
 def docker_run(service, version):
     port = service["port"]
     command = ["docker", "run", "--detach", "--name", CONTAINER, "--publish", f"127.0.0.1:{port}:{port}"]
@@ -61,14 +82,17 @@ def start(name, version, root=ROOT, attempts=90, pause=1.0):
     else:
         subprocess.run(["docker", "logs", CONTAINER], check=False)
         raise Failed(f"{service['image']}:{version} did not become ready")
-    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-        f.write(f"{service['variable']}={service['url']}\n")
+    tell(service)
 
 
 def main(argv):
     try:
         if len(argv) == 3 and argv[1] == "matrix":
             print(json.dumps(matrix(json.loads(argv[2])), separators=(",", ":")))
+        elif len(argv) == 3 and argv[1] == "matrix-macos":
+            print(json.dumps(matrix_macos(json.loads(argv[2])), separators=(",", ":")))
+        elif len(argv) == 3 and argv[1] == "start-macos":
+            start_macos(argv[2])
         elif len(argv) == 4 and argv[1] == "start":
             start(argv[2], argv[3])
         else:
