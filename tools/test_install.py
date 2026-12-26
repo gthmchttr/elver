@@ -15,8 +15,9 @@ import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, "install.sh")
-ARCH = os.uname().machine
-TARGET = f"{ARCH}-unknown-linux-gnu"
+MAC = os.uname().sysname == "Darwin"
+ARCH = {"arm64": "aarch64"}.get(os.uname().machine, os.uname().machine)
+TARGET = f"{ARCH}-{'apple-darwin' if MAC else 'unknown-linux-gnu'}"
 # dash where there is one: it is the strictest `sh` people run.
 SH = shutil.which("dash") or "sh"
 
@@ -40,12 +41,12 @@ class InstallTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.url = f"http://127.0.0.1:{server.server_port}"
 
-    def publish(self, version, latest=False, programs=("elver",)):
+    def publish(self, version, latest=False, programs=("elver",), target=TARGET):
         folder = self.site / "download" / f"v{version}"
         folder.mkdir(parents=True)
         sums = ""
         for program in programs:
-            name = f"{program}-{version}-{TARGET}"
+            name = f"{program}-{version}-{target}"
             # It says what it was asked for, and knows only one connector.
             data = (f'#!/bin/sh\necho {program} {version} "$@"\n'
                     'case " $* " in *" oracle "*) echo "there is no connector oracle" >&2; exit 2 ;; esac\n').encode()
@@ -156,15 +157,31 @@ class InstallTests(unittest.TestCase):
 
     def test_systems_that_cannot_run_the_programs_are_told_why(self):
         for name, script, message in [
-            ("uname", 'if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi', "Linux only"),
+            ("uname", 'if [ "$1" = -s ]; then echo FreeBSD; else echo x86_64; fi', "Linux and macOS only"),
             ("uname", 'if [ "$1" = -s ]; then echo Linux; else echo riscv64; fi', "no release for riscv64"),
+            ("sw_vers", "echo 10.15.7", "need macOS 11 or newer; this system has 10.15.7"),
             ("getconf", "echo glibc 2.17", "this system has 2.17"),
             ("getconf", "exit 1", "no glibc"),
         ]:
             with self.subTest(message=message):
+                system = {"sw_vers": "Darwin", "getconf": "Linux"}.get(name)
+                if system:
+                    self.fake("uname", f'if [ "$1" = -s ]; then echo {system}; else echo x86_64; fi')
                 path = self.fake(name, script)
                 self.assert_nothing(self.install("--dir", str(self.bin), path=path), message)
                 shutil.rmtree(self.root / "fakes")
+
+    def test_a_mac_gets_the_archive_for_its_processor(self):
+        for version, target in [("0.1.1", "aarch64-apple-darwin"), ("0.1.2", "x86_64-apple-darwin")]:
+            self.publish(version, target=target)
+        self.fake("sw_vers", "echo 11.0")
+        for version, machine, translated in [("0.1.1", "arm64", 0), ("0.1.2", "x86_64", 0), ("0.1.1", "x86_64", 1)]:
+            with self.subTest(machine=machine, translated=translated):
+                self.fake("sysctl", f"echo {translated}")
+                path = self.fake("uname", f'if [ "$1" = -s ]; then echo Darwin; else echo {machine}; fi')
+                result = self.install("--dir", str(self.bin), "--version", version, path=path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output("elver"), f"elver {version}\n")
 
     def test_a_script_cut_off_anywhere_does_nothing(self):
         script = pathlib.Path(SCRIPT).read_bytes().rstrip()

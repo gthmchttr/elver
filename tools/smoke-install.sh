@@ -29,10 +29,15 @@ python3 "$root/tools/connector_list.py" site "$work/list" "$dist" "$work/site"
 
 # After a change of the protocol, elver comes first and has no connectors yet.
 wanted=""
-target="$(uname -m)-unknown-linux-gnu"
+case "$(uname -sm)" in
+    "Darwin arm64") target=aarch64-apple-darwin ;;
+    "Darwin x86_64") target=x86_64-apple-darwin ;;
+    *) target="$(uname -m)-unknown-linux-gnu" ;;
+esac
 for one in elver $(printf '%s\n' "$name" csv json sqlite duckdb parquet | sort -u | grep -v '^elver$'); do
     found="$(awk -v name="$one" -v target="$target" '$1 == name && index($3, target)' "$work/site/usable")"
     if [ -z "$found" ]; then
+        [ "$one" != elver ] || { echo "the newest elver has no archive for $target: release elver first" >&2; exit 1; }
         [ "$one" != "$name" ] || { echo "$name does not work with the newest elver: release that first" >&2; exit 1; }
         echo "no $one works with this elver yet"
         continue
@@ -66,4 +71,9 @@ sh "$root/install.sh" --dir "$bin" $wanted
 "$bin/elver" --version
 "$bin/elver" upgrade
 [ "$name" = elver ] || "$bin/elver" connectors "$name"
+if [ "$(uname -s)" = Darwin ]; then
+    codesign --verify --strict "$bin"/elver*
+    # With this attribute, macOS would refuse to start them.
+    if xattr "$bin"/elver* | grep com.apple.quarantine; then exit 1; fi
+fi
 "$root/tools/smoke-load.sh" "$bin" "$bin/elver"

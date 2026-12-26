@@ -74,14 +74,42 @@ jobs:
     uses: ./.github/workflows/connectors.yml
     with: { name: "${{ inputs.name }}" }
 
-  build:
+  # The same for every system: a program for one may not use every crate that is listed.
+  licences:
     needs: gate
+    strategy:
+      matrix:
+        name: ${{ fromJSON(needs.gate.outputs.names) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NAME: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Collect third-party licences
+        run: |
+          tools/get-cargo-about.sh "$RUNNER_TEMP/bin"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          mkdir -p target/licences
+          python3 tools/release.py licences "$NAME" "target/licences/$NAME.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licences--${{ matrix.name }}
+          path: target/licences/*.txt
+          if-no-files-found: error
+
+  build:
+    needs: [gate, licences]
     strategy:
       matrix:
         name: ${{ fromJSON(needs.gate.outputs.names) }}
         machine:
           - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: macos-15, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.machine.runner }}
     timeout-minutes: 90
     env:
@@ -94,6 +122,7 @@ jobs:
         with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Build on an old system
+        if: runner.os == 'Linux'
         run: |
           mkdir -p target/release-bin # or the container would make target/ root's
           read -r program project < <(python3 tools/release.py project "$NAME")
@@ -101,13 +130,18 @@ jobs:
             --volume "$PWD:/src" --volume "$(rustc --print sysroot):/rust:ro" --workdir /src \
             "$BUILD_IMAGE" sh tools/build-release.sh target/release-bin "$program" "$project"
       - name: Check the glibc the programs need
+        if: runner.os == 'Linux'
         run: python3 tools/check_glibc.py target/release-bin/*
-      - name: Collect third-party licences
+      - name: Build for old systems
+        if: runner.os == 'macOS'
         run: |
-          tools/get-cargo-about.sh "$RUNNER_TEMP/bin"
-          export PATH="$RUNNER_TEMP/bin:$PATH"
-          mkdir -p target/licences
-          python3 tools/release.py licences "$NAME" "target/licences/$NAME.txt"
+          read -r program project < <(python3 tools/release.py project "$NAME")
+          tools/build-release-macos.sh target/release-bin "$program" "$project"
+      - name: Check what the programs need of macOS
+        if: runner.os == 'macOS'
+        run: python3 tools/check_macos.py target/release-bin/*
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: "licences--${{ matrix.name }}", path: target/licences }
       - run: python3 tools/release.py package "$NAME" "$TARGET" target/release-bin target/licences dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -124,7 +158,7 @@ jobs:
     strategy:
       matrix:
         name: ${{ fromJSON(needs.gate.outputs.names) }}
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     env:
@@ -143,9 +177,12 @@ jobs:
       - run: tools/gather.sh made dist "$NAMES"
       - name: Install it with install.sh and elver, and load
         run: tools/smoke-install.sh "$NAME" dist bin
-      - run: docker/image.sh "$NAME" "dist/$NAME" image
-      - run: docker build --tag "elver:test" image
-      - run: docker/smoke.sh "$NAME" elver:test bin
+      - name: Load with its image
+        if: runner.os == 'Linux'
+        run: |
+          docker/image.sh "$NAME" "dist/$NAME" image
+          docker build --tag "elver:test" image
+          docker/smoke.sh "$NAME" elver:test bin
 
   # The only job that may write. It runs no program that was built or downloaded here.
   release:

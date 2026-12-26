@@ -21,6 +21,9 @@ it, one job for each version):
     ready = ["pg_isready", "-h", "127.0.0.1"]   run inside the container until it succeeds
     environment = { POSTGRES_PASSWORD = "secret" }    optional, for the server
     args = ["-c", "wal_level=logical"]                optional, for the server
+    macos = "tools/postgres-macos.sh"                 optional, a script that starts it on a Mac: it
+                                                      gets the port and `args`. Without it, there
+                                                      are no tests on macOS
 """
 
 import os
@@ -35,7 +38,8 @@ TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # A prefix of our own, so that an entry cannot replace PATH or the like.
 VARIABLE = re.compile(r"^ELVER_TEST_[A-Z0-9_]+$")
 REQUIRED = {"image", "versions", "port", "variable", "url", "ready"}
-OPTIONAL = {"environment", "args"}
+SCRIPT = re.compile(r"^tools/[a-z0-9-]+\.sh$")
+OPTIONAL = {"environment", "args", "macos"}
 
 
 def connector_dirs(root):
@@ -86,6 +90,7 @@ def service_problems(service):
             "a table of one-line texts",
         ),
         "args": (strings, "a list of words"),
+        "macos": (matches(SCRIPT), "a script in tools/"),
     }
     for key, (good, wanted) in checks.items():
         if key in service and not good(service[key]):
