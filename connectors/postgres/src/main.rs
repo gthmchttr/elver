@@ -17,6 +17,7 @@ mod wire;
 
 use elver_sdk::protocol::settings::{Setting, SettingKind};
 use elver_sdk::protocol::Capabilities;
+use elver_sdk::sql::Where;
 use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
 use settings::Settings;
 use std::process::ExitCode;
@@ -37,6 +38,7 @@ impl Connector for Postgres {
     fn capabilities(&self) -> Capabilities {
         let mut source_settings = settings::connection();
         source_settings.extend([
+            Where::setting(),
             Setting::optional(
                 "publication",
                 SettingKind::Text,
@@ -70,6 +72,7 @@ impl Connector for Postgres {
     fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
         Ok(Box::new(source::PostgresSource {
             settings: Settings::new(config.all()?)?,
+            filters: config.each(Where::read)?,
             changes: cdc::Options {
                 publication: config.all()?["publication"].as_str().map(Into::into),
                 keep_dropped_partitions: config

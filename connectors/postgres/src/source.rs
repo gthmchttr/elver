@@ -6,24 +6,30 @@ use crate::decode::{Bad, Fields, Reader, SIGNATURE};
 use crate::raw;
 use crate::settings::Settings;
 use crate::types::{BPCHAR, NUMERIC, TEXT, VARCHAR};
-use crate::wire::{garbled, Connection};
+use crate::wire::{code, garbled, Connection};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::cancel::HookGuard;
 use elver_sdk::protocol::{
-    Bound, ColumnType as T, CursorBounds, CursorValue, Field, OpenSpec, Partition, ReadEnd,
-    ReadMode, ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
+    Bound, ColumnType as T, CursorBounds, CursorValue, Field, Filter, OpenSpec, Partition,
+    ReadEnd, ReadMode, ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
 };
 use elver_sdk::rows;
-use elver_sdk::sql::{condition, literal, quote, Cursor, Table};
-use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source};
+use elver_sdk::sql::{condition, literal, quote, Cursor, Table, Where};
+use elver_sdk::{
+    ByStream, Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source,
+};
 use serde_json::{json, Value};
 use std::sync::{Mutex, MutexGuard};
 
 /// Partitions are not cut finer than this many blocks of 8 kB.
 const BLOCKS: u64 = 4;
+const NOT_CHANGES: &str = "changes cannot be narrowed by `where`, because a row that an update \
+                           moves out of it would stay in the destination; read with a cursor or \
+                           in full, or leave `where` out";
 
 pub struct PostgresSource {
     pub settings: Settings,
+    pub filters: ByStream<Option<Where>>,
     pub changes: cdc::Options,
 }
 
@@ -35,7 +41,20 @@ impl Source for PostgresSource {
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
         let mut db = Connection::open(&self.settings, cancel)?;
         let _guard = db.cut_on(cancel)?;
-        let info = |r: Relation| {
+        let mut relations = catalog::list(&mut db)?;
+        let mut told = vec![];
+        for r in &mut relations {
+            let id = StreamId { namespace: r.table.namespace.clone(), name: r.table.name.clone() };
+            r.filter = self.filters.of(&id)?.clone();
+            told.push(match &r.filter {
+                Some(filter) => {
+                    let filter = filter.told(estimate(&mut db, r))?;
+                    Some(Filter { no_resume: Some(NOT_CHANGES.into()), ..filter })
+                }
+                None => None,
+            });
+        }
+        let info = |(r, filter): (Relation, Option<Filter>)| {
             let field = |c: &Column| Field::new(&c.name, c.read_type(), c.nullable);
             StreamInfo {
                 schema: Schema { fields: r.columns.iter().map(field).collect() },
@@ -43,14 +62,20 @@ impl Source for PostgresSource {
                 primary_key: r.primary_key,
                 est_rows: r.rows,
                 est_bytes: r.bytes,
+                filter,
             }
         };
-        Ok(catalog::list(&mut db)?.into_iter().map(info).collect())
+        Ok(relations.into_iter().zip(told).map(info).collect())
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
         let tables: Vec<Table> = spec.streams.iter().map(|s| (&s.stream).into()).collect();
+        let filters = spec.streams.iter().map(|s| self.filters.of(&s.stream).cloned());
+        let filters = filters.collect::<Result<Vec<_>>>()?;
         if let ReadMode::Resume { position, max_rows } = &spec.mode {
+            if filters.iter().any(Option::is_some) {
+                return Err(Error::config(NOT_CHANGES));
+            }
             let read = (&self.settings, &self.changes, &tables[..], cancel);
             return match position {
                 None => cdc::first_copy(read),
@@ -59,7 +84,13 @@ impl Source for PostgresSource {
         }
         let mut db = Connection::open(&self.settings, cancel)?;
         let _guard = db.cut_on(cancel)?;
-        let (snapshot, relations) = snapshot(&mut db, &tables, None)?;
+        let (snapshot, mut relations) = snapshot(&mut db, &tables, None)?;
+        for (relation, filter) in relations.iter_mut().zip(filters) {
+            relation.filter = filter;
+            if relation.filter.is_some() {
+                check(&mut db, relation)?;
+            }
+        }
         let mut bounds = vec![];
         for (stream, relation) in spec.streams.iter().zip(&relations) {
             let cursor = stream.cursor.as_ref();
@@ -72,6 +103,51 @@ impl Source for PostgresSource {
     fn acknowledge(&self, position: &Value, cancel: &Cancel) -> Result<()> {
         cdc::acknowledge(&self.settings, position, cancel)
     }
+}
+
+/// Names inside values, such as those of tables, are always complete without a path. A view may
+/// call functions that need it.
+fn set_path(db: &mut Connection, relation: &Relation) -> Result<()> {
+    let path = if matches!(relation.kind, 'r' | 'p' | 'm') { "''" } else { "DEFAULT" };
+    db.batch(&format!("SET LOCAL search_path TO {path}"))
+}
+
+/// Is the filter a condition for the rows, with names as the lanes find them?
+fn check(db: &mut Connection, relation: &Relation) -> Result<()> {
+    let Some(filter) = &relation.filter else { return Ok(()) };
+    set_path(db, relation)?;
+    let explained = |sql: &str| db.query(&format!("EXPLAIN {sql}"), &[]).map(drop);
+    filter.check(&relation.table.sql(), explained).map_err(|e| {
+        let missing = ["42883", "42704", "42P01"].iter().any(|c| code(&e) == *c);
+        match missing && relation.kind != 'v' {
+            true => Error::config(format!(
+                "{}. Outside of pg_catalog, functions, types and tables need their schema, as in \
+                 public.name",
+                e.message
+            )),
+            false => e,
+        }
+    })
+}
+
+/// Checks the filter, and has the server guess how much it leaves.
+fn estimate(db: &mut Connection, relation: &mut Relation) -> Result<()> {
+    db.batch("BEGIN READ ONLY")?;
+    let checked = check(db, relation).and_then(|()| {
+        let (table, rows) = (relation.table.sql(), relation.narrowed("true"));
+        let sql = format!("EXPLAIN (FORMAT JSON) SELECT FROM {table} WHERE {rows}");
+        let plan = db.query(&sql, &[])?.into_iter().flatten().flatten().next();
+        let plan: Value = plan.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
+        let left = plan[0]["Plan"]["Plan Rows"].as_f64();
+        if let (Some(left), Some(all)) = (left, relation.rows) {
+            let left = left.min(all as f64);
+            relation.bytes = relation.bytes.map(|b| (b as f64 * left / (all as f64).max(1.0)) as u64);
+            relation.rows = Some(left as u64);
+        }
+        Ok(())
+    });
+    db.batch("ROLLBACK")?;
+    checked
 }
 
 /// Starts a transaction that sees one moment, on this connection and on every other that takes
@@ -156,10 +232,14 @@ fn cursor_bounds(db: &mut Connection, relation: &Relation, cursor: &str) -> Resu
     };
     // Both answers come straight from an index if there is one.
     let sql = format!(
-        "SELECT (SELECT {shown} FROM (SELECT {c} AS v FROM {table} WHERE {c} IS NOT NULL \
+        "SELECT (SELECT {shown} FROM (SELECT {c} AS v FROM {table} WHERE {} \
          ORDER BY {c} DESC LIMIT 1) AS newest), {}::text",
+        relation.narrowed(&format!("{c} IS NOT NULL")),
         match column.nullable {
-            true => format!("EXISTS (SELECT FROM {table} WHERE {c} IS NULL)"),
+            true => {
+                let rows = relation.narrowed(&format!("{c} IS NULL"));
+                format!("EXISTS (SELECT FROM {table} WHERE {rows})")
+            }
             false => "false".into(),
         }
     );
@@ -311,7 +391,8 @@ impl View {
         let (selected, table) = (selected.join(", "), relation.table.sql());
         let ranges = ranges(&mut *self.db()?, relation, spec.target_partitions)?;
         let partition = |(index, range): (usize, String)| {
-            let sql = format!("SELECT {selected} FROM {table} WHERE {range}{window}");
+            let rows = relation.narrowed(&format!("{range}{window}"));
+            let sql = format!("SELECT {selected} FROM {table} WHERE {rows}");
             Partition { index: index as u32, descriptor: json!({ "sql": sql }) }
         };
         Ok(ranges.into_iter().enumerate().map(partition).collect())
@@ -398,11 +479,7 @@ impl View {
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT {}",
             literal(&self.snapshot)
         ))?;
-        // Names inside values, such as those of tables, are then always complete. A view may call
-        // functions that need the path.
-        if matches!(relation.kind, 'r' | 'p' | 'm') {
-            db.batch("SET LOCAL search_path = ''")?;
-        }
+        set_path(&mut db, relation)?;
         Ok((db, guard))
     }
 }

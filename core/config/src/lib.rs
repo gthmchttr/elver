@@ -70,6 +70,12 @@ impl std::fmt::Debug for Own {
 }
 
 impl Pipeline {
+    /// Whether any stream may have a condition for its rows, which only the source can check.
+    pub fn filters(&self) -> bool {
+        let settings = self.streams.iter().map(|s| &s.own.from).chain([&self.source.settings]);
+        settings.into_iter().any(|s| s.get("where").is_some_and(|w| !w.is_null()))
+    }
+
     /// The connector for this role.
     pub fn end(&self, role: Role) -> &Endpoint {
         match role {

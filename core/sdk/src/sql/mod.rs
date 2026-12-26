@@ -1,5 +1,6 @@
-//! What SQL connectors share. Sources have [`Cursor`], [`condition`] and [`not_own`]. Sinks share
-//! receipts, staging, and what happens inside the one transaction that makes a load visible.
+//! What SQL connectors share. Sources have [`Where`], [`Cursor`], [`condition`] and [`not_own`].
+//! Sinks share receipts, staging, and what happens inside the one transaction that makes a load
+//! visible.
 //!
 //! A connector implements [`Dialect`] for one connection to its database and returns
 //! [`SqlTarget::open`] from [`Sink::lock`](crate::Sink::lock). Only the SQL differences and the
@@ -29,11 +30,13 @@
 
 mod apply;
 mod dialect;
+mod filter;
 mod target;
 mod window;
 
 pub use apply::{Apply, Assign};
 pub use dialect::{Dialect, Stage};
+pub use filter::Where;
 pub use target::{swap, SqlTarget};
 pub use window::{condition, Cursor};
 

@@ -13,6 +13,9 @@ pub struct Saved {
     pipeline: String,
     connector: String,
     stream: StreamId,
+    /// The condition for the rows that were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filter: Option<String>,
     pub reached: Reached,
 }
 
@@ -55,7 +58,8 @@ const FORMAT: u32 = 1;
 impl Saved {
     pub fn new(pipeline: &str, connector: &str, stream: &StreamPlan, reached: Reached) -> Self {
         let (pipeline, connector) = (pipeline.into(), connector.into());
-        Self { elver: FORMAT, pipeline, connector, stream: stream.source.clone(), reached }
+        let (stream, filter) = (stream.source.clone(), stream.filter.clone());
+        Self { elver: FORMAT, pipeline, connector, stream, filter, reached }
     }
 }
 
@@ -88,6 +92,21 @@ pub fn unfinished(
         rows,
         rejected,
     })
+}
+
+/// The filter of the last load of this stream into its target, if that was another one.
+pub fn last_filter(
+    pipeline: &str,
+    connector: &str,
+    stream: &StreamPlan,
+    target: &TargetStatus,
+) -> Option<Option<String>> {
+    let last = target.last_commit.as_ref().filter(|_| target.schema.is_some());
+    if !same_stream(pipeline, connector, stream, last) {
+        return None;
+    }
+    let saved: Saved = serde_json::from_value(last?.state.clone()).ok()?;
+    (saved.filter != stream.filter).then_some(saved.filter)
 }
 
 /// Did the pipeline `name` load this very stream into the target that `last` belongs to? Then it is
@@ -136,6 +155,7 @@ pub fn start(
         return fresh("the target does not exist yet");
     }
     let mut renamed = former.map(String::from);
+    let mut refiltered = false;
     let mismatch = match &target.last_commit {
         None if loaded_before => {
             "Elver loaded it before, but its record of that is gone from the destination".into()
@@ -162,6 +182,13 @@ pub fn start(
             }
             Ok(s) if s.connector != connector || s.stream != stream.source => {
                 format!("it was last loaded from {} {:?}", s.connector, label(&s.stream))
+            }
+            Ok(s) if s.filter != stream.filter => {
+                refiltered = true;
+                match s.filter {
+                    Some(filter) => format!("it was last loaded with `where` {filter:?}"),
+                    None => "it was last loaded without `where`".into(),
+                }
             }
             Ok(s) => match (&s.reached, &stream.read) {
                 (Reached::Cursor { column: a, .. }, Read::Cursor { column: b }) if a == b => {
@@ -190,6 +217,15 @@ pub fn start(
         hint + if append { other } else { "" }
     });
     let hint = hint.unwrap_or_default();
+    let hint = match (refiltered, append) {
+        (false, _) => hint,
+        (true, true) => ". Set `where` back to what it was, or drop the target to load it again \
+                         from the beginning"
+            .into(),
+        (true, false) => ". Rows loaded before stay, also those that `where` leaves out now; drop \
+                          the target if they should go"
+            .into(),
+    };
     if append {
         return Err(Error::config(format!(
             "cannot tell which rows the target already holds: {mismatch}. Appending could \
@@ -221,6 +257,8 @@ mod tests {
             schema: Schema::default(),
             alter: None,
             choices: vec![],
+            filter: None,
+            last_filter: None,
         }
     }
     fn target(state: Option<Value>) -> TargetStatus {
@@ -251,6 +289,7 @@ mod tests {
             ("pipeline", json(&Saved { pipeline: "q".into(), ..good.clone() }), false),
             ("connector", json(&Saved { connector: "csv".into(), ..good.clone() }), false),
             ("stream", json(&Saved { stream: other, ..good.clone() }), false),
+            ("filter", json(&Saved { filter: Some("a > 1".into()), ..good.clone() }), false),
             ("read", json(&Saved { reached: Reached::Full, ..good.clone() }), false),
         ] {
             let target = target(state);
@@ -270,6 +309,21 @@ mod tests {
         let own = start("p", "pg", &append, &target(json(&good)), true, Some("q")).unwrap();
         assert_eq!(own.reached, Some(reached));
         assert_eq!((yaml("orders-2"), yaml("no")), ("orders-2".into(), "\"no\"".into()));
+
+        // Another filter leaves out other rows, which would never come.
+        let filtered = StreamPlan { filter: Some("a > 1".into()), ..append.clone() };
+        let last = |s: &StreamPlan, t: &TargetStatus| last_filter("p", "pg", s, t);
+        let before = target(json(&good));
+        let e = start("p", "pg", &filtered, &before, true, None).unwrap_err().message;
+        assert!(e.contains("without `where`") && e.contains("drop the target"), "{e}");
+        assert_eq!((last(&filtered, &before), last(&append, &before)), (Some(None), None));
+        let same = target(json(&Saved::new("p", "pg", &filtered, reached.clone())));
+        assert!(start("p", "pg", &filtered, &same, true, None).unwrap().reached.is_some());
+        assert_eq!((last(&filtered, &same), last(&append, &same)), (None, Some(filtered.filter)));
+        let again = start("p", "pg", &merge, &same, true, None).unwrap();
+        assert!(again.reached.is_none(), "{again:?}");
+        assert!(again.why.contains("last loaded with `where` \"a > 1\""), "{again:?}");
+        assert_eq!(last(&append, &TargetStatus { schema: None, ..same }), None);
 
         let changed = stream(cursor("at"), WriteMode::Append);
         assert!(start("p", "pg", &changed, &target(json(&good)), false, None).is_err());

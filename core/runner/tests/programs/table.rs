@@ -206,6 +206,7 @@ impl Source for Dir {
             primary_key: t.key(),
             est_rows: Some(t.rows.len() as u64),
             est_bytes: None,
+            filter: None,
         };
         Ok(tables.into_iter().map(info).collect())
     }

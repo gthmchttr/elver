@@ -15,7 +15,7 @@ mod store;
 
 pub use failure::{Changed, Failure};
 pub use lanes::LaneDir;
-pub use plan::{Choice, Plan, StreamPlan, Unit, ALL};
+pub use plan::{wrong_filters, Choice, Plan, StreamPlan, Unit, ALL};
 pub use process::{Cancel, Connector, Patience};
 pub use store::{CommitRecord, RunRecord, Store, StreamRecord};
 
@@ -351,6 +351,10 @@ fn look_at_targets(
         load::alter(&s.schema, target, s.write).map_err(|e| load::of_target(unit, s, e))
     });
     let alters = alters.collect::<Result<Vec<_>>>()?;
+    for (s, target) in unit.streams.iter_mut().zip(&targets) {
+        let connector = &pipeline.source.connector;
+        s.last_filter = memory::last_filter(&pipeline.name, connector, s, target);
+    }
     for ((s, start), alter) in unit.streams.iter_mut().zip(&mut starts).zip(alters) {
         if part.is_some() {
             start.why = load::CONTINUED.into();
@@ -360,6 +364,13 @@ fn look_at_targets(
         } else {
             "from the beginning"
         };
+        if let Some(last) = &s.last_filter {
+            let last = last.as_ref().map_or("read all rows".into(), |f| format!("had {f:?}"));
+            match s.choices.iter_mut().find(|c| c.what == "where") {
+                Some(c) => c.why += &format!(". The last load {last}"),
+                None => s.choices.push(choice("where", "none", &format!("the last load {last}"))),
+            }
+        }
         s.choices.push(choice("start", from, &start.why));
         if !alter.is_empty() {
             pair.sink.capabilities().require(Feature::Alter).map_err(|e| pair.sink.blame(e))?;

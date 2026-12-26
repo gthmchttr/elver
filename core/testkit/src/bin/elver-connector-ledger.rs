@@ -234,6 +234,7 @@ impl Source for Config {
             primary_key: def.key,
             est_rows: None,
             est_bytes: None,
+            filter: None,
         };
         Ok(log.tables.into_iter().map(info).collect())
     }

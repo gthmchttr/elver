@@ -11,10 +11,11 @@ use elver_sdk::protocol::{
 };
 use elver_sdk::reject::json_object;
 use elver_sdk::rows::{is_json, Column as Builder};
-use elver_sdk::sql::{condition, not_own, quote, Cursor};
+use elver_sdk::sql::{condition, not_own, quote, Cursor, Where};
 use elver_sdk::{
     ByStream, Cancel, Config, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source,
 };
+use rusqlite::config::DbConfig;
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -30,6 +31,7 @@ const EXACT: i64 = 1 << 53;
 pub struct SqliteSource {
     settings: Settings,
     types: ByStream<Types>,
+    filters: ByStream<Option<Where>>,
     readers: u32,
 }
 
@@ -47,6 +49,7 @@ struct Relation {
     key: Vec<String>,
     /// A name for the row id that no column has taken. Views and `WITHOUT ROWID` tables have none.
     rowid: Option<&'static str>,
+    filter: Option<Where>,
 }
 
 struct Column {
@@ -60,7 +63,8 @@ struct Column {
 impl SqliteSource {
     pub fn new(config: &Config, readers: u32) -> Result<Self> {
         let settings = Settings::new(config.all()?)?;
-        Ok(Self { settings, types: config.each(Self::types)?, readers })
+        let (types, filters) = (config.each(Self::types)?, config.each(Where::read)?);
+        Ok(Self { settings, types, filters, readers })
     }
 
     fn types(config: &Value) -> Result<Types> {
@@ -226,7 +230,9 @@ impl SqliteSource {
 
         let taken = |n: &str| columns.iter().any(|c| c.name.eq_ignore_ascii_case(n));
         let rowid = ["rowid", "_rowid_", "oid"].into_iter().find(|n| !taken(n));
-        Ok(Relation { name: name.clone(), columns, key, rowid: rowid.filter(|_| has_rowid) })
+        let (name, rowid) = (name.clone(), rowid.filter(|_| has_rowid));
+        let filter = self.filters.of(&id(&name))?.clone();
+        Ok(Relation { name, columns, key, rowid, filter })
     }
 }
 
@@ -263,7 +269,28 @@ pub fn sniff(connection: &Connection, table: &str, columns: &[&str]) -> Result<V
     Ok(types)
 }
 
+/// Is this a condition for the rows of the table?
+fn check(connection: &Connection, table: &str, filter: &Where) -> Result<()> {
+    // Otherwise a wrong name in double quotes is a text, and then no row may fit.
+    let quoted = DbConfig::SQLITE_DBCONFIG_DQS_DML;
+    connection.set_db_config(quoted, false).map_err(db::failed)?;
+    let checked = filter.check(&quote(table), |sql| {
+        let statement = connection.prepare(sql).map_err(db::failed)?;
+        match statement.parameter_count() {
+            0 => Ok(()),
+            _ => Err(Error::config("it has parameters, which nothing gives a value")),
+        }
+    });
+    connection.set_db_config(quoted, true).map_err(db::failed)?;
+    checked
+}
+
 impl Relation {
+    /// `condition`, for the rows that are read at all.
+    fn narrowed(&self, condition: &str) -> String {
+        Where::and(self.filter.as_ref(), condition)
+    }
+
     fn column(&self, name: &str) -> Result<&Column> {
         let exact = self.columns.iter().find(|c| c.name == name);
         exact.ok_or_else(|| {
@@ -317,7 +344,10 @@ impl Source for SqliteSource {
                     !known || who.is_some_and(|w| w.name != name)
                 });
             }
-            let est_rows = relation.rowid.and_then(|rowid| {
+            let filter = relation.filter.as_ref();
+            let filter = filter.map(|f| f.told(check(&connection, &name, f))).transpose()?;
+            // How many a filter leaves only reading them would tell.
+            let est_rows = relation.rowid.filter(|_| filter.is_none()).and_then(|rowid| {
                 let sql = format!("SELECT max({rowid}) FROM {}", quote(&name));
                 let max = db::query(&connection, &sql, &[]).ok()?.pop()?.pop()?;
                 Some(max.map_or(0, |m| m.parse::<i64>().unwrap_or(0).max(0) as u64))
@@ -328,6 +358,7 @@ impl Source for SqliteSource {
                 primary_key: relation.key,
                 est_rows,
                 est_bytes: None,
+                filter,
             });
         }
         if let Some((_, column)) = unused.first() {
@@ -354,6 +385,9 @@ impl Source for SqliteSource {
                 )));
             }
             let relation = self.describe(&guard, &id.name).map_err(|e| self.settings.context(e))?;
+            if let Some(filter) = &relation.filter {
+                check(&guard, &relation.name, filter)?;
+            }
             bounds.push(match &stream.cursor {
                 Some(cursor) => Some(cursor_bounds(&guard, &relation, cursor)?),
                 None => None,
@@ -387,18 +421,16 @@ fn one(connection: &Connection, sql: &str) -> Result<Sql> {
     })
 }
 
-fn count(connection: &Connection, table: &str, condition: &str) -> Result<i64> {
-    let sql = format!("SELECT count(*) FROM {} WHERE {condition}", quote(table));
+fn count(connection: &Connection, relation: &Relation, condition: &str) -> Result<i64> {
+    let rows = relation.narrowed(condition);
+    let sql = format!("SELECT count(*) FROM {} WHERE {rows}", quote(&relation.name));
     connection.query_row(&sql, [], |r| r.get(0)).map_err(db::failed)
 }
 
 /// Whether any decimal in the column is stored as text, which decides how they are compared.
-fn stored_as_text(connection: &Connection, table: &str, column: &str) -> Result<bool> {
-    let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM {} WHERE typeof({}) = 'text')",
-        quote(table),
-        quote(column)
-    );
+fn stored_as_text(connection: &Connection, relation: &Relation, column: &str) -> Result<bool> {
+    let rows = relation.narrowed(&format!("typeof({}) = 'text'", quote(column)));
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM {} WHERE {rows})", quote(&relation.name));
     connection.query_row(&sql, [], |r| r.get(0)).map_err(db::failed)
 }
 
@@ -413,11 +445,14 @@ fn cursor_bounds(
 ) -> Result<CursorBounds> {
     let column = relation.column(cursor)?;
     let kind = cursor_kind(column)?;
-    let (table, c) = (&relation.name, quote(&column.name));
+    let c = quote(&column.name);
+    let from = match &relation.filter {
+        Some(filter) => format!("FROM {} WHERE {}", quote(&relation.name), filter.sql()),
+        None => format!("FROM {}", quote(&relation.name)),
+    };
     let kinds = format!(
         "SELECT count(*) - count({c}), sum(typeof({c}) = 'integer'), sum(typeof({c}) = 'real'), \
-         sum(typeof({c}) = 'text'), sum(typeof({c}) = 'blob') FROM {}",
-        quote(table)
+         sum(typeof({c}) = 'text'), sum(typeof({c}) = 'blob') {from}"
     );
     let found: [i64; 5] = connection
         .query_row(&kinds, [], |r| {
@@ -441,16 +476,15 @@ fn cursor_bounds(
     if mixed {
         return wrong("values of the wrong kind");
     }
-    let from = format!("FROM {}", quote(table));
     let max = match kind {
         Cursor::Decimal if texts > 0 => {
-            if count(connection, table, &format!("NOT elver_is_decimal({c})"))? > 0 {
+            if count(connection, relation, &format!("NOT elver_is_decimal({c})"))? > 0 {
                 return wrong("text that is not a number");
             }
             format!("SELECT max({}) {from}", decimal_as_text(&column.name))
         }
         Cursor::Date => {
-            if count(connection, table, &format!("NOT elver_is_date({c})"))? > 0 {
+            if count(connection, relation, &format!("NOT elver_is_date({c})"))? > 0 {
                 return wrong("text that is not a date");
             }
             format!("SELECT max({c}) {from}")
@@ -545,7 +579,7 @@ fn inside(
     let column = relation.column(&window.cursor)?;
     let kind = cursor_kind(column)?;
     let c = quote(&column.name);
-    let text = kind == Cursor::Decimal && stored_as_text(connection, &relation.name, &column.name)?;
+    let text = kind == Cursor::Decimal && stored_as_text(connection, relation, &column.name)?;
     let compared = match kind {
         Cursor::Decimal if text => decimal_as_text(&column.name),
         Cursor::Timestamp { .. } => format!("elver_micros({c}, {})", column.form.code()),
@@ -688,10 +722,11 @@ impl Snapshot for View {
         let select = format!("SELECT {} FROM {}", selected.join(", "), quote(&relation.name));
         let ranges = self.ranges(guard, relation, spec.target_partitions)?;
         let partition = |(index, (range, mut params)): (usize, (String, Vec<Value>))| {
-            let sql = match &window {
-                Some(window) => format!("{select} WHERE {range} AND {window}"),
-                None => format!("{select} WHERE {range}"),
+            let rows = match &window {
+                Some(window) => relation.narrowed(&format!("{range} AND {window}")),
+                None => relation.narrowed(&range),
             };
+            let sql = format!("{select} WHERE {rows}");
             params.extend(bound.clone());
             let types: Vec<_> = columns.iter().map(|c| json!(c.form.code())).collect();
             let descriptor = json!({ "sql": sql, "params": params, "forms": types });

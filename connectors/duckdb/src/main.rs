@@ -6,6 +6,7 @@ mod source;
 mod types;
 
 use elver_sdk::protocol::{settings::Setting, settings::SettingKind, Capabilities, Feature};
+use elver_sdk::sql::Where;
 use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
 use std::process::ExitCode;
 
@@ -38,8 +39,10 @@ impl Connector for DuckDb {
                     .shared(),
             ]
         };
+        let mut source_settings = settings();
+        source_settings.push(Where::setting());
         let capabilities = Capabilities {
-            source_settings: settings(),
+            source_settings,
             sink_settings: settings(),
             ..Capabilities::default()
         };
@@ -49,7 +52,10 @@ impl Connector for DuckDb {
         )
     }
     fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
-        Ok(Box::new(source::DuckDbSource(db::Settings::new(config.all()?)?)))
+        Ok(Box::new(source::DuckDbSource {
+            settings: db::Settings::new(config.all()?)?,
+            filters: config.each(Where::read)?,
+        }))
     }
     fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
         Ok(Box::new(sink::DuckDbSink(db::Settings::new(config.all()?)?)))

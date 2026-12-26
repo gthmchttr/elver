@@ -274,8 +274,22 @@ pub struct StreamInfo {
     pub id: StreamId,
     pub schema: Schema,
     pub primary_key: Vec<String>,
+    /// Of the rows that `filter` leaves, like `est_bytes`.
     pub est_rows: Option<u64>,
     pub est_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Filter>,
+}
+
+/// The settings of a stream say that only some of its rows are read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filter {
+    /// As the user wrote it.
+    pub condition: String,
+    /// Why the source cannot use it for this stream.
+    pub refused: Option<String>,
+    /// Why it cannot be used with [`ReadMode::Resume`].
+    pub no_resume: Option<String>,
 }
 
 /// Cursor positions are exact; floats are not valid cursors.

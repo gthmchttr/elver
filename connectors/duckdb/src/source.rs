@@ -18,8 +18,10 @@ use elver_sdk::protocol::{
 };
 use elver_sdk::reject::{json_object, json_value};
 use elver_sdk::rows::is_json;
-use elver_sdk::sql::{condition, literal, not_own, quote, Cursor, Table};
-use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source};
+use elver_sdk::sql::{condition, literal, not_own, quote, Cursor, Table, Where};
+use elver_sdk::{
+    ByStream, Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -29,13 +31,17 @@ const BATCH_BYTES: usize = 16 << 20;
 /// DuckDB works in vectors of this many rows; partitions are not cut finer.
 const VECTOR: u64 = 2048;
 
-pub struct DuckDbSource(pub Settings);
+pub struct DuckDbSource {
+    pub settings: Settings,
+    pub filters: ByStream<Option<Where>>,
+}
 
 /// A table or view as it is in the file.
 struct Relation {
     table: Table,
     columns: Vec<Column>,
     view: bool,
+    filter: Option<Where>,
 }
 
 struct Column {
@@ -61,11 +67,11 @@ impl Column {
 
 impl Source for DuckDbSource {
     fn check(&self, _cancel: &Cancel) -> Result<()> {
-        Db::open(&self.0, false, &[]).map(drop)
+        Db::open(&self.settings, false, &[]).map(drop)
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
-        let db = Db::open(&self.0, false, &[])?;
+        let db = Db::open(&self.settings, false, &[])?;
         let connection = db.connect()?;
         let interrupt = connection.interrupt_handle();
         let _guard = cancel.on_cancel(move || interrupt.interrupt());
@@ -87,12 +93,17 @@ impl Source for DuckDbSource {
             };
             let schema = Schema { fields: relation.columns.iter().map(field).collect() };
             let primary_key = keys(&db, &connection, &table, "= 'PRIMARY KEY'")?;
+            let id = StreamId { namespace: table.namespace.clone(), name: table.name.clone() };
+            let filter = self.filters.of(&id)?.as_ref();
+            let filter = filter.map(|f| f.told(check(&connection, &table, f))).transpose()?;
             found.push(StreamInfo {
-                id: StreamId { namespace: table.namespace, name: table.name },
+                id,
                 schema,
                 primary_key: primary_key.into_iter().next().unwrap_or_default(),
-                est_rows: rows,
+                // How many a filter leaves only reading them would tell.
+                est_rows: rows.filter(|_| filter.is_none()),
                 est_bytes: None,
+                filter,
             });
         }
         Ok(found)
@@ -104,14 +115,18 @@ impl Source for DuckDbSource {
         }
         let schemas: Vec<_> =
             spec.streams.iter().filter_map(|s| s.stream.namespace.as_deref()).collect();
-        let db = Db::open(&self.0, false, &schemas)?;
+        let db = Db::open(&self.settings, false, &schemas)?;
         let connection = db.connect()?;
         let interrupt = connection.interrupt_handle();
         let _guard = cancel.on_cancel(move || interrupt.interrupt());
         let mut relations = vec![];
         let mut bounds = vec![];
         for stream in &spec.streams {
-            let relation = describe(&db, &connection, &(&stream.stream).into())?;
+            let mut relation = describe(&db, &connection, &(&stream.stream).into())?;
+            relation.filter = self.filters.of(&stream.stream)?.clone();
+            if let Some(filter) = &relation.filter {
+                check(&connection, &relation.table, filter)?;
+            }
             bounds.push(match &stream.cursor {
                 Some(cursor) => Some(cursor_bounds(&db, &connection, &relation, cursor)?),
                 None => None,
@@ -176,7 +191,37 @@ fn describe(db: &Db, connection: &Connection, table: &Table) -> Result<Relation>
         Column { name, duck, nullable, read }
     };
     let columns = db::query(connection, columns, &params)?.into_iter().map(column).collect();
-    Ok(Relation { table: table.clone(), columns, view })
+    Ok(Relation { table: table.clone(), columns, view, filter: None })
+}
+
+/// Is this a condition for the rows of the table?
+fn check(connection: &Connection, table: &Table, filter: &Where) -> Result<()> {
+    filter.check(&table.sql(), |sql| {
+        // Preparing several statements would run all but the last, so DuckDB only parses it first.
+        let parse = "SELECT s ->> 'error_message', json_array_length(s, 'statements') \
+                     FROM (SELECT json_serialize_sql($1::VARCHAR) AS s)";
+        let parsed = db::query(connection, parse, &[sql])?.pop().unwrap_or_default();
+        match &parsed[..] {
+            [Some(why), _] => return Err(Error::config(why.clone())),
+            [None, Some(n)] if n == "1" => {}
+            _ => return Err(Error::config("it is more than one condition")),
+        }
+        let statement = connection.prepare(sql).map_err(db::failed)?;
+        match statement.parameter_count() {
+            0 => Ok(()),
+            _ => Err(Error::config("it has parameters, which nothing gives a value")),
+        }
+    })?;
+    // DuckDB would turn any other value into true or false, or fail once it reads the rows.
+    let describe = format!("DESCRIBE SELECT {} FROM {}", filter.sql(), table.sql());
+    let types = db::query(connection, &describe, &[])?.into_iter().map(|mut c| c.swap_remove(1));
+    match types.flatten().find(|ty| ty != "BOOLEAN") {
+        None => Ok(()),
+        Some(ty) => Err(Error::config(format!(
+            "`where` cannot be used for {}: it must be true or false, but gives {ty}",
+            table.sql()
+        ))),
+    }
 }
 
 /// The columns of each constraint of a kind.
@@ -200,6 +245,11 @@ fn keys(db: &Db, connection: &Connection, table: &Table, kind: &str) -> Result<V
 }
 
 impl Relation {
+    /// `condition`, for the rows that are read at all.
+    fn narrowed(&self, condition: &str) -> String {
+        Where::and(self.filter.as_ref(), condition)
+    }
+
     fn column(&self, name: &str) -> Result<&Column> {
         let found = self.columns.iter().find(|c| c.name == name);
         found.ok_or_else(|| {
@@ -244,8 +294,9 @@ fn cursor_bounds(
     };
     let sql = format!(
         "SELECT CAST({max} AS VARCHAR), CAST(count(*) - count({c}) AS VARCHAR), \
-         CAST({infinite} AS VARCHAR) FROM {}",
-        relation.table.sql()
+         CAST({infinite} AS VARCHAR) FROM {} WHERE {}",
+        relation.table.sql(),
+        relation.narrowed("true")
     );
     let row = db::query(connection, &sql, &[])?.into_iter().next().unwrap_or_default();
     let [max, nulls, infinite] =
@@ -364,15 +415,15 @@ impl Snapshot for View {
         }
         let window = spec.window.as_ref().map(|w| inside(relation, w)).transpose()?;
         let select = format!("SELECT {} FROM {}", selected.join(", "), relation.table.sql());
-        let filter = window.as_deref().unwrap_or("true");
+        let filter = relation.narrowed(window.as_deref().unwrap_or("true"));
         let partition = |(index, range): (usize, String)| {
-            let sql = match &window {
-                Some(window) => format!("{select} WHERE {range} AND {window}"),
-                None => format!("{select} WHERE {range}"),
+            let sql = match (&window, &relation.filter) {
+                (None, None) => format!("{select} WHERE {range}"),
+                _ => format!("{select} WHERE {range} AND {filter}"),
             };
             Partition { index: index as u32, descriptor: json!({ "sql": sql }) }
         };
-        let ranges = self.ranges(relation, filter, spec.target_partitions)?;
+        let ranges = self.ranges(relation, &filter, spec.target_partitions)?;
         let primary = {
             let db = self.db.lock().map_err(|_| Error::fatal("a read failed badly"))?;
             keys(&db, &db.connect()?, &relation.table, "= 'PRIMARY KEY'")?

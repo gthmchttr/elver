@@ -63,6 +63,10 @@ pub struct StreamPlan {
     /// What an existing target needs first. `None` if the target could not be looked at.
     pub alter: Option<Vec<SchemaChange>>,
     pub choices: Vec<Choice>,
+    /// The condition for the rows that are read.
+    pub filter: Option<String>,
+    /// What it was at the last load, if that was another one.
+    pub last_filter: Option<Option<String>>,
 }
 
 /// One decision, as `elver plan` shows it.
@@ -189,6 +193,16 @@ pub(crate) fn plan(
         .flatten()
         .fold(pipeline.options.parallelism.unwrap_or_else(cpus), u32::min);
     Ok(Plan { pipeline: pipeline.name.clone(), lanes: lanes.max(1), units: out })
+}
+
+/// What is wrong with the filters of the streams that a pipeline loads.
+pub fn wrong_filters(pipeline: &Pipeline, found: &[StreamInfo]) -> Vec<Failure> {
+    let streams = expand(&pipeline.streams, found, &mut vec![]);
+    let wrong = streams.iter().filter_map(|(s, info)| {
+        let why = info.filter.as_ref()?.refused.clone()?;
+        Some(Failure::early(Some(&label(&s.target)), Error::config(why)))
+    });
+    wrong.collect()
 }
 
 /// A name without a namespace means the only stream of that name, wherever it is. The target keeps
@@ -347,6 +361,18 @@ impl Planner<'_> {
 
         let (write, why) = self.write(s, &read, &key)?;
         choices.push(choice("write", describe_write(write), &why));
+        if let Some(filter) = &info.filter {
+            let why = filter.refused.as_ref();
+            if let Some(why) = why.or(filter.no_resume.as_ref().filter(|_| read == Read::Resume)) {
+                return Err(Error::config(why.clone()));
+            }
+            let why = match write {
+                WriteMode::Replace => "",
+                _ => "; one that is loaded stays, even if this is no longer true for it",
+            };
+            let why = format!("only rows for which this is true are read{why}");
+            choices.push(choice("where", &filter.condition, &why));
+        }
         self.sink.can(feature(write))?;
         if write == WriteMode::Merge && key.is_empty() {
             let why = if info.primary_key.is_empty() {
@@ -408,6 +434,8 @@ impl Planner<'_> {
             schema,
             alter: None,
             choices,
+            filter: info.filter.as_ref().map(|f| f.condition.clone()),
+            last_filter: None,
         })
     }
 
@@ -718,6 +746,7 @@ mod tests {
             primary_key: key.iter().map(|k| k.to_string()).collect(),
             est_rows: None,
             est_bytes: Some(1),
+            filter: None,
         }
     }
     fn go(

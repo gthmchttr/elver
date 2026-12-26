@@ -9,8 +9,8 @@ use crate::{
     failure_json, label, print_json, shell_word, type_name, Outcome, CANCELLED, FAILED, REFUSED,
 };
 use elver_config::{Limit, Pipeline, Read};
-use elver_protocol::{Error, ErrorClass, Request, Role, SchemaChange};
-use elver_runner::{Cancel, Choice, Event, Failure, Plan, Runner, StreamPlan, ALL};
+use elver_protocol::{Error, ErrorClass, Request, Response, Role, SchemaChange};
+use elver_runner::{wrong_filters, Cancel, Choice, Event, Failure, Plan, Runner, StreamPlan, ALL};
 use serde_json::{json, Value};
 use std::fmt::Write;
 use std::path::Path;
@@ -31,6 +31,9 @@ pub fn check(
         let role = ends[i].0;
         let connector = Connector::configured(connectors, pipeline, role, cancel)?;
         connector.call(Request::Check)?;
+        if role == Role::Source && pipeline.filters() {
+            check_filters(pipeline, &connector)?;
+        }
         Ok::<_, Error>(connector)
     };
     let waiting = ui.waiting(connecting(pipeline));
@@ -129,6 +132,21 @@ pub fn check(
         ui.print(&out)
     };
     Ok(if code == 0 { Outcome::said(printed) } else { Outcome(code) })
+}
+
+/// Only the database can tell whether a condition is right, and only for the streams it has.
+fn check_filters(pipeline: &Pipeline, source: &Connector) -> elver_protocol::Result<()> {
+    let found = match source.call(Request::Discover)? {
+        Response::Streams { streams } => streams,
+        other => return source.unexpected(&other),
+    };
+    let wrong = wrong_filters(pipeline, &found).into_iter();
+    let wrong: Vec<_> =
+        wrong.map(|f| format!("{}: {}", f.stream.unwrap_or_default(), f.what)).collect();
+    match wrong.is_empty() {
+        true => Ok(()),
+        false => Err(Error::config(wrong.join("\n"))),
+    }
 }
 
 pub fn connecting(pipeline: &Pipeline) -> String {
@@ -272,6 +290,8 @@ fn plan_json(pipeline: &Pipeline, plan: &Plan) -> Value {
             "source": label(&s.source), "target": label(&s.target), "read": read,
             "write": s.write, "key": s.key, "columns": s.schema.fields,
             "max_rejected": s.max_rejected.to_string(), "errors": s.errors.as_ref().map(label), "estimated_rows": s.est_rows, "alter": s.alter,
+            "where": s.filter, "where_changed": s.last_filter.is_some(),
+            "last_where": s.last_filter.as_ref().unwrap_or(&s.filter),
             "newest_may_wait": s.choices.iter().any(|c| c.what == "newest"),
             "choices": choices.collect::<Vec<_>>(),
         })

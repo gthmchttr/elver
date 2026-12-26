@@ -172,6 +172,7 @@ pub fn discover<F: Looked, R>(
             primary_key: view.key,
             est_rows: Some(view.files.iter().map(Looked::rows).sum()),
             est_bytes,
+            filter: None,
         });
     }
     if out.is_empty() {
