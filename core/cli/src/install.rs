@@ -1,6 +1,6 @@
 //! `elver install` and `elver upgrade`: programs from the releases, found through a list of them.
 
-use crate::connectors::{failure, this_program, Connectors, PREFIX};
+use crate::connectors::{cellar, failure, this_program, Connectors, PREFIX};
 use crate::ui::{clean, table, text_column, Style, Ui};
 use crate::Outcome;
 use elver_protocol::client::Client;
@@ -273,10 +273,9 @@ struct Change<'a> {
     path: PathBuf,
 }
 
-/// Homebrew keeps each version of a program in a directory of its own, below one with this name.
-/// The next `brew upgrade` deletes whatever else is in there.
+/// The next `brew upgrade` would undo any change there.
 fn homebrews(path: &Path) -> bool {
-    path.components().any(|part| part.as_os_str() == "Cellar")
+    path.canonicalize().map_or(cellar(path).is_some(), |real| cellar(&real).is_some())
 }
 
 /// Downloads, checks and tries all of them before the first is put in place.
