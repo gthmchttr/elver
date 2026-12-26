@@ -529,7 +529,7 @@ fn keys_must_be_columns() {
             other => panic!("{other:?}"),
         }
     };
-    let refused = |settings: Value| -> Error { discover(settings).err().expect("refused") };
+    let refused = |settings: Value| -> Error { discover(settings).expect_err("refused") };
     fs::create_dir(dir.path().join("empty")).unwrap();
     let nothing = refused(json!({}));
     assert!(nothing.message.starts_with("no Parquet files found at"), "{nothing}");
