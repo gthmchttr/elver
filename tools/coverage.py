@@ -55,14 +55,16 @@ def measure(name, root=ROOT):
         raise Failed(f"the tests of {name} need a server: set {wanted['variable']}")
     out = os.path.join(root, RESULTS)
     os.makedirs(out, exist_ok=True)
+    # One directory for all would show the tests of core connectors that they do not expect.
+    env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
     cwd = os.path.join(root, "core" if name == "core" else f"connectors/{name}")
     test = ["cargo", "llvm-cov", "--locked", "--continuous-mode", "--no-report"]
     if name != "core":
         # Dependencies are not measured unless named, and the report would then have nothing else.
         test += ["--dep-coverage", SHARED]
-    subprocess.run(test, cwd=cwd, check=True)
+    subprocess.run(test, cwd=cwd, env=env, check=True)
     report = ["cargo", "llvm-cov", "report", "--lcov", "--output-path"]
-    subprocess.run([*report, os.path.join(out, f"{name}.lcov")], cwd=cwd, check=True)
+    subprocess.run([*report, os.path.join(out, f"{name}.lcov")], cwd=cwd, env=env, check=True)
 
 
 def test_lines(text):
