@@ -423,10 +423,20 @@ fn a_link_leads_to_the_program_and_homebrews_are_left_alone() {
     let keg = p.dir.path().join("Cellar/elver/0.1.0/bin");
     std::fs::create_dir_all(&keg).unwrap();
     std::fs::rename(p.bin().join("elver"), keg.join("elver")).unwrap();
+    std::fs::remove_file(p.bin().join("elver-connector-csv")).unwrap();
     for args in [&["install", "csv"][..], &["upgrade"]] {
         linked(&p, &keg, args).code(2).has(&["belongs to Homebrew", "brew upgrade", "--dir"]);
     }
     assert_eq!(keg.read_dir().unwrap().count(), 1);
+
+    // A connector from Homebrew is found without PATH, and left alone too.
+    let other = p.dir.path().join("Cellar/elver-csv/0.1.0/bin");
+    p.put(&other, "csv", "0.1.0", NOW);
+    let (own, link) = (other.join(program("csv")), p.bin().join(program("csv")));
+    std::os::unix::fs::symlink(&own, &link).unwrap();
+    linked(&p, &keg, &["connectors"]).code(0).has(&["csv 0.1.0"]);
+    linked(&p, &keg, &["upgrade", "csv"]).code(2).has(&["belongs to Homebrew"]);
+    assert!(link.is_symlink());
 }
 
 #[test]
