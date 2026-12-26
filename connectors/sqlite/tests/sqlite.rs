@@ -2,24 +2,21 @@
 
 use elver_sdk::protocol::{client::Client, ColumnType as T, *};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::driver::{self, spec, stream, Lanes};
 use elver_testkit::errors::{kept, Outside};
-use elver_testkit::peer::{Capture, Feed};
-use elver_testkit::{lock, Load};
+use elver_testkit::lock;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 use tempfile::TempDir;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
 fn connector_with(role: Role, config: Value) -> Client {
-    let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-sqlite"));
-    let client = Client::spawn(command, LIMIT).unwrap();
-    client.call(Request::Configure { role, config, streams: vec![] }).unwrap();
-    client
+    driver::start(env!("CARGO_BIN_EXE_elver-connector-sqlite"), role, &config, &[]).unwrap()
 }
 
 fn connector(role: Role, path: &Path) -> Client {
@@ -28,21 +25,18 @@ fn connector(role: Role, path: &Path) -> Client {
 
 struct Files {
     dir: TempDir,
+    lanes: Lanes,
 }
 
 impl Files {
     fn new() -> Self {
-        Self { dir: tempfile::Builder::new().prefix("elv").tempdir().unwrap() }
+        let dir = tempfile::Builder::new().prefix("elv").tempdir().unwrap();
+        Self { dir, lanes: Lanes::new() }
     }
     fn db(&self, name: &str, sql: &str) -> PathBuf {
         let path = self.dir.path().join(name);
         run(&path, sql);
         path
-    }
-    /// Lane sockets need names nothing used before.
-    fn lane(&self) -> LaneSpec {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        LaneSpec::new(self.dir.path(), &NEXT.fetch_add(1, Relaxed).to_string()).unwrap()
     }
 }
 
@@ -73,128 +67,33 @@ fn query(path: &Path, sql: &str) -> Vec<String> {
     rows
 }
 
-fn stream(name: &str) -> StreamId {
-    StreamId { namespace: None, name: name.into() }
-}
-
 fn open(source: &Client, name: &str, cursor: Option<&str>) -> Result<Vec<Option<CursorBounds>>> {
-    let streams = vec![StreamOpen { stream: stream(name), cursor: cursor.map(Into::into) }];
-    let spec = OpenSpec { streams, mode: ReadMode::Table };
-    match source.call(Request::OpenRead(spec))? {
-        Response::ReadOpened(opened) => Ok(opened.cursors),
-        other => panic!("{other:?}"),
-    }
-}
-
-fn spec(partitions: u32) -> ReadSpec {
-    ReadSpec {
-        columns: None,
-        window: None,
-        target_partitions: partitions,
-        max_rejected: 0,
-        required: vec![],
-        keep_rejected: false,
-    }
+    driver::open(source, &[stream(name)], cursor, ReadMode::Table)
 }
 
 fn plan(source: &Client, spec: ReadSpec) -> Result<StreamPlan> {
-    match source.call(Request::PlanRead { stream: 0, spec })? {
-        Response::ReadPlan(plan) => Ok(plan),
-        other => panic!("{other:?}"),
-    }
+    driver::plan(source, 0, spec)
 }
 
-fn read_partition(
-    files: &Files,
-    source: &Client,
-    plan: &StreamPlan,
-    partition: Partition,
-) -> Result<(Vec<Row>, u64)> {
-    let schema = plan.lane_schema()?;
-    let lane = files.lane();
-    let capture = Capture::bind(&lane)?;
-    let waiting = source.send(Request::ReadPartition { stream: 0, partition, lane })?;
-    let mut early = None;
-    let got = capture
-        .accept(|| {
-            early = waiting.wait_timeout(Duration::ZERO);
-            early.as_ref().and_then(|r| r.as_ref().err().cloned())
-        })
-        .and_then(|s| capture.read(s, &schema));
-    let reply = match early {
-        Some(reply) => reply,
-        None => waiting.wait(),
-    };
-    let rejected = match reply? {
-        Response::Read { rejected, .. } => rejected.count,
-        other => panic!("{other:?}"),
-    };
-    Ok((got?, rejected))
-}
-
-/// Reads every partition of a planned stream, one after the other.
-fn read(files: &Files, source: &Client, plan: &StreamPlan) -> Result<(Vec<Row>, u64)> {
-    let (mut rows, mut rejected) = (vec![], 0);
-    for partition in plan.partitions.clone() {
-        let (got, bad) = read_partition(files, source, plan, partition)?;
-        rows.extend(got);
-        rejected += bad;
-    }
+/// Every row of a planned stream, sorted, and how many were rejected.
+fn read(source: &Client, plan: &StreamPlan) -> Result<(Vec<Row>, u64)> {
+    let (mut rows, rejected) = driver::read(source, 0, plan)?;
     rows.sort();
-    Ok((rows, rejected))
+    Ok((rows, rejected.count))
 }
 
 /// Loads tables from one file into another, as the runner would.
 fn copy(from: &Path, to: &Path, names: &[&str], mode: WriteMode, run_id: &str) -> Result<()> {
     let (source, sink) = (connector(Role::Source, from), connector(Role::Sink, to));
-    let streams: Vec<_> = names.iter().map(|n| stream(n)).collect();
-    let lanes = tempfile::Builder::new().prefix("elv").tempdir()?;
-    let load = Load {
-        source: &source,
-        sink: &sink,
-        streams: &streams,
-        run_id,
-        mode,
-        resume: None,
-        partitions: 1,
-        max_rejected: 0,
-        lanes: lanes.path(),
-    };
-    load.run().map(drop)
+    driver::copy(&source, &sink, names, mode, run_id, 1)
 }
 
 /// One load of rows straight into the sink.
 fn put(files: &Files, path: &Path, table: &TableDef, mode: WriteMode, rows: &[Row]) -> Result<()> {
     let sink = connector(Role::Sink, path);
     // Every load is a run of its own.
-    let run = files.lane().token;
-    let status = lock(&sink, &[stream(&table.name)], &run)?;
-    let alter = match &status[0].schema {
-        Some(existing) => table.schema.changes_for(existing)?,
-        None => vec![],
-    };
-    let load = StreamLoad {
-        schema: table.schema.clone(),
-        mode,
-        key: table.key.clone(),
-        changes: false,
-        alter,
-        dedup_cursor: None,
-        errors: false,
-    };
-    sink.call(Request::Prepare { streams: vec![load] })?;
-    let lane = files.lane();
-    sink.call(Request::BindLane { lane: lane.clone() })?;
-    let slot = Slot { stream: 0, partition: 0, chunk: 0 };
-    let waiting = sink.send(Request::WriteLane { lane: lane.clone(), slot })?;
-    let fed = Feed::connect(&lane, &table.schema).and_then(|mut feed| {
-        feed.send(rows)?;
-        feed.finish()
-    });
-    waiting.wait()?;
-    let commit = StreamCommit { staged_rows: fed?, state: json!({}) };
-    sink.call(Request::Commit(CommitSpec { chunk: 0, last: true, streams: vec![commit] }))?;
-    Ok(())
+    let run = files.lanes.next().token;
+    driver::load(sink, &run, mode, table, rows)
 }
 
 fn table(name: &str, columns: &[(&str, T)], key: &[&str]) -> TableDef {
@@ -218,9 +117,10 @@ fn read_while_writing(mode: &str, write: impl Fn(&Path)) -> (Vec<Row>, usize) {
     open(&source, "t", None).unwrap();
     let plan = plan(&source, spec(4)).unwrap();
     assert_eq!(plan.partitions.len(), 4);
+    let schema = plan.lane_schema().unwrap();
     let mut rows = vec![];
     for (i, partition) in plan.partitions.clone().into_iter().enumerate() {
-        rows.extend(read_partition(&files, &source, &plan, partition).unwrap().0);
+        rows.extend(driver::read_partition(&source, 0, partition, &schema).unwrap().0);
         if i == 0 {
             write(&path);
         }
@@ -263,7 +163,7 @@ fn a_finished_read_lets_writers_go_on() {
     let source = connector(Role::Source, &path);
     open(&source, "t", None).unwrap();
     let plan = plan(&source, spec(1)).unwrap();
-    read(&files, &source, &plan).unwrap();
+    read(&source, &plan).unwrap();
     source.call(Request::FinishRead).unwrap();
     run(&path, "INSERT INTO t VALUES (2)");
 }
@@ -304,7 +204,7 @@ fn every_partition_starts_from_the_same_version_while_another_program_commits() 
         for _ in 0..150 {
             open(&source, "t", None).unwrap();
             let plan = plan(&source, spec(4)).unwrap();
-            let (rows, _) = read(&files, &source, &plan).unwrap();
+            let (rows, _) = read(&source, &plan).unwrap();
             let total: i64 = rows.iter().map(|r| if let Cell::Int(v) = r[1] { v } else { 0 }).sum();
             if total != 400_000 || rows.len() != 400 {
                 wrong.push(total);
@@ -346,7 +246,7 @@ fn large_and_odd_tables_are_read_completely() {
         if partitions > 1 && name != "big" {
             assert_eq!(plan.partitions.len(), partitions, "{name}");
         }
-        let (got, _) = read(&files, &source, &plan).unwrap();
+        let (got, _) = read(&source, &plan).unwrap();
         assert_eq!(got.len(), rows, "{name}");
     }
     let source = connector(Role::Source, &path);
@@ -370,7 +270,7 @@ fn columns_without_a_clear_declaration_take_the_type_of_their_values() {
         open(&source, name, None).unwrap();
         let plan = plan(&source, spec(1)).unwrap();
         assert_eq!(types_of(&plan), types, "{name}");
-        assert_eq!(read(&files, &source, &plan).unwrap().1, 0);
+        assert_eq!(read(&source, &plan).unwrap().1, 0);
     };
     use T::{Binary, Float64, Int64, NumericText, Text};
     expect("t", &[Int64, Float64, Float64, Text, Binary, Text, NumericText, Text]);
@@ -413,11 +313,11 @@ fn a_value_that_is_not_of_its_columns_type_is_a_bad_row_never_a_changed_one() {
         let sql = format!("CREATE TABLE t (v {ty}); INSERT INTO t VALUES ({value}), (NULL)");
         let source = connector(Role::Source, &files.db(&format!("{i}.db"), &sql));
         open(&source, "t", None).unwrap();
-        let failed = read(&files, &source, &plan(&source, spec(1)).unwrap()).unwrap_err();
+        let failed = read(&source, &plan(&source, spec(1)).unwrap()).unwrap_err();
         assert_eq!(failed.class, ErrorClass::BadRows, "{ty} {value}: {failed}");
         open(&source, "t", None).unwrap();
         let allowed = ReadSpec { max_rejected: 1, ..spec(1) };
-        let (rows, rejected) = read(&files, &source, &plan(&source, allowed).unwrap()).unwrap();
+        let (rows, rejected) = read(&source, &plan(&source, allowed).unwrap()).unwrap();
         assert_eq!((rows, rejected), (vec![vec![Cell::Null]], 1), "{ty} {value}");
     }
 }
@@ -432,7 +332,7 @@ fn values_that_fit_are_read_exactly_in_every_form_sqlite_users_write_them() {
             x'00112233445566778899aabbccddeeff', jsonb('{\"a\":1}'))";
     let source = connector(Role::Source, &files.db("t.db", sql));
     open(&source, "t", None).unwrap();
-    let (rows, _) = read(&files, &source, &plan(&source, spec(1)).unwrap()).unwrap();
+    let (rows, _) = read(&source, &plan(&source, spec(1)).unwrap()).unwrap();
     let bytes = (0..16).map(|i| i * 0x11).collect();
     let expected = vec![
         Cell::decimal(10),
@@ -462,7 +362,7 @@ fn types_can_be_given_for_columns_that_store_something_else() {
     let utc = T::Timestamp { utc: true };
     let decimal = T::Decimal { precision: 5, scale: 2 };
     assert_eq!(types_of(&plan), [utc.clone(), utc.clone(), utc.clone(), utc, T::Bool, decimal]);
-    let (rows, _) = read(&files, &source, &plan).unwrap();
+    let (rows, _) = read(&source, &plan).unwrap();
     let expected = vec![
         Cell::Int(981_173_106_000_000),
         Cell::Int(981_173_106_789_000),
@@ -555,7 +455,7 @@ fn cursors_order_as_the_values_mean_and_claim_uniqueness_only_when_true() {
         assert_eq!(bounds.max, Some(max), "{cursor}");
         assert_eq!(bounds.unique, unique, "{cursor}");
         let plan = plan(&source, window(cursor, after)).unwrap();
-        assert_eq!(read(&files, &source, &plan).unwrap().0.len(), rows, "{cursor}");
+        assert_eq!(read(&source, &plan).unwrap().0.len(), rows, "{cursor}");
     }
     assert_eq!(open(&source, "t", Some("mixed")).unwrap_err().class, ErrorClass::BadData);
 }
@@ -814,7 +714,7 @@ fn a_file_can_be_both_source_and_destination() {
             errors: false,
         };
         sink.call(Request::Prepare { streams: vec![load] }).unwrap();
-        let lane = files.lane();
+        let lane = files.lanes.next();
         sink.call(Request::BindLane { lane: lane.clone() }).unwrap();
         let slot = Slot { stream: 0, partition: 0, chunk: 0 };
         let write = sink.send(Request::WriteLane { lane: lane.clone(), slot }).unwrap();
@@ -884,7 +784,7 @@ fn rejected_rows_are_kept_as_they_are_in_the_file() {
     let spec =
         ReadSpec { max_rejected: 9, required: vec!["v".into()], keep_rejected: true, ..spec(1) };
     let plan = plan(&source, spec).unwrap();
-    let (rows, rejected) = read(&files, &source, &plan).unwrap();
+    let (rows, rejected) = read(&source, &plan).unwrap();
     assert_eq!((rows.len(), rejected), (1, 2));
     let kept = kept(&source, files.dir.path()).unwrap();
     let raw: Vec<_> = kept.iter().map(|k| k.raw.as_deref().unwrap()).collect();
@@ -983,7 +883,7 @@ fn every_type_that_can_be_set_is_taken() {
     let source = connector_with(Role::Source, json!({ "path": path, "types": types }));
     open(&source, "t", None).unwrap();
     let plan = plan(&source, spec(1)).unwrap();
-    let (rows, rejected) = read(&files, &source, &plan).unwrap();
+    let (rows, rejected) = read(&source, &plan).unwrap();
     assert_eq!(rejected, 0);
     for ((name, _, ty, cell), (field, got)) in
         cases.iter().zip(plan.schema.fields.iter().zip(&rows[0]))
@@ -1129,7 +1029,7 @@ fn a_damaged_database_is_named_as_such() {
     let source = connector(Role::Source, &path);
     let done = open(&source, "t", None)
         .and_then(|_| plan(&source, spec(1)))
-        .and_then(|p| read(&files, &source, &p));
+        .and_then(|p| read(&source, &p));
     let e = done.unwrap_err();
     assert!(e.class == ErrorClass::Fatal && e.message.contains("damaged"), "{e}");
 }

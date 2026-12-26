@@ -2,17 +2,17 @@
 
 mod common;
 
-use common::{encode, encode_rows, put, read_files, visible};
+use common::{encode, encode_rows, read_files, Parquet};
 use elver_sdk::arrow::array::*;
 use elver_sdk::arrow::buffer::OffsetBuffer;
 use elver_sdk::arrow::datatypes as arrow;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{client::Client, *};
 use elver_testkit::data::{Cell, Row, TableDef};
-use elver_testkit::errors::{keep, kept, Kept};
-use elver_testkit::lock;
-use elver_testkit::lookup;
-use elver_testkit::peer::{Capture, Feed};
+use elver_testkit::driver::{self, spec, stream as id, Got, Loader};
+use elver_testkit::errors::{kept, Kept};
+use elver_testkit::files::{self, put, visible};
+use elver_testkit::peer::Capture;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -23,71 +23,18 @@ use parquet::schema::parser::parse_message_type;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
-use tempfile::{tempdir, TempDir};
+use tempfile::tempdir;
 use ColumnType as T;
 
+const PROGRAM: &str = env!("CARGO_BIN_EXE_elver-connector-parquet");
+
 fn start(role: Role, config: Value) -> Result<Client> {
-    let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-parquet"));
-    let client = Client::spawn(command, Duration::from_secs(20))?;
-    client.call(Request::Configure { role, config, streams: vec![] })?;
-    Ok(client)
-}
-
-struct Got {
-    schema: Schema,
-    rows: Vec<Row>,
-    rejected: Rejected,
-    partitions: usize,
-}
-
-fn open(source: &Client, stream: &str, mode: ReadMode) -> Result<()> {
-    let stream = StreamId { namespace: None, name: stream.into() };
-    let streams = vec![StreamOpen { stream, cursor: None }];
-    source.call(Request::OpenRead(OpenSpec { streams, mode })).map(drop)
-}
-
-fn plan(source: &Client, target_partitions: u32, max_rejected: u64) -> Result<StreamPlan> {
-    let spec = ReadSpec {
-        columns: None,
-        window: None,
-        target_partitions,
-        max_rejected,
-        required: vec![],
-        keep_rejected: false,
-    };
-    match source.call(Request::PlanRead { stream: 0, spec })? {
-        Response::ReadPlan(plan) => Ok(plan),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// Reads an open stream. Rows come in the order of the partitions.
-fn read(source: &Client, plan: StreamPlan) -> Result<Got> {
-    let dir = tempdir()?;
-    let schema = plan.lane_schema()?;
-    let (mut rows, mut rejected) = (vec![], Rejected::default());
-    let partitions = plan.partitions.len();
-    for partition in plan.partitions {
-        let lane = LaneSpec::new(dir.path(), &partition.index.to_string())?;
-        let capture = Capture::bind(&lane)?;
-        let waiting = source.send(Request::ReadPartition { stream: 0, partition, lane })?;
-        let sent = capture.accept(|| None).and_then(|s| capture.read(s, &schema));
-        let Response::Read { rejected: mine, .. } = waiting.wait()? else { panic!() };
-        rows.extend(sent?);
-        rejected.count += mine.count;
-        rejected.samples.extend(mine.samples);
-    }
-    source.call(Request::FinishRead)?;
-    Ok(Got { schema: plan.schema, rows, rejected, partitions })
+    driver::start(PROGRAM, role, &config, &[])
 }
 
 fn read_with(config: Value, stream: &str, partitions: u32, max_rejected: u64) -> Result<Got> {
-    let source = start(Role::Source, config)?;
-    open(&source, stream, ReadMode::Table)?;
-    read(&source, plan(&source, partitions, max_rejected)?)
+    driver::read_table(&start(Role::Source, config)?, stream, partitions, max_rejected)
 }
 
 fn int(v: i64) -> Cell {
@@ -243,7 +190,7 @@ fn windows_use_statistics() {
         };
         let request = Request::PlanRead { stream: 0, spec };
         let Response::ReadPlan(plan) = source.call(request).unwrap() else { panic!() };
-        let mut got = read(&source, plan).unwrap().rows;
+        let mut got = driver::read_to_end(&source, plan).unwrap().rows;
         got.sort_by(|a, b| a[0].order(&b[0]));
         assert_eq!(got, rows[10..36], "{ty:?}");
     }
@@ -456,7 +403,7 @@ fn old_times() {
     // Nothing in the file is a reliable statement about them, so they are read.
     let max = CursorValue::TimestampMicros { micros: micros[2], utc: false };
     assert_eq!((bounds.max, bounds.has_nulls), (Some(max), false));
-    let got = read(&source, plan(&source, 1, 0).unwrap()).unwrap();
+    let got = driver::read_to_end(&source, driver::plan(&source, 0, spec(1)).unwrap()).unwrap();
     assert_eq!(got.rows, micros.map(|m| [int(m)]));
 }
 
@@ -597,7 +544,7 @@ fn windows_without_statistics() {
         let spec = spec("at", CursorValue::Int(3), include_nulls);
         let response = source.call(Request::PlanRead { stream: 0, spec }).unwrap();
         let Response::ReadPlan(plan) = response else { panic!() };
-        let mut rows = read(&source, plan).unwrap().rows;
+        let mut rows = driver::read_to_end(&source, plan).unwrap().rows;
         rows.sort();
         rows
     };
@@ -656,65 +603,12 @@ fn table(columns: &[(&str, T)]) -> TableDef {
     TableDef::new("t", columns, &[])
 }
 
-fn id(name: &str) -> StreamId {
-    StreamId { namespace: None, name: name.into() }
-}
-
-struct Loader {
-    client: Client,
-    run: String,
-    dir: TempDir,
-    lanes: std::cell::Cell<u32>,
-}
-
-impl Loader {
-    fn lock(config: &Value, stream: &str, run: &str) -> Result<(Self, TargetStatus)> {
-        let client = start(Role::Sink, config.clone())?;
-        let status = lock(&client, &[id(stream)], run)?.remove(0);
-        let (run, dir) = (run.into(), tempdir()?);
-        Ok((Self { client, run, dir, lanes: Default::default() }, status))
-    }
-    fn prepare(&self, table: &TableDef, mode: WriteMode, status: &TargetStatus) -> Result<()> {
-        let schema = table.schema.clone();
-        let alter = status.schema.as_ref().map(|s| schema.changes_for(s)).transpose()?;
-        let alter = alter.unwrap_or_default();
-        let load = StreamLoad {
-            schema,
-            mode,
-            key: vec![],
-            changes: false,
-            alter,
-            dedup_cursor: None,
-            errors: false,
-        };
-        self.client.call(Request::Prepare { streams: vec![load] }).map(drop)
-    }
-    fn write(&self, table: &TableDef, chunk: u32, rows: &[Row]) -> Result<()> {
-        let partition = self.lanes.replace(self.lanes.get() + 1);
-        let lane = LaneSpec::new(self.dir.path(), &partition.to_string())?;
-        self.client.call(Request::BindLane { lane: lane.clone() })?;
-        let slot = Slot { stream: 0, partition, chunk };
-        let waiting = self.client.send(Request::WriteLane { lane: lane.clone(), slot })?;
-        let mut feed = Feed::connect(&lane, &table.schema)?;
-        feed.send(rows)?;
-        feed.finish()?;
-        waiting.wait().map(drop)
-    }
-    fn send_commit(&self, chunk: u32, last: bool, rows: usize) -> Result<client::InFlight> {
-        let state = json!({"run": self.run});
-        let streams = vec![StreamCommit { staged_rows: rows as u64, state }];
-        self.client.send(Request::Commit(CommitSpec { chunk, last, streams }))
-    }
-    fn commit(&self, chunk: u32, last: bool, rows: usize) -> Result<()> {
-        self.send_commit(chunk, last, rows)?.wait().map(drop)
-    }
+fn lock_sink(config: &Value, stream: &str, run: &str) -> Result<(Loader, TargetStatus)> {
+    Loader::lock(start(Role::Sink, config.clone())?, stream, run)
 }
 
 fn load(config: &Value, run: &str, mode: WriteMode, table: &TableDef, rows: &[Row]) -> Result<()> {
-    let (l, status) = Loader::lock(config, &table.name, run)?;
-    l.prepare(table, mode, &status)?;
-    l.write(table, 0, rows)?;
-    l.commit(0, true, rows.len())
+    driver::load(start(Role::Sink, config.clone())?, run, mode, table, rows)
 }
 
 fn pairs() -> TableDef {
@@ -768,7 +662,7 @@ fn one_file_from_many_lanes_and_chunks() {
         for chunks in loads {
             let dir = tempdir().unwrap();
             let config = json!({"path": dir.path().join(path)});
-            let (l, status) = Loader::lock(&config, "t", "run").unwrap();
+            let (l, status) = lock_sink(&config, "t", "run").unwrap();
             l.prepare(&pairs(), WriteMode::Replace, &status).unwrap();
             for (n, lanes) in chunks.iter().enumerate() {
                 for lane in *lanes {
@@ -793,58 +687,8 @@ fn one_file_from_many_lanes_and_chunks() {
 /// Chunks of a replace survive the process, but only for the run they belong to.
 #[test]
 fn a_replace_in_chunks_goes_on_after_a_crash() {
-    for path in ["out", "{stream}.parquet"] {
-        let one_file = path != "out";
-        let dir = tempdir().unwrap();
-        let config = json!({"path": dir.path().join(path)});
-        let table = pairs();
-        let files = || {
-            if one_file {
-                vec![dir.path().join(path.replace("{stream}", "t"))]
-            } else {
-                visible(&dir.path().join("out/t")).unwrap()
-            }
-        };
-        let rows = || read_files(&table, &files()).unwrap();
-        load(&config, "old", WriteMode::Replace, &table, &[pair(0, "old")]).unwrap();
-        let chunk = |l: &Loader, n: u32, last| -> Result<()> {
-            l.write(&table, n, &[pair(n.into(), "new")])?;
-            l.commit(n, last, 1)
-        };
-        let begin = |run| {
-            let (l, status) = Loader::lock(&config, "t", run).unwrap();
-            l.prepare(&table, WriteMode::Replace, &status).unwrap();
-            (l, status)
-        };
-        let (l, _) = begin("long");
-        chunk(&l, 0, false).unwrap();
-        l.write(&table, 1, &[pair(99, "lost")]).unwrap();
-        l.client.kill();
-        drop(l);
-        assert_eq!(rows(), [pair(0, "old")]);
-
-        let (l, status) = begin("long");
-        assert_eq!(status.last_commit.unwrap().chunk, 0);
-        chunk(&l, 1, false).unwrap();
-        l.client.call(Request::Abort).unwrap();
-        drop(l);
-        let (l, _) = begin("long");
-        chunk(&l, 2, true).unwrap();
-        assert!(lookup(&l.client, "long", 1).unwrap().is_some());
-        drop(l);
-        let mut got = rows();
-        got.sort();
-        assert_eq!(got, [pair(0, "new"), pair(1, "new"), pair(2, "new")], "{path}");
-
-        // Another run starts from nothing, and cannot leave out the chunks before.
-        let (l, _) = begin("a");
-        chunk(&l, 0, false).unwrap();
-        drop(l);
-        let (l, status) = begin("b");
-        assert_eq!(status.last_commit.unwrap().run_id, "long");
-        assert!(chunk(&l, 1, true).is_err());
-        assert_eq!(rows().len(), 3);
-    }
+    let cases = [("out", json!({})), ("{stream}.parquet", json!({}))];
+    files::a_replace_goes_on_after_a_crash(PROGRAM, &Parquet { group: 100_000 }, &cases);
 }
 
 /// Bad rows have a place of their own, wherever the data goes, and can be read from there.
@@ -859,13 +703,10 @@ fn saved_rows_are_found_again() {
         let dir = dir.path().join(path.replace(['{', '}'], ""));
         fs::create_dir(&dir).unwrap();
         let config = json!({"path": dir.join(path), "compression": "gzip"});
-        let row = keep(&start(Role::Errors, config.clone()).unwrap(), &dir, "t_errors").unwrap();
-        assert!(dir.join(file).exists(), "{file}");
-
-        let saved = start(Role::Saved, config).unwrap();
-        open(&saved, "t_errors", ReadMode::Table).unwrap();
-        let got = read(&saved, plan(&saved, 1, 0).unwrap()).unwrap();
-        assert_eq!((got.schema, got.rows), (errors_schema(), vec![row]), "{file}");
+        let errors = start(Role::Errors, config.clone()).unwrap();
+        let saved = || start(Role::Saved, config);
+        let got = files::saved_rows_are_found_again(&errors, saved, &dir, &dir.join(file));
+        assert_eq!(got.schema, errors_schema(), "{file}");
     }
 }
 
@@ -910,7 +751,7 @@ fn a_rejected_row_is_kept_once_with_what_the_file_has() {
     let path = dir.path().join("t.parquet");
     put(&path, &encode(&[RecordBatch::try_from_iter(columns).unwrap()], 1000).unwrap()).unwrap();
     let source = start(Role::Source, json!({"path": path, "nanoseconds": "error"})).unwrap();
-    open(&source, "t", ReadMode::Table).unwrap();
+    driver::open(&source, &[id("t")], None, ReadMode::Table).unwrap();
     let spec = ReadSpec {
         columns: None,
         window: None,
@@ -975,7 +816,7 @@ fn windows_use_folders() {
     };
     let request = Request::PlanRead { stream: 0, spec };
     let Response::ReadPlan(plan) = source.call(request).unwrap() else { panic!() };
-    let mut got = read(&source, plan).unwrap().rows;
+    let mut got = driver::read_to_end(&source, plan).unwrap().rows;
     got.sort_by(|a, b| a[0].order(&b[0]));
     assert_eq!(got, [[int(2), int(i64::from(last) - 1)], [int(3), int(last.into())]]);
 }

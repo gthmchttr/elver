@@ -8,13 +8,14 @@ use elver_sdk::arrow::compute::cast;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::convert::to_arrow;
 use elver_sdk::protocol::{Error, Result};
-use elver_testkit::data::{from_batch, to_batch, Row, TableDef};
+use elver_testkit::data::{from_batch, to_batch, Cell, Row, TableDef};
+use elver_testkit::files::Format;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn fatal(e: impl std::fmt::Display) -> Error {
     Error::fatal(e.to_string())
@@ -33,27 +34,6 @@ pub fn encode(batches: &[RecordBatch], group: usize) -> Result<Vec<u8>> {
 
 pub fn encode_rows(table: &TableDef, rows: &[Row], group: usize) -> Result<Vec<u8>> {
     encode(&[to_batch(&table.schema, rows)?], group)
-}
-
-/// Writes a whole file and makes it visible at once, as a careful program does.
-pub fn put(path: &Path, content: &[u8]) -> Result<()> {
-    let new = path.with_file_name(".unfinished");
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&new, content)?;
-    Ok(fs::rename(new, path)?)
-}
-
-/// The visible files in a folder, by name.
-pub fn visible(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut out = vec![];
-    for entry in fs::read_dir(folder)? {
-        let path = entry?.path();
-        if !path.file_name().unwrap().to_string_lossy().starts_with('.') {
-            out.push(path);
-        }
-    }
-    out.sort();
-    Ok(out)
 }
 
 /// The rows of several files, as cells of `table`. A column that a file lacks is null there, but
@@ -88,5 +68,32 @@ pub fn read_files(table: &TableDef, files: &[PathBuf]) -> Result<Vec<Row>> {
     match table.schema.fields.iter().find(|f| !files.is_empty() && !seen.contains(&f.name)) {
         Some(f) => Err(fatal(format!("column {:?} is missing", f.name))),
         None => Ok(rows),
+    }
+}
+
+/// Files with this many rows in each row group, which also is how many a file of the sink gets.
+#[derive(Clone)]
+pub struct Parquet {
+    pub group: usize,
+}
+
+impl Format for Parquet {
+    fn extension(&self) -> &'static str {
+        "parquet"
+    }
+    fn encode(&self, table: &TableDef, rows: &[Row]) -> Result<Vec<u8>> {
+        encode_rows(table, rows, self.group)
+    }
+    fn read(&self, table: &TableDef, files: &[PathBuf]) -> Result<Vec<Row>> {
+        read_files(table, files)
+    }
+    fn corrupt(&self, table: &TableDef) -> Result<Vec<u8>> {
+        // A file has types, so a value can only be wrong in a way they do not say: a key of null.
+        let mut loose = table.clone();
+        loose.schema.fields.iter_mut().for_each(|f| f.nullable = true);
+        self.encode(&loose, &[vec![Cell::Null; table.schema.fields.len()]])
+    }
+    fn sink_settings(&self) -> serde_json::Value {
+        serde_json::json!({"row_group_rows": self.group, "max_file_rows": self.group})
     }
 }

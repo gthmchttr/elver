@@ -3,97 +3,47 @@
 // Each test program uses its own part of this.
 #![allow(dead_code)]
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use elver_sdk::protocol::{ColumnType as T, Error, Result};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::files::{content, Format};
+use elver_testkit::text;
 use std::collections::HashSet;
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// A field: null is empty, and empty text is `""`.
 pub type Raw = Option<String>;
-
-fn epoch() -> NaiveDate {
-    NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
-}
-
-fn moment(micros: i64) -> NaiveDateTime {
-    DateTime::from_timestamp_micros(micros).unwrap().naive_utc()
-}
 
 pub fn write_cell(ty: &T, cell: &Cell) -> Raw {
     Some(match (ty, cell) {
         (_, Cell::Null) => return None,
         (T::Bool, Cell::Bool(v)) => v.to_string(),
-        (T::Date, Cell::Int(v)) => (epoch() + TimeDelta::days(*v)).format("%Y-%m-%d").to_string(),
-        (T::Time, Cell::Int(v)) => {
-            let time = NaiveTime::MIN.overflowing_add_signed(TimeDelta::microseconds(*v)).0;
-            time.format("%H:%M:%S%.6f").to_string()
-        }
-        (T::Timestamp { utc }, Cell::Int(v)) => {
-            moment(*v).format("%Y-%m-%dT%H:%M:%S%.6f").to_string()
-                + if *utc { "+00:00" } else { "" }
-        }
+        (T::Date, Cell::Int(v)) => text::date(*v),
+        (T::Time, Cell::Int(v)) => text::time(*v),
+        (T::Timestamp { utc }, Cell::Int(v)) => text::timestamp(*v, 'T', *utc),
         (_, Cell::Int(v)) => v.to_string(),
         (T::Float32, Cell::Float(v)) => (f64::from_bits(*v) as f32).to_string(),
         (_, Cell::Float(v)) => f64::from_bits(*v).to_string(),
-        (T::Decimal { scale, .. }, Cell::Decimal(v)) => {
-            let (sign, digits) = v.strip_prefix('-').map_or(("", &v[..]), |d| ("-", d));
-            let digits = format!("{digits:0>width$}", width = *scale as usize + 1);
-            let (whole, part) = digits.split_at(digits.len() - *scale as usize);
-            format!("{sign}{whole}{}{part}", if part.is_empty() { "" } else { "." })
-        }
-        (T::Uuid, Cell::Bytes(b)) => {
-            let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
-            format!(
-                "{}-{}-{}-{}-{}",
-                &hex[..8],
-                &hex[8..12],
-                &hex[12..16],
-                &hex[16..20],
-                &hex[20..]
-            )
-        }
-        (_, Cell::Bytes(b)) => "\\x"
-            .chars()
-            .chain(b.iter().flat_map(|b| format!("{b:02x}").into_bytes()).map(char::from))
-            .collect(),
+        (T::Decimal { scale, .. }, Cell::Decimal(v)) => text::decimal(v, *scale),
+        (T::Uuid, Cell::Bytes(b)) => text::uuid(b),
+        (_, Cell::Bytes(b)) => format!("\\x{}", text::hex(b)),
         (_, Cell::Text(v)) => v.clone(),
         other => panic!("{other:?}"),
     })
 }
 
-fn bytes_of(hex: &str) -> Option<Vec<u8>> {
-    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect()
-}
-
 fn read_text(ty: &T, v: &str) -> Option<Cell> {
-    let micros = |t: NaiveDateTime| t.and_utc().timestamp_micros();
     Some(match ty {
         T::Bool => Cell::Bool(v.parse().ok()?),
         T::Int16 | T::Int32 | T::Int64 => Cell::Int(v.parse().ok()?),
         T::Float32 => Cell::float(v.parse::<f32>().ok()?.into()),
         T::Float64 => Cell::float(v.parse().ok()?),
-        T::Decimal { scale, .. } => {
-            let (whole, part) = v.split_once('.').unwrap_or((v, ""));
-            if part.len() > *scale as usize {
-                return None;
-            }
-            Cell::decimal(format!("{whole}{part:0<width$}", width = *scale as usize).parse().ok()?)
-        }
+        T::Decimal { scale, .. } => text::parse_decimal(v, *scale)?,
         T::Text | T::NumericText | T::Json => Cell::text(v),
-        T::Binary => Cell::Bytes(bytes_of(v.strip_prefix("\\x")?)?),
-        T::Uuid => Cell::Bytes(bytes_of(&v.replace('-', ""))?),
-        T::Date => Cell::Int((NaiveDate::parse_from_str(v, "%Y-%m-%d").ok()? - epoch()).num_days()),
-        T::Time => {
-            let time = NaiveTime::parse_from_str(v, "%H:%M:%S%.f").ok()?;
-            Cell::Int((time - NaiveTime::MIN).num_microseconds()?)
-        }
-        T::Timestamp { utc } => {
-            let v = if *utc { v.strip_suffix('Z')? } else { v };
-            Cell::Int(micros(NaiveDateTime::parse_from_str(v, "%Y-%m-%d %H:%M:%S%.f").ok()?))
-        }
+        T::Binary => Cell::Bytes(text::unhex(v.strip_prefix("\\x")?)?),
+        T::Uuid => Cell::Bytes(text::unhex(&v.replace('-', ""))?),
+        T::Date => text::parse_date(v)?,
+        T::Time => text::parse_time(v)?,
+        T::Timestamp { utc } => text::parse_timestamp(v, ' ', *utc)?,
     })
 }
 
@@ -149,31 +99,6 @@ pub fn from_text(text: &str) -> Vec<Vec<Raw>> {
     rows
 }
 
-/// The content, whatever it is compressed with, by the system's own rules for names.
-pub fn content(path: &Path) -> std::io::Result<String> {
-    let mut out = String::new();
-    let file = fs::File::open(path)?;
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("gz") => flate2::read::MultiGzDecoder::new(file).read_to_string(&mut out)?,
-        Some("zst") => zstd::Decoder::new(file)?.read_to_string(&mut out)?,
-        _ => std::io::BufReader::new(file).read_to_string(&mut out)?,
-    };
-    Ok(out)
-}
-
-/// The visible files in a folder, by name.
-pub fn visible(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut out = vec![];
-    for entry in fs::read_dir(folder)? {
-        let path = entry?.path();
-        if !path.file_name().unwrap().to_string_lossy().starts_with('.') {
-            out.push(path);
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
 /// The rows of several files with headers, as cells of `table`. A column that a file lacks is null
 /// there, but some file must have it, and none may have others.
 pub fn read_files(table: &TableDef, files: &[PathBuf]) -> Result<Vec<Row>> {
@@ -201,10 +126,45 @@ pub fn read_files(table: &TableDef, files: &[PathBuf]) -> Result<Vec<Row>> {
     }
 }
 
-/// Writes a whole file and makes it visible at once, as a careful program does.
-pub fn put(path: &Path, content: &[u8]) -> Result<()> {
-    let new = path.with_file_name(".unfinished");
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&new, content)?;
-    Ok(fs::rename(new, path)?)
+fn raw(table: &TableDef, row: &Row) -> Vec<Raw> {
+    row.iter().zip(&table.schema.fields).map(|(c, f)| write_cell(&f.ty, c)).collect()
+}
+
+/// Files with a header.
+#[derive(Clone)]
+pub struct Csv {
+    pub file_rows: u64,
+}
+
+impl Csv {
+    fn file(table: &TableDef, rows: &[Vec<Raw>]) -> Vec<u8> {
+        let header: Vec<Raw> = table.schema.fields.iter().map(|f| Some(f.name.clone())).collect();
+        let lines: String = std::iter::once(&header).chain(rows).map(|r| to_line(r)).collect();
+        lines.into_bytes()
+    }
+}
+
+impl Format for Csv {
+    fn extension(&self) -> &'static str {
+        "csv"
+    }
+    fn encode(&self, table: &TableDef, rows: &[Row]) -> Result<Vec<u8>> {
+        let rows: Vec<_> = rows.iter().map(|r| raw(table, r)).collect();
+        Ok(Self::file(table, &rows))
+    }
+    fn read(&self, table: &TableDef, files: &[PathBuf]) -> Result<Vec<Row>> {
+        read_files(table, files)
+    }
+    fn corrupt(&self, table: &TableDef) -> Result<Vec<u8>> {
+        Ok(Self::file(table, &[vec![Some("twelve".into()), Some("torn".into())]]))
+    }
+    fn sink_settings(&self) -> serde_json::Value {
+        serde_json::json!({"max_file_rows": self.file_rows})
+    }
+    fn needs_types(&self) -> bool {
+        true
+    }
+    fn changes_in_place(&self) -> bool {
+        true
+    }
 }

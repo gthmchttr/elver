@@ -2,81 +2,25 @@
 
 mod common;
 
-use common::{content, put, read_files, visible};
+use common::{read_files, Json};
 use elver_sdk::protocol::{client::Client, *};
 use elver_testkit::data::{Cell, Row, TableDef};
-use elver_testkit::errors::keep;
-use elver_testkit::lock;
-use elver_testkit::lookup;
-use elver_testkit::peer::{Capture, Feed};
+use elver_testkit::driver::{self, spec, stream as id, BadRow, Got, Loader};
+use elver_testkit::files::{self, content, put, visible};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
-use std::process::Command;
-use std::time::Duration;
-use tempfile::{tempdir, TempDir};
+use tempfile::tempdir;
 use ColumnType as T;
 
+const PROGRAM: &str = env!("CARGO_BIN_EXE_elver-connector-json");
+
 fn start(role: Role, config: Value) -> Result<Client> {
-    let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-json"));
-    let client = Client::spawn(command, Duration::from_secs(20))?;
-    client.call(Request::Configure { role, config, streams: vec![] })?;
-    Ok(client)
-}
-
-struct Got {
-    schema: Schema,
-    rows: Vec<Row>,
-    rejected: Rejected,
-    end: ReadEnd,
-    partitions: usize,
-}
-
-fn open(source: &Client, stream: &str, mode: ReadMode) -> Result<()> {
-    let stream = StreamId { namespace: None, name: stream.into() };
-    let streams = vec![StreamOpen { stream, cursor: None }];
-    source.call(Request::OpenRead(OpenSpec { streams, mode })).map(drop)
-}
-
-fn plan(source: &Client, target_partitions: u32, max_rejected: u64) -> Result<StreamPlan> {
-    let spec = ReadSpec {
-        columns: None,
-        window: None,
-        target_partitions,
-        max_rejected,
-        required: vec![],
-        keep_rejected: false,
-    };
-    match source.call(Request::PlanRead { stream: 0, spec })? {
-        Response::ReadPlan(plan) => Ok(plan),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// Reads an open stream. Rows come in the order of the partitions.
-fn read(source: &Client, plan: StreamPlan) -> Result<Got> {
-    let dir = tempdir()?;
-    let schema = plan.lane_schema()?;
-    let (mut rows, mut rejected) = (vec![], Rejected::default());
-    let partitions = plan.partitions.len();
-    for partition in plan.partitions {
-        let lane = LaneSpec::new(dir.path(), &partition.index.to_string())?;
-        let capture = Capture::bind(&lane)?;
-        let waiting = source.send(Request::ReadPartition { stream: 0, partition, lane })?;
-        let sent = capture.accept(|| None).and_then(|s| capture.read(s, &schema));
-        let Response::Read { rejected: mine, .. } = waiting.wait()? else { panic!() };
-        rows.extend(sent?);
-        rejected.count += mine.count;
-        rejected.samples.extend(mine.samples);
-    }
-    let Response::ReadFinished(end) = source.call(Request::FinishRead)? else { panic!() };
-    Ok(Got { schema: plan.schema, rows, rejected, end, partitions })
+    driver::start(PROGRAM, role, &config, &[])
 }
 
 fn read_with(config: Value, stream: &str, partitions: u32, max_rejected: u64) -> Result<Got> {
-    let source = start(Role::Source, config)?;
-    open(&source, stream, ReadMode::Table)?;
-    read(&source, plan(&source, partitions, max_rejected)?)
+    driver::read_table(&start(Role::Source, config)?, stream, partitions, max_rejected)
 }
 
 /// One file `t.json`, read with these settings on top of its path.
@@ -281,7 +225,7 @@ fn keys_that_come_and_go() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("t.json"), &text).unwrap();
     let source = start(Role::Source, with(sample, json!({"path": dir.path()}))).unwrap();
-    open(&source, "t", ReadMode::Table).unwrap();
+    driver::open(&source, &[id("t")], None, ReadMode::Table).unwrap();
     let spec = ReadSpec {
         columns: Some(vec!["a".into()]),
         window: None,
@@ -292,7 +236,7 @@ fn keys_that_come_and_go() {
     };
     let planned = source.call(Request::PlanRead { stream: 0, spec }).unwrap();
     let Response::ReadPlan(plan) = planned else { panic!() };
-    assert_eq!(read(&source, plan).unwrap().rows.len(), 202);
+    assert_eq!(driver::read_to_end(&source, plan).unwrap().rows.len(), 202);
 }
 
 #[test]
@@ -422,8 +366,8 @@ fn a_position_keeps_the_columns() {
     let config = json!({"path": dir.path(), "stream": "s"});
     let resume = |position: Option<Value>| -> Result<Got> {
         let source = start(Role::Source, config.clone())?;
-        open(&source, "s", ReadMode::Resume { position, max_rows: None })?;
-        read(&source, plan(&source, 2, 0)?)
+        driver::open(&source, &[id("s")], None, ReadMode::Resume { position, max_rows: None })?;
+        driver::read_to_end(&source, driver::plan(&source, 0, spec(2))?)
     };
     write("1.json", "{\"id\": 1, \"v\": 1.5}\n");
     let first = resume(None).unwrap();
@@ -442,65 +386,12 @@ fn table(columns: &[(&str, T)]) -> TableDef {
     TableDef::new("t", columns, &[])
 }
 
-fn id(name: &str) -> StreamId {
-    StreamId { namespace: None, name: name.into() }
-}
-
-struct Loader {
-    client: Client,
-    run: String,
-    dir: TempDir,
-    lanes: std::cell::Cell<u32>,
-}
-
-impl Loader {
-    fn lock(config: &Value, stream: &str, run: &str) -> Result<(Self, TargetStatus)> {
-        let client = start(Role::Sink, config.clone())?;
-        let status = lock(&client, &[id(stream)], run)?.remove(0);
-        let (run, dir) = (run.into(), tempdir()?);
-        Ok((Self { client, run, dir, lanes: Default::default() }, status))
-    }
-    fn prepare(&self, table: &TableDef, mode: WriteMode, status: &TargetStatus) -> Result<()> {
-        let schema = table.schema.clone();
-        let alter = status.schema.as_ref().map(|s| schema.changes_for(s)).transpose()?;
-        let alter = alter.unwrap_or_default();
-        let load = StreamLoad {
-            schema,
-            mode,
-            key: vec![],
-            changes: false,
-            alter,
-            dedup_cursor: None,
-            errors: false,
-        };
-        self.client.call(Request::Prepare { streams: vec![load] }).map(drop)
-    }
-    fn write(&self, table: &TableDef, chunk: u32, rows: &[Row]) -> Result<()> {
-        let partition = self.lanes.replace(self.lanes.get() + 1);
-        let lane = LaneSpec::new(self.dir.path(), &partition.to_string())?;
-        self.client.call(Request::BindLane { lane: lane.clone() })?;
-        let slot = Slot { stream: 0, partition, chunk };
-        let waiting = self.client.send(Request::WriteLane { lane: lane.clone(), slot })?;
-        let mut feed = Feed::connect(&lane, &table.schema)?;
-        feed.send(rows)?;
-        feed.finish()?;
-        waiting.wait().map(drop)
-    }
-    fn send_commit(&self, chunk: u32, last: bool, rows: usize) -> Result<client::InFlight> {
-        let state = json!({"run": self.run});
-        let streams = vec![StreamCommit { staged_rows: rows as u64, state }];
-        self.client.send(Request::Commit(CommitSpec { chunk, last, streams }))
-    }
-    fn commit(&self, chunk: u32, last: bool, rows: usize) -> Result<()> {
-        self.send_commit(chunk, last, rows)?.wait().map(drop)
-    }
+fn lock_sink(config: &Value, stream: &str, run: &str) -> Result<(Loader, TargetStatus)> {
+    Loader::lock(start(Role::Sink, config.clone())?, stream, run)
 }
 
 fn load(config: &Value, run: &str, mode: WriteMode, table: &TableDef, rows: &[Row]) -> Result<()> {
-    let (l, status) = Loader::lock(config, &table.name, run)?;
-    l.prepare(table, mode, &status)?;
-    l.write(table, 0, rows)?;
-    l.commit(0, true, rows.len())
+    driver::load(start(Role::Sink, config.clone())?, run, mode, table, rows)
 }
 
 fn pairs() -> TableDef {
@@ -625,7 +516,7 @@ fn a_list_is_closed_once_when_a_commit_is_repeated() {
     let table = pairs();
     let dir = tempdir().unwrap();
     let config = json!({"path": dir.path().join("out"), "format": "array"});
-    let (l, status) = Loader::lock(&config, "t", "run").unwrap();
+    let (l, status) = lock_sink(&config, "t", "run").unwrap();
     l.prepare(&table, WriteMode::Append, &status).unwrap();
     l.write(&table, 0, &[pair(1, "a")]).unwrap();
     let folder = dir.path().join("out/t");
@@ -655,7 +546,7 @@ fn lists_from_many_lanes_and_chunks() {
         for chunks in loads {
             let dir = tempdir().unwrap();
             let config = json!({"path": dir.path().join(path), "format": "array"});
-            let (l, status) = Loader::lock(&config, "t", "run").unwrap();
+            let (l, status) = lock_sink(&config, "t", "run").unwrap();
             l.prepare(&table, WriteMode::Replace, &status).unwrap();
             for (n, lanes) in chunks.iter().enumerate() {
                 for lane in *lanes {
@@ -680,60 +571,12 @@ fn lists_from_many_lanes_and_chunks() {
 /// Chunks of a replace survive the process, but only for the run they belong to.
 #[test]
 fn a_replace_in_chunks_goes_on_after_a_crash() {
-    for (path, format) in
-        [("out", "lines"), ("{stream}.json", "array"), ("{stream}.json.gz", "array")]
-    {
-        let one_file = path != "out";
-        let dir = tempdir().unwrap();
-        let config = json!({"path": dir.path().join(path), "format": format});
-        let table = pairs();
-        let files = || {
-            if one_file {
-                vec![dir.path().join(path.replace("{stream}", "t"))]
-            } else {
-                visible(&dir.path().join("out/t")).unwrap()
-            }
-        };
-        let rows = || read_files(&table, &files()).unwrap();
-        load(&config, "old", WriteMode::Replace, &table, &[pair(0, "old")]).unwrap();
-        let chunk = |l: &Loader, n: u32, last| -> Result<()> {
-            l.write(&table, n, &[pair(n.into(), "new")])?;
-            l.commit(n, last, 1)
-        };
-        let begin = |run| {
-            let (l, status) = Loader::lock(&config, "t", run).unwrap();
-            l.prepare(&table, WriteMode::Replace, &status).unwrap();
-            (l, status)
-        };
-        let (l, _) = begin("long");
-        chunk(&l, 0, false).unwrap();
-        l.write(&table, 1, &[pair(99, "lost")]).unwrap();
-        l.client.kill();
-        drop(l);
-        assert_eq!(rows(), [pair(0, "old")]);
-
-        let (l, status) = begin("long");
-        assert_eq!(status.last_commit.unwrap().chunk, 0);
-        chunk(&l, 1, false).unwrap();
-        l.client.call(Request::Abort).unwrap();
-        drop(l);
-        let (l, _) = begin("long");
-        chunk(&l, 2, true).unwrap();
-        assert!(lookup(&l.client, "long", 1).unwrap().is_some());
-        drop(l);
-        let mut got = rows();
-        got.sort();
-        assert_eq!(got, [pair(0, "new"), pair(1, "new"), pair(2, "new")], "{path}");
-
-        // Another run starts from nothing, and cannot leave out the chunks before.
-        let (l, _) = begin("a");
-        chunk(&l, 0, false).unwrap();
-        drop(l);
-        let (l, status) = begin("b");
-        assert_eq!(status.last_commit.unwrap().run_id, "long");
-        assert!(chunk(&l, 1, true).is_err());
-        assert_eq!(rows().len(), 3);
-    }
+    let cases = [
+        ("out", json!({"format": "lines"})),
+        ("{stream}.json", json!({"format": "array"})),
+        ("{stream}.json.gz", json!({"format": "array"})),
+    ];
+    files::a_replace_goes_on_after_a_crash(PROGRAM, &Json { array: false }, &cases);
 }
 
 /// Bad rows have a place of their own, wherever the data goes, and can be read from there.
@@ -748,13 +591,9 @@ fn saved_rows_are_found_again() {
         let dir = dir.path().join(path.replace(['{', '}'], ""));
         fs::create_dir(&dir).unwrap();
         let config = json!({"path": dir.join(path)});
-        let row = keep(&start(Role::Errors, config.clone()).unwrap(), &dir, "t_errors").unwrap();
-        assert!(dir.join(file).exists(), "{file}");
-
-        let saved = start(Role::Saved, config).unwrap();
-        open(&saved, "t_errors", ReadMode::Table).unwrap();
-        let got = read(&saved, plan(&saved, 1, 0).unwrap()).unwrap();
-        assert_eq!((names(&got.schema), got.rows), (names(&errors_schema()), vec![row]), "{file}");
+        let errors = start(Role::Errors, config.clone()).unwrap();
+        let saved = || start(Role::Saved, config);
+        files::saved_rows_are_found_again(&errors, saved, &dir, &dir.join(file));
     }
 }
 
@@ -775,47 +614,10 @@ fn settings_are_checked() {
     }
 }
 
-/// Reads everything with bad rows kept: how many were good, and the source, line, column, content
-/// and header of each bad one.
-type Kept = (String, Option<i64>, String, String, String);
-fn kept(config: Value, columns: Option<&[&str]>, required: &[&str]) -> (usize, Vec<Kept>) {
+/// Reads everything with bad rows kept: how many were good, and each bad one.
+fn kept(config: Value, columns: Option<&[&str]>, required: &[&str]) -> (usize, Vec<BadRow>) {
     let source = start(Role::Source, config).unwrap();
-    open(&source, "t", ReadMode::Table).unwrap();
-    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-    let spec = ReadSpec {
-        columns: columns.map(list),
-        window: None,
-        target_partitions: 2,
-        max_rejected: u64::MAX,
-        required: list(required),
-        keep_rejected: true,
-    };
-    let Response::ReadPlan(plan) = source.call(Request::PlanRead { stream: 0, spec }).unwrap()
-    else {
-        panic!()
-    };
-    let good = read(&source, plan).unwrap().rows.len();
-    let dir = tempdir().unwrap();
-    let lane = LaneSpec::new(dir.path(), "bad").unwrap();
-    let capture = Capture::bind(&lane).unwrap();
-    let request = Request::ReadRejected { stream: 0, lane, run_id: "r".into() };
-    let waiting = source.send(request).unwrap();
-    let sent = capture.accept(|| None).unwrap();
-    let rows = capture.read(sent, &errors_schema()).unwrap();
-    waiting.wait().unwrap();
-    let text = |c: &Cell| match c {
-        Null => String::new(),
-        Cell::Text(text) => text.clone(),
-        other => panic!("{other:?}"),
-    };
-    let line = |c: &Cell| match c {
-        Cell::Int(n) => Some(*n),
-        _ => None,
-    };
-    let row = |r: &Row| (text(&r[3]), line(&r[4]), text(&r[5]), text(&r[7]), text(&r[9]));
-    let mut rows: Vec<_> = rows.iter().map(row).collect();
-    rows.sort();
-    (good, rows)
+    driver::bad_rows(&source, "t", columns, required).unwrap()
 }
 
 #[test]
