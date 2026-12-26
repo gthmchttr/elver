@@ -105,11 +105,8 @@ pub fn errors(
         }
         out.push(b'\n');
     }
-    let printed = if std::io::stdout().is_terminal() {
-        ui.print(&clean_lines(&String::from_utf8_lossy(&out)))
-    } else {
-        ui.write(&out)
-    };
+    let printed =
+        if std::io::stdout().is_terminal() { ui.print(&shown(&out)) } else { ui.write(&out) };
     let mut said = format!("{} from {}.", count(rows.len() as u64, "bad row"), label(&table));
     if lost > 0 {
         said += &format!(" Of {}, the content is not saved.", count(lost, "more row"));
@@ -205,6 +202,14 @@ fn rows(batch: &RecordBatch) -> Result<Vec<Row>> {
         .collect())
 }
 
+/// The rows as a terminal can show them. What is said next begins on a line of its own.
+fn shown(rows: &[u8]) -> String {
+    match rows {
+        [] => String::new(),
+        _ => clean_lines(&String::from_utf8_lossy(rows)) + "\n",
+    }
+}
+
 /// The other way round of what bytes that are not text are saved as.
 fn decode(text: &str) -> Vec<u8> {
     let digit = |b: u8| match b {
@@ -227,6 +232,12 @@ fn decode(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_on_a_terminal_end_their_line() {
+        assert_eq!(shown(b"id\n1\x1b[2J\n").matches('\n').count(), 2);
+        assert!(shown(b"id\n1\n").ends_with("1\n") && shown(b"").is_empty());
+    }
 
     #[test]
     fn coded_bytes_come_back() {
