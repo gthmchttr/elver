@@ -28,6 +28,8 @@ import service
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS = os.path.join("target", "coverage")
 FLOOR = 90
+# The crates of core that connectors are built from.
+SHARED = "elver-files,elver-protocol,elver-sdk"
 SOURCE = re.compile(r"(core/(?!testkit/)[^/]+|connectors/[^/]+)/src/.+\.rs")
 
 
@@ -53,12 +55,14 @@ def measure(name, root=ROOT):
         raise Failed(f"the tests of {name} need a server: set {wanted['variable']}")
     out = os.path.join(root, RESULTS)
     os.makedirs(out, exist_ok=True)
-    subprocess.run(
-        ["cargo", "llvm-cov", "--locked", "--continuous-mode",
-         "--lcov", "--output-path", os.path.join(out, f"{name}.lcov")],
-        cwd=os.path.join(root, "core" if name == "core" else f"connectors/{name}"),
-        check=True,
-    )
+    cwd = os.path.join(root, "core" if name == "core" else f"connectors/{name}")
+    test = ["cargo", "llvm-cov", "--locked", "--continuous-mode", "--no-report"]
+    if name != "core":
+        # Dependencies are not measured unless named, and the report would then have nothing else.
+        test += ["--dep-coverage", SHARED]
+    subprocess.run(test, cwd=cwd, check=True)
+    report = ["cargo", "llvm-cov", "report", "--lcov", "--output-path"]
+    subprocess.run([*report, os.path.join(out, f"{name}.lcov")], cwd=cwd, check=True)
 
 
 def test_lines(text):
@@ -99,9 +103,11 @@ def merge(directory, root=ROOT):
         if not os.path.exists(path):
             raise Failed(f"{name} was not measured: {path} is missing")
         found = read(path, root)
-        own = "core/" if name == "core" else f"connectors/{name}/"
-        if not any(file.startswith(own) for file in found):
-            raise Failed(f"{path} says nothing about {own}")
+        # Cargo does not build a crate again only because it is to be measured now.
+        for part in ["core/sdk/"] if name == "core" else ["core/sdk/", f"connectors/{name}/"]:
+            if not any(file.startswith(part) for file in found):
+                raise Failed(f"{path} says nothing about {part}: "
+                             "remove target/llvm-cov-target of that project and measure again")
         for file, lines in found.items():
             into = total.setdefault(file, {})
             for number, count in lines.items():
