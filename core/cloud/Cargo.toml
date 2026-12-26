@@ -1,0 +1,30 @@
+[package]
+name = "elver-cloud"
+description = "S3, Google Cloud Storage and Azure for connectors that load files (beta)"
+version = "0.0.1"
+edition.workspace = true
+# What object_store needs. Everything else in core builds with the older one of the workspace.
+rust-version = "1.95"
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+elver-sdk = { path = "../sdk", version = "0.1.0" }
+async-trait = "0.1"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+http = "1"
+# Without its default TLS, which would bring a second and larger cryptography library.
+object_store = { version = "0.14.3", default-features = false, features = ["aws-base", "azure-base", "gcp-base", "reqwest", "ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+elver-testkit = { path = "../testkit", version = "0.1.0" }
+tempfile = "3"

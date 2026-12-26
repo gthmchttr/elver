@@ -72,7 +72,7 @@ pub fn check(
     drop(waiting);
     connectors.last_words();
 
-    let problems: Vec<_> = reached.iter().filter_map(|r| r.as_ref().err());
+    let problems = reached.iter().filter_map(|r| r.as_ref().err());
     let problems: Vec<_> = problems.chain(used.as_ref().err()).collect();
     let code = if problems.is_empty() {
         0

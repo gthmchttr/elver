@@ -1,6 +1,6 @@
-//! Object stores: how one is addressed, and what `storage` in a pipeline file says about it.
+//! Object stores and the web: how one is addressed, and what `storage` in a pipeline file says about it.
 
-use crate::settings::{self, Setting, SettingKind::Text};
+use crate::settings::{self, Setting, SettingKind};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,12 +12,14 @@ pub enum Cloud {
     S3,
     Gcs,
     Azure,
+    /// A file at a web address, which can only be read.
+    Web,
 }
 
 impl Cloud {
     /// What a user may say about a store of this kind.
     pub fn settings(self) -> Vec<Setting> {
-        let text = |name, help| Setting::optional(name, Text, help);
+        let text = |name, help| Setting::optional(name, SettingKind::Text, help);
         let endpoint = text("endpoint", "Address of the server, if it is not the usual one");
         match self {
             Self::S3 => vec![
@@ -44,6 +46,20 @@ impl Cloud {
                 text("client_id", "Id of an application or a managed identity"),
                 text("client_secret", "Secret of an application").secret(),
             ],
+            Self::Web => vec![
+                Setting::optional(
+                    "headers",
+                    SettingKind::Json,
+                    "Headers to send, as for a login, like Authorization: Bearer ${TOKEN}",
+                )
+                .secret(),
+                text("query", "What follows ? in the address, if that is secret").secret(),
+                Setting::optional(
+                    "allow_http",
+                    SettingKind::Bool,
+                    "Allow http://, where anybody on the way can read and change the data",
+                ),
+            ],
         }
     }
 
@@ -52,6 +68,7 @@ impl Cloud {
             Self::S3 => "s3",
             Self::Gcs => "gs",
             Self::Azure => "az",
+            Self::Web => "https",
         }
     }
 }
@@ -60,12 +77,15 @@ impl Cloud {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Address {
     pub cloud: Cloud,
-    /// A container on Azure. Only empty in `storage`, where that means all of them.
+    /// A container on Azure, and `https://host` on the web. Only empty in `storage`, where that means
+    /// all of them.
     pub bucket: String,
     /// On Azure, if the address names it.
     pub account: Option<String>,
     /// Without `/` at either end. Empty for the whole bucket.
     pub key: String,
+    /// What follows `?` in a web address. Not shown, as some addresses have a login in it.
+    pub query: Option<String>,
 }
 
 const DFS: &str = ".dfs.core.windows.net";
@@ -94,7 +114,8 @@ impl Address {
     /// The same, but it may stand for all buckets, as `s3://` does.
     fn pattern(text: &str) -> Result<Self> {
         let refuse = |why: &str| Err(Error::config(why.to_owned()));
-        let known = "expected s3://bucket/folder, gs://bucket/folder or az://container/folder";
+        let known = "expected s3://bucket/folder, gs://bucket/folder, az://container/folder or \
+                     https://host/file";
         let Some((scheme, rest)) = text.split_once("://") else {
             return refuse(&format!("this is not an address of a cloud store: {known}"));
         };
@@ -104,6 +125,7 @@ impl Address {
             "az" | "abfss" => Cloud::Azure,
             "s3a" | "s3n" => return refuse("write s3:// in place of s3a:// or s3n://"),
             "gcs" => return refuse("write gs:// in place of gcs://"),
+            "http" | "https" => return Self::web(scheme, rest),
             "azure" | "abfs" | "wasb" | "wasbs" => {
                 return refuse("write az://container/folder for Azure")
             }
@@ -142,7 +164,51 @@ impl Address {
         if bucket.is_empty() && !key.is_empty() {
             return refuse("the address names a folder but no bucket");
         }
-        Ok(Self { cloud, bucket: bucket.into(), account, key: key.into() })
+        Ok(Self { cloud, bucket: bucket.into(), account, key: key.into(), query: None })
+    }
+
+    fn web(scheme: &str, rest: &str) -> Result<Self> {
+        let refuse = |why: &str| Err(Error::config(why.to_owned()));
+        let rest = rest.split('#').next().unwrap_or_default();
+        let (rest, query) = rest.split_once('?').map_or((rest, None), |(a, q)| (a, Some(q)));
+        let (host, key) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = host.to_ascii_lowercase();
+        // Those of presigned addresses and the usual ones of web services.
+        let secret = |pair: &str| {
+            let name = pair.split('=').next().unwrap_or_default().to_ascii_lowercase();
+            name == "sig"
+                || name == "key"
+                || ["signature", "token", "secret", "password", "apikey", "api_key", "api-key"]
+                    .iter()
+                    .any(|s| name.contains(s))
+        };
+        if host.contains('@') || query.is_some_and(|q| q.split('&').any(secret)) {
+            return refuse(
+                "the address contains credentials, which do not belong in a path: put them under \
+                 `storage` as `headers` or `query`",
+            );
+        }
+        let port = |c: char| c.is_ascii_digit();
+        let named = match host.rsplit_once(':') {
+            Some((h, p)) => name(h) && !p.is_empty() && p.chars().all(port),
+            None => name(&host),
+        };
+        if !named {
+            return refuse("a web address is like https://host/folder/file.csv");
+        }
+        if text_is_odd(key) || query.is_some_and(text_is_odd) {
+            return refuse("write spaces and other special characters in a web address as %20 and so on");
+        }
+        if key.split('/').any(|part| part == "." || part == "..") {
+            return refuse("a web address cannot contain /./ or /../");
+        }
+        Ok(Self {
+            cloud: Cloud::Web,
+            bucket: format!("{scheme}://{host}"),
+            account: None,
+            key: key.trim_end_matches('/').into(),
+            query: query.filter(|q| !q.is_empty()).map(String::from),
+        })
     }
 
     /// Whether `other` is this or something below it.
@@ -156,13 +222,18 @@ impl Address {
 
     /// The bucket alone, which is how messages name a store.
     pub fn store(&self) -> Self {
-        Self { key: String::new(), ..self.clone() }
+        self.at("")
     }
 
     /// Something else in the same bucket.
     pub fn at(&self, key: impl Into<String>) -> Self {
-        Self { key: key.into(), ..self.clone() }
+        Self { key: key.into(), query: None, ..self.clone() }
     }
+}
+
+/// Whether a web address must have it encoded.
+fn text_is_odd(text: &str) -> bool {
+    text.chars().any(|c| !c.is_ascii_graphic() || "\"<>\\^`{|}".contains(c))
 }
 
 fn name(text: &str) -> bool {
@@ -174,6 +245,7 @@ impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.account {
             Some(account) => write!(f, "abfss://{}@{account}{DFS}", self.bucket)?,
+            None if self.cloud == Cloud::Web => f.write_str(&self.bucket)?,
             None => write!(f, "{}://{}", self.cloud.scheme(), self.bucket)?,
         }
         if !self.key.is_empty() {
@@ -206,6 +278,9 @@ impl Storage {
     /// Checks one entry and keeps it. Values are never quoted in errors.
     pub fn add(&mut self, address: &str, settings: Value) -> Result<()> {
         let address = Address::pattern(address)?;
+        if address.query.is_some() {
+            return Err(Error::config("write the address without ? and what follows"));
+        }
         let settings = settings::validate(&address.cloud.settings(), settings)?;
         check(address.cloud, &settings)?;
         if address.account.is_some() && settings.get("account").is_some() {
@@ -241,10 +316,25 @@ impl Storage {
             let known = Address::pattern(address).map(|a| a.cloud.settings()).unwrap_or_default();
             for (name, value) in settings.as_object().into_iter().flatten() {
                 let harmless = known.iter().any(|s| s.name == *name && !s.secret);
-                secrets.extend(value.as_str().filter(|_| !harmless).map(String::from));
+                if !harmless {
+                    texts(value, &mut secrets);
+                }
             }
         }
         secrets
+    }
+}
+
+fn texts(value: &Value, all: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            all.push(text.clone());
+            // The second half of `Bearer abc` alone is as secret.
+            all.extend(text.split_once(' ').map(|(_, rest)| rest.to_owned()));
+        }
+        Value::Object(map) => map.values().for_each(|v| texts(v, all)),
+        Value::Array(list) => list.iter().for_each(|v| texts(v, all)),
+        _ => {}
     }
 }
 
@@ -286,6 +376,23 @@ fn check(cloud: Cloud, settings: &Value) -> Result<()> {
             needs("client_secret", "tenant_id")?;
             one_of(&["account_key", "sas_token", "client_id"])
         }
+        Cloud::Web => {
+            let headers = settings.get("headers").filter(|h| !h.is_null());
+            let word = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+            let fine = |(name, value): (&String, &Value)| {
+                let value = value.as_str().unwrap_or_default();
+                !name.is_empty()
+                    && name.chars().all(word)
+                    && !value.is_empty()
+                    && value.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+            };
+            match headers {
+                Some(h) if !h.as_object().is_some_and(|h| h.iter().all(fine)) => {
+                    refuse("setting \"headers\" must be a mapping of names to texts")
+                }
+                _ => Ok(()),
+            }
+        }
     }
 }
 
@@ -302,6 +409,8 @@ mod tests {
             "gs://b_1.c/x",
             "az://exports/x",
             "abfss://c@acct.dfs.core.windows.net/x/y",
+            "https://example.com/a%20b/x.csv.gz",
+            "http://localhost:8080/x",
         ] {
             assert_eq!(Address::parse(text).unwrap().to_string(), text);
             assert!(Address::looks_like(text));
@@ -309,6 +418,11 @@ mod tests {
         let a = Address::parse("s3://lake/raw/").unwrap();
         assert_eq!((a.key.as_str(), a.store().to_string()), ("raw", "s3://lake".into()));
         assert_eq!(a.at("x").to_string(), "s3://lake/x");
+        let sheet = "https://docs.example.com/d/e/2P-x/pub?gid=0&single=true&output=csv#part";
+        let sheet = Address::parse(sheet).unwrap();
+        assert_eq!(sheet.query.as_deref(), Some("gid=0&single=true&output=csv"));
+        assert_eq!(sheet.to_string(), "https://docs.example.com/d/e/2P-x/pub");
+        assert_eq!(sheet.store().to_string(), "https://docs.example.com");
         assert!(!Address::looks_like("data/x.csv") && !Address::looks_like("a/b://c"));
     }
 
@@ -328,6 +442,13 @@ mod tests {
             ("s3://hunter2@b/x", "contains credentials"),
             ("az://b/x?sv=1&sig=hunter2", "contains credentials"),
             ("s3://b?sig=hunter2", "contains credentials"),
+            ("https://u:hunter2@h/x", "contains credentials"),
+            ("https://h/x?a=1&X-Amz-Signature=hunter2", "contains credentials"),
+            ("https://h/x?access_token=hunter2", "contains credentials"),
+            ("https:///x", "is like https://"),
+            ("https://h:port/x", "is like https://"),
+            ("https://h/a b", "as %20"),
+            ("https://h/a/../b", "cannot contain"),
             ("s3://b*/x", "only letters"),
             ("s3://b/x//y", "cannot contain //"),
             ("s3://b/../y", "cannot contain //"),
@@ -392,6 +513,10 @@ mod tests {
             ("az://b", json!({"client_secret": h, "client_id": h}), "needs \"tenant_id\""),
             ("abfss://b@a.dfs.core.windows.net", json!({"account": h}), "already"),
             ("s3://b", json!(h), "mapping"),
+            ("https://h", json!({"headers": h}), "mapping of names"),
+            ("https://h", json!({"headers": {"A": 1}}), "mapping of names"),
+            ("https://h", json!({"headers": {"A": "hunter2\nB: x"}}), "mapping of names"),
+            ("https://h/x?a=1", json!({"allow_http": true}), "without ?"),
         ] {
             let e = Storage::default().add(address, settings.clone()).unwrap_err().message;
             assert!(e.contains(part) && !e.contains(h), "{settings}: {e}");
@@ -402,16 +527,23 @@ mod tests {
 
     #[test]
     fn secrets_are_known_and_hidden() {
-        for cloud in [Cloud::S3, Cloud::Gcs, Cloud::Azure] {
+        for cloud in [Cloud::S3, Cloud::Gcs, Cloud::Azure, Cloud::Web] {
             let address = format!("{}://b", cloud.scheme());
             for s in cloud.settings() {
-                let sent = json!({ address.as_str(): { s.name.as_str(): "hunter2" } });
+                let value = match s.name.as_str() {
+                    "headers" => json!({"X-Key": "hunter2"}),
+                    _ => json!("hunter2"),
+                };
+                let sent = json!({ address.as_str(): { s.name.as_str(): value } });
                 let storage: Storage = serde_json::from_value(sent).unwrap();
                 assert!(!format!("{storage:?}").contains("hunter2"));
                 assert_eq!(!storage.secrets().is_empty(), s.secret, "{}", s.name);
                 assert_eq!(storage.all().count(), 1);
             }
         }
+        let login = json!({"https://h": {"headers": {"Authorization": "Bearer abc"}}});
+        let login: Storage = serde_json::from_value(login).unwrap();
+        assert_eq!(login.secrets(), ["Bearer abc", "abc"]);
         // From a newer version, say.
         let odd: Storage = serde_json::from_value(json!({"r2://b": {"region": "x"}})).unwrap();
         assert_eq!(odd.secrets(), ["x"]);

@@ -1,7 +1,7 @@
 # Core crates only. Connectors are independent projects and must never join this workspace.
 [workspace]
 resolver = "2"
-members = ["protocol", "sdk", "files", "testkit", "config", "runner", "cli"]
+members = ["protocol", "sdk", "cloud", "files", "testkit", "config", "runner", "cli"]
 
 [workspace.package]
 version = "0.1.0"
