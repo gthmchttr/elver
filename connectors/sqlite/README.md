@@ -13,6 +13,7 @@ sqlite: { path: app.db }
 | `path` | both | yes | | The database file. A sink creates it if it does not exist. `:memory:` and `file:` URIs are refused. |
 | `busy_timeout` | both | no | 10 | Seconds to wait for another program that holds the database. After that the run fails and is retried. |
 | `types` | source | no | | Types for columns whose declaration does not say what they hold, such as `{"at": "unix_millis"}`, or `{"events.at": "unix_millis"}` for the column of one table. |
+| `where` | source | no | all rows | Read only rows for which this condition is true, such as `status = 'paid'`. As in SQLite, any number but 0 is true. A name in double quotes must be a column. |
 
 A stream is a table or view. SQLite has no schemas: give the name alone (`main.name` also works). As a destination it calls `sales.orders` of another database `sales_orders`, and a table of that database's default schema just `orders`.
 

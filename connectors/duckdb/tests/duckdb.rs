@@ -772,3 +772,48 @@ fn bad_rows_commit_with_the_data() {
 fn constraints_of_the_user_stay() {
     outside(|db| db.check_constraints_stay());
 }
+
+fn filtered(path: &Path, filter: &str) -> Client {
+    let client = Client::spawn(Command::new(env!("CARGO_BIN_EXE_elver-connector-duckdb")), LIMIT);
+    let config = json!({ "path": path, "where": filter });
+    let configure = Request::Configure { role: Role::Source, config, streams: vec![] };
+    let client = client.unwrap();
+    client.call(configure).unwrap();
+    client
+}
+
+#[test]
+fn a_filter_is_one_condition_and_runs_nothing_else() {
+    let files = Files::new();
+    let table = "CREATE TABLE t AS SELECT i AS id, i % 2 = 0 AS even FROM range(9) r(i); \
+                 CREATE VIEW v AS SELECT id + 1 AS id FROM t";
+    let path = files.db("a.db", table);
+    let written = files.dir.path().join("written.csv");
+    let copy = format!("1 = 1); COPY t TO '{}'; SELECT (1", written.display());
+    for (wrong, says) in [
+        (copy.as_str(), "more than one"),
+        ("id", "gives BIGINT"),
+        ("'x' || id", "gives VARCHAR"),
+        ("id = ?", "parameters"),
+        ("id = $1", "parameters"),
+        ("even AND", "syntax error"),
+        ("evn", "evn"),
+    ] {
+        let e = open(&filtered(&path, wrong), "t", None).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{wrong}: {e}");
+        assert!(e.message.contains(says) && e.message.contains("\"t\""), "{wrong}: {e}");
+    }
+    assert!(!written.exists());
+
+    for (name, filter, expected) in [("t", "even -- only", 5), ("v", "id > 5", 4)] {
+        let source = filtered(&path, filter);
+        let Response::Streams { streams } = source.call(Request::Discover).unwrap() else {
+            panic!("no streams")
+        };
+        let info = streams.into_iter().find(|s| s.id.name == name).unwrap();
+        assert_eq!((info.est_rows, info.filter.unwrap().refused), (None, None));
+        open(&source, name, None).unwrap();
+        let plan = plan(&source, spec(4)).unwrap();
+        assert_eq!(read(&files, &source, &plan).unwrap().0.len(), expected, "{name}");
+    }
+}

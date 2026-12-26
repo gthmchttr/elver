@@ -3,7 +3,7 @@
 use crate::types::PgType;
 use crate::wire::{Connection, Rows};
 use elver_sdk::protocol::ColumnType;
-use elver_sdk::sql::{not_own, Table};
+use elver_sdk::sql::{not_own, Table, Where};
 use elver_sdk::{Error, ErrorClass, Result};
 use std::collections::HashMap;
 
@@ -21,6 +21,8 @@ pub struct Relation {
     pub unique: Vec<String>,
     pub rows: Option<u64>,
     pub bytes: Option<u64>,
+    /// The user wants only these rows.
+    pub filter: Option<Where>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +52,11 @@ impl Column {
 }
 
 impl Relation {
+    /// `condition`, for the rows that are read at all.
+    pub fn narrowed(&self, condition: &str) -> String {
+        Where::and(self.filter.as_ref(), condition)
+    }
+
     pub fn column(&self, name: &str) -> Result<&Column> {
         let found = self.columns.iter().find(|c| c.name == name);
         found.ok_or_else(|| {
@@ -190,6 +197,7 @@ fn relations(db: &mut Connection, condition: &str, params: &[&str]) -> Result<Ve
             unique: names(next()),
             rows: next().and_then(|v| v.parse().ok()),
             bytes: next().and_then(|v| v.parse().ok()),
+            filter: None,
         });
     }
     let oids: Vec<u32> = all.iter().map(|r| r.oid).collect();
