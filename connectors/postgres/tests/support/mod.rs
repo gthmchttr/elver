@@ -5,8 +5,9 @@
 #![allow(dead_code)] // each test program uses its own part
 
 use elver_sdk::protocol::{client::Client, *};
-use elver_testkit::data::Row;
-use elver_testkit::peer::Capture;
+use elver_testkit::driver;
+#[allow(unused_imports)] // each test program uses its own part
+pub use elver_testkit::driver::{finish, plan, read, spec, Lanes};
 use postgres::NoTls;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -14,7 +15,6 @@ use std::net::{Shutdown, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
-use tempfile::TempDir;
 
 pub fn server() -> String {
     let url = std::env::var("ELVER_TEST_POSTGRES");
@@ -123,98 +123,14 @@ pub fn stream(name: &str) -> StreamId {
     }
 }
 
-/// A directory for lane sockets.
-pub struct Lanes(TempDir);
-
-impl Lanes {
-    pub fn new() -> Self {
-        Self(tempfile::Builder::new().prefix("elv").tempdir().unwrap())
-    }
-    pub fn path(&self) -> &std::path::Path {
-        self.0.path()
-    }
-    pub fn next(&self) -> LaneSpec {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        LaneSpec::new(self.0.path(), &NEXT.fetch_add(1, Relaxed).to_string()).unwrap()
-    }
-}
-
 pub fn open(
     source: &Client,
     names: &[&str],
     cursor: Option<&str>,
     mode: ReadMode,
 ) -> Result<Vec<Option<CursorBounds>>> {
-    let open = |n: &&str| StreamOpen { stream: stream(n), cursor: cursor.map(Into::into) };
-    let streams = names.iter().map(open).collect();
-    match source.call(Request::OpenRead(OpenSpec { streams, mode }))? {
-        Response::ReadOpened(opened) => Ok(opened.cursors),
-        other => panic!("{other:?}"),
-    }
-}
-
-pub fn spec(partitions: u32) -> ReadSpec {
-    ReadSpec {
-        columns: None,
-        window: None,
-        target_partitions: partitions,
-        max_rejected: 0,
-        required: vec![],
-        keep_rejected: false,
-    }
-}
-
-pub fn plan(source: &Client, stream: u32, spec: ReadSpec) -> Result<StreamPlan> {
-    match source.call(Request::PlanRead { stream, spec })? {
-        Response::ReadPlan(plan) => Ok(plan),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// Reads every partition of a planned stream at the same time. Rows come in order of partitions.
-pub fn read(source: &Client, stream: u32, plan: &StreamPlan) -> Result<(Vec<Row>, Rejected)> {
-    let schema = plan.lane_schema()?;
-    let lanes = Lanes::new();
-    let one = |partition: Partition| -> Result<(Vec<Row>, Rejected)> {
-        let lane = lanes.next();
-        let capture = Capture::bind(&lane)?;
-        let waiting = source.send(Request::ReadPartition { stream, partition, lane })?;
-        let mut early = None;
-        let got = capture
-            .accept(|| {
-                early = waiting.wait_timeout(Duration::ZERO);
-                early.as_ref().and_then(|r| r.as_ref().err().cloned())
-            })
-            .and_then(|s| capture.read(s, &schema));
-        let reply = match early {
-            Some(reply) => reply,
-            None => waiting.wait(),
-        };
-        match reply? {
-            Response::Read { rejected, .. } => Ok((got?, rejected)),
-            other => panic!("{other:?}"),
-        }
-    };
-    let (mut rows, mut all) = (vec![], Rejected::default());
-    std::thread::scope(|scope| {
-        let one = &one;
-        let parts: Vec<_> =
-            plan.partitions.iter().cloned().map(|p| scope.spawn(move || one(p))).collect();
-        for part in parts {
-            let (more, rejected) = part.join().unwrap()?;
-            rows.extend(more);
-            all.count += rejected.count;
-            all.samples.extend(rejected.samples);
-        }
-        Ok((rows, all))
-    })
-}
-
-pub fn finish(source: &Client) -> Result<ReadEnd> {
-    match source.call(Request::FinishRead)? {
-        Response::ReadFinished(end) => Ok(end),
-        other => panic!("{other:?}"),
-    }
+    let streams: Vec<_> = names.iter().map(|n| stream(n)).collect();
+    driver::open(source, &streams, cursor, mode)
 }
 
 /// Host and port of the test server.

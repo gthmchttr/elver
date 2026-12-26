@@ -7,6 +7,7 @@ use duckdb::Connection;
 use elver_sdk::protocol::{ColumnType as T, Error, Result};
 use elver_testkit::conformance::{self, Change, Harness, Options, Sandbox, Staged};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::text;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,12 +71,10 @@ fn bind(ty: &T, cell: &Cell) -> (String, Value) {
         Cell::Float(bits) => Value::Double(f64::from_bits(*bits)),
         Cell::Decimal(unscaled) => {
             let T::Decimal { scale, .. } = ty else { panic!("a decimal in {ty:?}") };
-            Value::Text(decimal_text(unscaled, *scale as usize))
+            Value::Text(text::decimal(unscaled, *scale))
         }
         Cell::Text(v) => Value::Text(v.clone()),
-        Cell::Bytes(v) if *ty == T::Uuid => {
-            Value::Text(v.iter().map(|b| format!("{b:02x}")).collect())
-        }
+        Cell::Bytes(v) if *ty == T::Uuid => Value::Text(text::hex(v)),
         Cell::Bytes(v) => Value::Blob(v.clone()),
     };
     let sql = match ty {
@@ -86,17 +85,6 @@ fn bind(ty: &T, cell: &Cell) -> (String, Value) {
         _ => format!("CAST(? AS {})", duck(ty)),
     };
     (sql, value)
-}
-
-fn decimal_text(unscaled: &str, scale: usize) -> String {
-    let (sign, digits) = match unscaled.strip_prefix('-') {
-        Some(digits) => ("-", digits),
-        None => ("", unscaled),
-    };
-    let digits = format!("{digits:0>width$}", width = scale + 1);
-    let (whole, fraction) = digits.split_at(digits.len() - scale);
-    let dot = if fraction.is_empty() { "" } else { "." };
-    format!("{sign}{whole}{dot}{fraction}")
 }
 
 fn insert(connection: &Connection, table: &TableDef, rows: &[Row]) -> support::Result<()> {
@@ -153,17 +141,12 @@ impl Sandbox for File {
     fn apply(&self, table: &TableDef, changes: &[Change]) -> Result<()> {
         support::write(&self.0, |connection| {
             for change in changes {
-                match change {
-                    Change::Insert(row) => insert(connection, table, std::slice::from_ref(row))?,
-                    Change::Delete(row) => delete(connection, table, row)?,
-                    Change::Update(row) | Change::Rekey { from: row, .. } => {
-                        delete(connection, table, row)?;
-                        let new = match change {
-                            Change::Rekey { to, .. } => to,
-                            _ => row,
-                        };
-                        insert(connection, table, std::slice::from_ref(new))?;
-                    }
+                let (gone, new) = change.parts();
+                if let Some(row) = gone {
+                    delete(connection, table, row)?;
+                }
+                if let Some(row) = new {
+                    insert(connection, table, std::slice::from_ref(row))?;
                 }
             }
             Ok(())
@@ -243,14 +226,7 @@ fn cell(ty: &T, value: Value) -> Result<Cell> {
         (_, Value::Boolean(v)) => Cell::Bool(v),
         (_, Value::BigInt(v)) => Cell::Int(v),
         (_, Value::Double(v)) => Cell::float(v),
-        (T::Decimal { scale, .. }, Value::Text(v)) => {
-            let fraction = v.split_once('.').map_or(0, |(_, f)| f.len());
-            if fraction != *scale as usize {
-                return Err(Error::fatal(format!("decimal {v} does not have scale {scale}")));
-            }
-            let unscaled: i128 = v.replace('.', "").parse().map_err(|_| Error::fatal("decimal"))?;
-            Cell::decimal(unscaled)
-        }
+        (T::Decimal { scale, .. }, Value::Text(v)) => text::exact_decimal(&v, *scale)?,
         (_, Value::Text(v)) => Cell::Text(v),
         (_, Value::Blob(v)) => Cell::Bytes(v),
         (_, other) => return Err(Error::fatal(format!("unexpected value {other:?}"))),

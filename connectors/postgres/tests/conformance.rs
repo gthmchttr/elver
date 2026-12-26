@@ -5,6 +5,7 @@ mod support;
 use elver_sdk::protocol::{ColumnType as T, Error, Field, Result, Role};
 use elver_testkit::conformance::{self, Change, Harness, Options, Sandbox, Staged};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::text;
 use postgres::Client;
 use std::path::Path;
 use std::process::Command;
@@ -58,19 +59,8 @@ fn name(ty: &T) -> String {
     .into()
 }
 
-fn decimal_text(unscaled: &str, scale: usize) -> String {
-    let (sign, digits) = match unscaled.strip_prefix('-') {
-        Some(digits) => ("-", digits),
-        None => ("", unscaled),
-    };
-    let digits = format!("{digits:0>width$}", width = scale + 1);
-    let (whole, fraction) = digits.split_at(digits.len() - scale);
-    format!("{sign}{whole}.{fraction}")
-}
-
 fn literal(ty: &T, cell: &Cell) -> String {
-    let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let text = match cell {
+    let value = match cell {
         Cell::Null => return "NULL".into(),
         Cell::Bool(v) => v.to_string(),
         Cell::Int(v) => match ty {
@@ -90,13 +80,13 @@ fn literal(ty: &T, cell: &Cell) -> String {
         Cell::Float(bits) => format!("{:?}", f64::from_bits(*bits)).replace("inf", "Infinity"),
         Cell::Decimal(unscaled) => {
             let T::Decimal { scale, .. } = ty else { panic!("a decimal in {ty:?}") };
-            decimal_text(unscaled, *scale as usize)
+            text::decimal(unscaled, *scale)
         }
         Cell::Text(v) => v.replace('\'', "''"),
-        Cell::Bytes(v) if *ty == T::Uuid => hex(v),
-        Cell::Bytes(v) => format!("\\x{}", hex(v)),
+        Cell::Bytes(v) if *ty == T::Uuid => text::hex(v),
+        Cell::Bytes(v) => format!("\\x{}", text::hex(v)),
     };
-    format!("'{text}'::{}", name(ty))
+    format!("'{value}'::{}", name(ty))
 }
 
 fn insert(db: &mut postgres::Transaction, table: &TableDef, rows: &[Row]) -> Result<()> {
@@ -258,10 +248,7 @@ fn cell(ty: &T, value: Option<String>) -> Cell {
         T::Float32 => Cell::float(f64::from(value.parse::<f32>().unwrap())),
         T::Float64 => Cell::float(value.parse().unwrap()),
         T::Decimal { .. } => Cell::decimal(value.replace('.', "").parse().unwrap()),
-        T::Binary | T::Uuid => {
-            let byte = |i| u8::from_str_radix(&value[i..i + 2], 16).unwrap();
-            Cell::Bytes((0..value.len()).step_by(2).map(byte).collect())
-        }
+        T::Binary | T::Uuid => Cell::Bytes(text::unhex(&value).unwrap()),
         T::Text | T::NumericText | T::Json => Cell::Text(value),
     }
 }

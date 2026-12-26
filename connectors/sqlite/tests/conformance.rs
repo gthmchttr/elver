@@ -4,6 +4,7 @@
 use elver_sdk::protocol::{ColumnType as T, Error, Field, Result, Role};
 use elver_testkit::conformance::{self, Change, Harness, Options, Sandbox, Staged};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::text;
 use rusqlite::types::Value;
 use rusqlite::{params_from_iter, Connection};
 use serde_json::json;
@@ -88,14 +89,10 @@ fn bind(ty: &T, cell: &Cell) -> (String, Value) {
         Cell::Float(bits) => Value::Real(f64::from_bits(*bits)),
         Cell::Decimal(unscaled) => {
             let T::Decimal { scale, .. } = ty else { panic!("a decimal in {ty:?}") };
-            Value::Text(decimal_text(unscaled, *scale as usize))
+            Value::Text(text::decimal(unscaled, *scale))
         }
         Cell::Text(v) => Value::Text(v.clone()),
-        Cell::Bytes(v) if *ty == T::Uuid => {
-            let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
-            let parts = [&hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]];
-            Value::Text(parts.join("-"))
-        }
+        Cell::Bytes(v) if *ty == T::Uuid => Value::Text(text::uuid(v)),
         Cell::Bytes(v) => Value::Blob(v.clone()),
     };
     // Whole seconds and the rest of them, for numbers below zero too.
@@ -112,17 +109,6 @@ fn bind(ty: &T, cell: &Cell) -> (String, Value) {
         _ => "?1".into(),
     };
     (sql, value)
-}
-
-fn decimal_text(unscaled: &str, scale: usize) -> String {
-    let (sign, digits) = match unscaled.strip_prefix('-') {
-        Some(digits) => ("-", digits),
-        None => ("", unscaled),
-    };
-    let digits = format!("{digits:0>width$}", width = scale + 1);
-    let (whole, fraction) = digits.split_at(digits.len() - scale);
-    let dot = if fraction.is_empty() { "" } else { "." };
-    format!("{sign}{whole}{dot}{fraction}")
 }
 
 fn insert(connection: &Connection, table: &TableDef, rows: &[Row]) -> rusqlite::Result<()> {
@@ -200,17 +186,12 @@ impl Sandbox for File {
     fn apply(&self, table: &TableDef, changes: &[Change]) -> Result<()> {
         transaction(&self.0, |connection| {
             for change in changes {
-                match change {
-                    Change::Insert(row) => insert(connection, table, std::slice::from_ref(row))?,
-                    Change::Delete(row) => delete(connection, table, row)?,
-                    Change::Update(row) | Change::Rekey { from: row, .. } => {
-                        delete(connection, table, row)?;
-                        let new = match change {
-                            Change::Rekey { to, .. } => to,
-                            _ => row,
-                        };
-                        insert(connection, table, std::slice::from_ref(new))?;
-                    }
+                let (gone, new) = change.parts();
+                if let Some(row) = gone {
+                    delete(connection, table, row)?;
+                }
+                if let Some(row) = new {
+                    insert(connection, table, std::slice::from_ref(row))?;
                 }
             }
             Ok(())
@@ -300,14 +281,7 @@ fn cell(ty: &T, value: Value) -> Result<Cell> {
         (T::Int16 | T::Int32 | T::Int64 | T::Date | T::Time, Value::Integer(v)) => Cell::Int(v),
         (T::Timestamp { .. }, Value::Integer(v)) => Cell::Int(v),
         (T::Float32 | T::Float64, Value::Real(v)) => Cell::float(v),
-        (T::Decimal { scale, .. }, Value::Text(v)) => {
-            let fraction = v.split_once('.').map_or(0, |(_, f)| f.len());
-            if fraction != *scale as usize {
-                return Err(Error::fatal(format!("decimal {v} does not have scale {scale}")));
-            }
-            let unscaled: i128 = v.replace('.', "").parse().map_err(|_| Error::fatal("decimal"))?;
-            Cell::decimal(unscaled)
-        }
+        (T::Decimal { scale, .. }, Value::Text(v)) => text::exact_decimal(&v, *scale)?,
         (T::NumericText | T::Text | T::Json, Value::Text(v)) => Cell::Text(v),
         (T::Binary | T::Uuid, Value::Blob(v)) => Cell::Bytes(v),
         (_, other) => return Err(Error::fatal(format!("a {ty:?} column holds {other:?}"))),

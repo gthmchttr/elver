@@ -6,39 +6,32 @@ use duckdb::types::Value;
 use duckdb::Connection;
 use elver_sdk::protocol::{client::Client, ColumnType as T, *};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::driver::{self, spec, stream, Lanes, Loader};
 use elver_testkit::errors::{kept, Outside};
-use elver_testkit::peer::{Capture, Feed};
-use elver_testkit::{lock, Load};
+use elver_testkit::lock;
+use elver_testkit::peer::Feed;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 use tempfile::TempDir;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
-/// Lane sockets need names nothing used before.
-fn lane(files: &Files) -> Result<LaneSpec> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    Ok(LaneSpec::new(files.dir.path(), &NEXT.fetch_add(1, Relaxed).to_string())?)
-}
-
 fn connector(role: Role, path: &Path) -> Client {
-    let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-duckdb"));
-    let client = Client::spawn(command, LIMIT).unwrap();
     let config = json!({ "path": path });
-    client.call(Request::Configure { role, config, streams: vec![] }).unwrap();
-    client
+    driver::start(env!("CARGO_BIN_EXE_elver-connector-duckdb"), role, &config, &[]).unwrap()
 }
 
 struct Files {
     dir: TempDir,
+    lanes: Lanes,
 }
 
 impl Files {
     fn new() -> Self {
-        Self { dir: tempfile::Builder::new().prefix("elv").tempdir().unwrap() }
+        let dir = tempfile::Builder::new().prefix("elv").tempdir().unwrap();
+        Self { dir, lanes: Lanes::new() }
     }
     fn db(&self, name: &str, sql: &str) -> PathBuf {
         let path = self.dir.path().join(name);
@@ -63,83 +56,25 @@ fn query(path: &Path, sql: &str) -> Vec<String> {
     rows
 }
 
-fn stream(name: &str) -> StreamId {
-    StreamId { namespace: None, name: name.into() }
-}
-
 fn open(source: &Client, name: &str, cursor: Option<&str>) -> Result<Vec<Option<CursorBounds>>> {
-    let streams = vec![StreamOpen { stream: stream(name), cursor: cursor.map(Into::into) }];
-    let spec = OpenSpec { streams, mode: ReadMode::Table };
-    match source.call(Request::OpenRead(spec))? {
-        Response::ReadOpened(opened) => Ok(opened.cursors),
-        other => panic!("{other:?}"),
-    }
-}
-
-fn spec(partitions: u32) -> ReadSpec {
-    ReadSpec {
-        columns: None,
-        window: None,
-        target_partitions: partitions,
-        max_rejected: 0,
-        required: vec![],
-        keep_rejected: false,
-    }
+    driver::open(source, &[stream(name)], cursor, ReadMode::Table)
 }
 
 fn plan(source: &Client, spec: ReadSpec) -> Result<StreamPlan> {
-    match source.call(Request::PlanRead { stream: 0, spec })? {
-        Response::ReadPlan(plan) => Ok(plan),
-        other => panic!("{other:?}"),
-    }
+    driver::plan(source, 0, spec)
 }
 
-/// Reads every partition of a planned stream, one after the other.
-fn read(files: &Files, source: &Client, plan: &StreamPlan) -> Result<(Vec<Row>, u64)> {
-    let schema = plan.lane_schema()?;
-    let (mut rows, mut rejected) = (vec![], 0);
-    for partition in plan.partitions.clone() {
-        let lane = lane(files)?;
-        let capture = Capture::bind(&lane)?;
-        let waiting = source.send(Request::ReadPartition { stream: 0, partition, lane })?;
-        let mut early = None;
-        let got = capture
-            .accept(|| {
-                early = waiting.wait_timeout(Duration::ZERO);
-                early.as_ref().and_then(|r| r.as_ref().err().cloned())
-            })
-            .and_then(|s| capture.read(s, &schema));
-        let reply = match early {
-            Some(reply) => reply,
-            None => waiting.wait(),
-        };
-        match reply? {
-            Response::Read { rejected: r, .. } => rejected += r.count,
-            other => panic!("{other:?}"),
-        }
-        rows.extend(got?);
-    }
+/// Every row of a planned stream, sorted, and how many were rejected.
+fn read(source: &Client, plan: &StreamPlan) -> Result<(Vec<Row>, u64)> {
+    let (mut rows, rejected) = driver::read(source, 0, plan)?;
     rows.sort();
-    Ok((rows, rejected))
+    Ok((rows, rejected.count))
 }
 
 /// Loads tables from one file into another, as the runner would.
 fn copy(from: &Path, to: &Path, names: &[&str], mode: WriteMode, run_id: &str) -> Result<()> {
     let (source, sink) = (connector(Role::Source, from), connector(Role::Sink, to));
-    let streams: Vec<_> = names.iter().map(|n| stream(n)).collect();
-    let lanes = tempfile::Builder::new().prefix("elv").tempdir()?;
-    let load = Load {
-        source: &source,
-        sink: &sink,
-        streams: &streams,
-        run_id,
-        mode,
-        resume: None,
-        partitions: 4,
-        max_rejected: 0,
-        lanes: lanes.path(),
-    };
-    load.run().map(drop)
+    driver::copy(&source, &sink, names, mode, run_id, 4)
 }
 
 /// One load of rows straight into the sink.
@@ -153,33 +88,13 @@ fn put(
 ) -> Result<()> {
     let sink = connector(Role::Sink, path);
     // Every load is a run of its own.
-    let run = lane(files)?.token;
-    let status = lock(&sink, &[stream(&table.name)], &run)?;
-    let alter = match &status[0].schema {
-        Some(existing) => table.schema.changes_for(existing)?,
-        None => vec![],
-    };
-    let load = StreamLoad {
-        schema: table.schema.clone(),
-        mode,
-        key: table.key.clone(),
-        changes: false,
-        alter,
-        dedup_cursor: dedup.map(Into::into),
-        errors: false,
-    };
-    sink.call(Request::Prepare { streams: vec![load] })?;
-    let lane = lane(files)?;
-    sink.call(Request::BindLane { lane: lane.clone() })?;
-    let slot = Slot { stream: 0, partition: 0, chunk: 0 };
-    let waiting = sink.send(Request::WriteLane { lane: lane.clone(), slot })?;
-    let mut feed = Feed::connect(&lane, &table.schema)?;
-    feed.send(rows)?;
-    let sent = feed.finish()?;
-    waiting.wait()?;
-    let commit = StreamCommit { staged_rows: sent, state: json!({}) };
-    sink.call(Request::Commit(CommitSpec { chunk: 0, last: true, streams: vec![commit] }))?;
-    Ok(())
+    let run = files.lanes.next().token;
+    let (loader, status) = Loader::lock(sink, &table.name, &run)?;
+    let mut load = driver::stream_load(table, mode, &status)?;
+    load.dedup_cursor = dedup.map(Into::into);
+    loader.client.call(Request::Prepare { streams: vec![load] })?;
+    loader.write(table, 0, rows)?;
+    loader.commit(0, true, rows.len())
 }
 
 fn text_row(values: &[&str]) -> Row {
@@ -224,7 +139,7 @@ fn duckdbs_own_types_are_read_exactly() {
     expected.extend([Json, Json, Json, Json, Json, T::Uuid, zoned, T::Time]);
     assert_eq!(types, expected);
 
-    let (rows, _) = read(&files, &source, &plan).unwrap();
+    let (rows, _) = read(&source, &plan).unwrap();
     let text = Cell::text;
     let uuid: Vec<u8> = (0..16).map(|i| i * 0x11).collect();
     let values = [
@@ -291,18 +206,18 @@ fn values_only_duckdb_has_are_bad_rows() {
         let sql = format!("CREATE TABLE t (v {ty}); INSERT INTO t VALUES ({value}), (NULL)");
         let source = connector(Role::Source, &files.db(&format!("{i}.db"), &sql));
         open(&source, "t", None).unwrap();
-        let failed = read(&files, &source, &plan(&source, spec(1)).unwrap()).unwrap_err();
+        let failed = read(&source, &plan(&source, spec(1)).unwrap()).unwrap_err();
         assert_eq!(failed.class, ErrorClass::BadRows, "{ty} {value}: {failed}");
         open(&source, "t", None).unwrap();
         let allowed = ReadSpec { max_rejected: 1, ..spec(1) };
-        let (rows, rejected) = read(&files, &source, &plan(&source, allowed).unwrap()).unwrap();
+        let (rows, rejected) = read(&source, &plan(&source, allowed).unwrap()).unwrap();
         assert_eq!((rows, rejected), (vec![vec![Cell::Null]], 1), "{ty} {value}");
     }
     // Words that only look like it stay.
     let sql = "CREATE TABLE t (v VARCHAR[]); INSERT INTO t VALUES (['nan', 'Infinity'])";
     let source = connector(Role::Source, &files.db("words.db", sql));
     open(&source, "t", None).unwrap();
-    let (rows, _) = read(&files, &source, &plan(&source, spec(1)).unwrap()).unwrap();
+    let (rows, _) = read(&source, &plan(&source, spec(1)).unwrap()).unwrap();
     assert_eq!(rows, [[Cell::text(r#"["nan","Infinity"]"#)]]);
 }
 
@@ -321,7 +236,7 @@ fn large_tables_views_and_a_column_called_rowid_are_read_completely() {
         open(&source, name, None).unwrap();
         let plan = plan(&source, spec(8)).unwrap();
         assert_eq!(plan.partitions.len(), partitions, "{name}");
-        let (mut got, _) = read(&files, &source, &plan).unwrap();
+        let (mut got, _) = read(&source, &plan).unwrap();
         assert_eq!(got.len(), rows, "{name}");
         if name != "named" {
             got.dedup();
@@ -347,9 +262,9 @@ fn a_window_in_a_small_part_of_a_table_is_shared_by_all_lanes() {
     assert_eq!(plan.partitions.len(), 4);
     for partition in &plan.partitions {
         let one = StreamPlan { partitions: vec![partition.clone()], ..plan.clone() };
-        assert!(read(&files, &source, &one).unwrap().0.len() > 20_000, "{partition:?}");
+        assert!(read(&source, &one).unwrap().0.len() > 20_000, "{partition:?}");
     }
-    let (rows, _) = read(&files, &source, &plan).unwrap();
+    let (rows, _) = read(&source, &plan).unwrap();
     let expected: Vec<Row> = (500_000..600_000).map(|v| vec![Cell::Int(v)]).collect();
     assert_eq!(rows, expected);
 }
@@ -378,7 +293,7 @@ fn cursors_work_on_duckdbs_number_and_timestamp_types() {
             include_nulls: false,
         };
         let only = ReadSpec { columns: Some(vec!["f".into()]), window: Some(window), ..spec(1) };
-        let (rows, _) = read(&files, &source, &plan(&source, only).unwrap()).unwrap();
+        let (rows, _) = read(&source, &plan(&source, only).unwrap()).unwrap();
         assert_eq!(rows, [[Cell::float(2.0)]], "{cursor}");
     }
     assert_eq!(open(&source, "t", Some("f")).unwrap_err().class, ErrorClass::Config);
@@ -540,7 +455,7 @@ fn a_first_append_survives_a_kill_in_any_commit() {
             let mut died = false;
             while chunk < 2 && !died {
                 for (i, name) in (0..).zip(names) {
-                    let lane = lane(&files).unwrap();
+                    let lane = files.lanes.next();
                     sink.call(Request::BindLane { lane: lane.clone() }).unwrap();
                     let slot = Slot { stream: i, partition: 0, chunk };
                     let write = Request::WriteLane { lane: lane.clone(), slot };
@@ -677,7 +592,7 @@ fn a_schema_may_be_named_like_the_file() {
     }
     let source = connector(Role::Source, &to);
     open(&source, "sales", None).unwrap();
-    assert_eq!(read(&files, &source, &plan(&source, spec(2)).unwrap()).unwrap().0.len(), 2);
+    assert_eq!(read(&source, &plan(&source, spec(2)).unwrap()).unwrap().0.len(), 2);
 
     let named = files.dir.path().join("lake.db");
     let table = TableDef::new("t", &[("id", T::Int64)], &[]);
@@ -737,7 +652,7 @@ fn a_rejected_row_is_kept_once_and_as_it_is_in_the_file() {
     open(&source, "t", None).unwrap();
     let spec =
         ReadSpec { max_rejected: 9, required: vec!["v".into()], keep_rejected: true, ..spec(1) };
-    let (rows, rejected) = read(&files, &source, &plan(&source, spec).unwrap()).unwrap();
+    let (rows, rejected) = read(&source, &plan(&source, spec).unwrap()).unwrap();
     assert_eq!((rows.len(), rejected), (1, 2));
     let kept = kept(&source, files.dir.path()).unwrap();
     let raw: Vec<_> = kept.iter().map(|k| k.raw.as_deref().unwrap()).collect();

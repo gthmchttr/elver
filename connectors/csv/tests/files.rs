@@ -2,96 +2,38 @@
 
 mod common;
 
-use common::{content, from_text, put, read_files, visible};
+use common::{from_text, read_files, Csv};
 use elver_sdk::protocol::{client::Client, *};
 use elver_testkit::data::{Cell, Row, TableDef};
-use elver_testkit::peer::{Capture, Feed};
-use elver_testkit::{lock, lookup, Load};
+use elver_testkit::driver::{self, spec, stream as id, BadRow, Got, Loader};
+use elver_testkit::files::{self, below, content, put, visible};
+use elver_testkit::peer::Capture;
+use elver_testkit::{lookup, Load};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
-use tempfile::{tempdir, TempDir};
+use tempfile::tempdir;
 use ColumnType as T;
 
+const PROGRAM: &str = env!("CARGO_BIN_EXE_elver-connector-csv");
+
 fn start(role: Role, config: Value) -> Result<Client> {
-    let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-csv"));
-    let client = Client::spawn(command, Duration::from_secs(20))?;
-    client.call(Request::Configure { role, config, streams: vec![] })?;
-    Ok(client)
+    driver::start(PROGRAM, role, &config, &[])
 }
 
 fn start_with(role: Role, config: &Value, own: &[(&str, Value)]) -> Result<Client> {
-    let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-csv"));
-    let client = Client::spawn(command, Duration::from_secs(20))?;
-    let own = own.iter().map(|(s, v)| StreamSettings { stream: id(s), settings: v.clone() });
-    client.call(Request::Configure { role, config: config.clone(), streams: own.collect() })?;
-    Ok(client)
+    driver::start(PROGRAM, role, config, own)
 }
 
 fn discover(config: Value) -> Result<Vec<StreamInfo>> {
-    match start(Role::Source, config)?.call(Request::Discover)? {
-        Response::Streams { streams } => Ok(streams),
-        other => panic!("{other:?}"),
-    }
-}
-
-struct Got {
-    schema: Schema,
-    rows: Vec<Row>,
-    rejected: Rejected,
-    end: ReadEnd,
-    partitions: usize,
-}
-
-fn open(source: &Client, stream: &str, mode: ReadMode) -> Result<()> {
-    let stream = StreamId { namespace: None, name: stream.into() };
-    let streams = vec![StreamOpen { stream, cursor: None }];
-    source.call(Request::OpenRead(OpenSpec { streams, mode })).map(drop)
-}
-
-fn plan(source: &Client, target_partitions: u32, max_rejected: u64) -> Result<StreamPlan> {
-    let spec = ReadSpec {
-        columns: None,
-        window: None,
-        target_partitions,
-        max_rejected,
-        required: vec![],
-        keep_rejected: false,
-    };
-    match source.call(Request::PlanRead { stream: 0, spec })? {
-        Response::ReadPlan(plan) => Ok(plan),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// Reads an open stream. Rows come in the order of the partitions.
-fn read(source: &Client, plan: StreamPlan) -> Result<Got> {
-    let dir = tempdir()?;
-    let schema = plan.lane_schema()?;
-    let (mut rows, mut rejected) = (vec![], Rejected::default());
-    let partitions = plan.partitions.len();
-    for partition in plan.partitions {
-        let lane = LaneSpec::new(dir.path(), &partition.index.to_string())?;
-        let capture = Capture::bind(&lane)?;
-        let waiting = source.send(Request::ReadPartition { stream: 0, partition, lane })?;
-        let sent = capture.accept(|| None).and_then(|s| capture.read(s, &schema));
-        let Response::Read { rejected: mine, .. } = waiting.wait()? else { panic!() };
-        rows.extend(sent?);
-        rejected.count += mine.count;
-        rejected.samples.extend(mine.samples);
-    }
-    let Response::ReadFinished(end) = source.call(Request::FinishRead)? else { panic!() };
-    Ok(Got { schema: plan.schema, rows, rejected, end, partitions })
+    driver::discover(&start(Role::Source, config)?)
 }
 
 fn read_with(config: Value, stream: &str, partitions: u32, max_rejected: u64) -> Result<Got> {
-    let source = start(Role::Source, config)?;
-    open(&source, stream, ReadMode::Table)?;
-    read(&source, plan(&source, partitions, max_rejected)?)
+    driver::read_table(&start(Role::Source, config)?, stream, partitions, max_rejected)
 }
 
 /// One file `t.csv`, read with these settings on top of its path.
@@ -402,13 +344,13 @@ fn a_file_changed_in_place_fails_the_read() {
         let path = dir.path().join("t.csv");
         fs::write(&path, "a\n1\n2\n").unwrap();
         let source = start(Role::Source, json!({"path": path})).unwrap();
-        open(&source, "t", ReadMode::Table).unwrap();
-        let plan = plan(&source, 1, 0).unwrap();
+        driver::open(&source, &[id("t")], None, ReadMode::Table).unwrap();
+        let plan = driver::plan(&source, 0, spec(1)).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         let mut file =
             fs::OpenOptions::new().write(true).append(change == "append").open(&path).unwrap();
         file.write_all(if change == "append" { b"3\n" } else { b"a\n1\n9\n" }).unwrap();
-        let e = read(&source, plan).err().expect(change);
+        let e = driver::read_to_end(&source, plan).err().expect(change);
         assert!(e.class == ErrorClass::Transient && e.message.contains("changed"), "{e}");
     }
 }
@@ -421,8 +363,8 @@ fn a_position_keeps_types_and_outlives_the_files() {
     let config = json!({"path": dir.path(), "stream": "s"});
     let resume = |position: Option<Value>| -> Result<Got> {
         let source = start(Role::Source, config.clone())?;
-        open(&source, "s", ReadMode::Resume { position, max_rows: None })?;
-        read(&source, plan(&source, 2, 0)?)
+        driver::open(&source, &[id("s")], None, ReadMode::Resume { position, max_rows: None })?;
+        driver::read_to_end(&source, driver::plan(&source, 0, spec(2))?)
     };
     let first = resume(None).unwrap();
     // On its own this file would have a numeric column.
@@ -447,67 +389,12 @@ fn table(columns: &[(&str, T)]) -> TableDef {
     TableDef::new("t", columns, &[])
 }
 
-fn id(name: &str) -> StreamId {
-    StreamId { namespace: None, name: name.into() }
-}
-
-struct Loader {
-    client: Client,
-    run: String,
-    dir: TempDir,
-    lanes: std::cell::Cell<u32>,
-}
-
-impl Loader {
-    fn lock(config: &Value, stream: &str, run: &str) -> Result<(Self, TargetStatus)> {
-        Self::with(start(Role::Sink, config.clone())?, stream, run)
-    }
-    fn with(client: Client, stream: &str, run: &str) -> Result<(Self, TargetStatus)> {
-        let status = lock(&client, &[id(stream)], run)?.remove(0);
-        let (run, dir) = (run.into(), tempdir()?);
-        Ok((Self { client, run, dir, lanes: Default::default() }, status))
-    }
-    fn prepare(&self, table: &TableDef, mode: WriteMode, status: &TargetStatus) -> Result<()> {
-        let schema = table.schema.clone();
-        let alter = status.schema.as_ref().map(|s| schema.changes_for(s)).transpose()?;
-        let alter = alter.unwrap_or_default();
-        let load = StreamLoad {
-            schema,
-            mode,
-            key: vec![],
-            changes: false,
-            alter,
-            dedup_cursor: None,
-            errors: false,
-        };
-        self.client.call(Request::Prepare { streams: vec![load] }).map(drop)
-    }
-    fn write(&self, table: &TableDef, chunk: u32, rows: &[Row]) -> Result<()> {
-        let partition = self.lanes.replace(self.lanes.get() + 1);
-        let lane = LaneSpec::new(self.dir.path(), &partition.to_string())?;
-        self.client.call(Request::BindLane { lane: lane.clone() })?;
-        let slot = Slot { stream: 0, partition, chunk };
-        let waiting = self.client.send(Request::WriteLane { lane: lane.clone(), slot })?;
-        let mut feed = Feed::connect(&lane, &table.schema)?;
-        feed.send(rows)?;
-        feed.finish()?;
-        waiting.wait().map(drop)
-    }
-    fn send_commit(&self, chunk: u32, last: bool, rows: usize) -> Result<client::InFlight> {
-        let state = json!({"run": self.run});
-        let streams = vec![StreamCommit { staged_rows: rows as u64, state }];
-        self.client.send(Request::Commit(CommitSpec { chunk, last, streams }))
-    }
-    fn commit(&self, chunk: u32, last: bool, rows: usize) -> Result<()> {
-        self.send_commit(chunk, last, rows)?.wait().map(drop)
-    }
+fn lock_sink(config: &Value, stream: &str, run: &str) -> Result<(Loader, TargetStatus)> {
+    Loader::lock(start(Role::Sink, config.clone())?, stream, run)
 }
 
 fn load(config: &Value, run: &str, mode: WriteMode, table: &TableDef, rows: &[Row]) -> Result<()> {
-    let (l, status) = Loader::lock(config, &table.name, run)?;
-    l.prepare(table, mode, &status)?;
-    l.write(table, 0, rows)?;
-    l.commit(0, true, rows.len())
+    driver::load(start(Role::Sink, config.clone())?, run, mode, table, rows)
 }
 
 fn pairs() -> TableDef {
@@ -675,64 +562,15 @@ fn a_single_file_is_only_replaced_and_belongs_to_one_stream() {
     assert!(e.message.contains("{stream}"), "{e}");
     // Without the file its state is worth nothing.
     fs::remove_file(&path).unwrap();
-    let (_l, status) = Loader::lock(&config, "t", "e").unwrap();
+    let (_l, status) = lock_sink(&config, "t", "e").unwrap();
     assert!(status.last_commit.is_none() && status.schema.is_none());
 }
 
 /// Chunks of a replace survive the process, but only for the run they belong to.
 #[test]
 fn a_replace_in_chunks_goes_on_after_a_crash() {
-    for (path, one_file) in [("out", false), ("{stream}.csv", true), ("{stream}.csv.gz", true)] {
-        let dir = tempdir().unwrap();
-        let config = json!({"path": dir.path().join(path)});
-        let table = pairs();
-        let files = || {
-            if one_file {
-                vec![dir.path().join(path.replace("{stream}", "t"))]
-            } else {
-                visible(&dir.path().join("out/t")).unwrap()
-            }
-        };
-        let rows = || read_files(&table, &files()).unwrap();
-        load(&config, "old", WriteMode::Replace, &table, &[pair(0, "old")]).unwrap();
-        let chunk = |l: &Loader, n: u32, last| -> Result<()> {
-            l.write(&table, n, &[pair(n.into(), "new")])?;
-            l.commit(n, last, 1)
-        };
-        let begin = |run| {
-            let (l, status) = Loader::lock(&config, "t", run).unwrap();
-            l.prepare(&table, WriteMode::Replace, &status).unwrap();
-            (l, status)
-        };
-        let (l, _) = begin("long");
-        chunk(&l, 0, false).unwrap();
-        l.write(&table, 1, &[pair(99, "lost")]).unwrap();
-        l.client.kill();
-        drop(l);
-        assert_eq!(rows(), [pair(0, "old")]);
-
-        let (l, status) = begin("long");
-        assert_eq!(status.last_commit.unwrap().chunk, 0);
-        chunk(&l, 1, false).unwrap();
-        l.client.call(Request::Abort).unwrap();
-        drop(l);
-        let (l, _) = begin("long");
-        chunk(&l, 2, true).unwrap();
-        assert!(lookup(&l.client, "long", 1).unwrap().is_some());
-        drop(l);
-        let mut got = rows();
-        got.sort();
-        assert_eq!(got, [pair(0, "new"), pair(1, "new"), pair(2, "new")], "{path}");
-
-        // Another run starts from nothing, and cannot leave out the chunks before.
-        let (l, _) = begin("a");
-        chunk(&l, 0, false).unwrap();
-        drop(l);
-        let (l, status) = begin("b");
-        assert_eq!(status.last_commit.unwrap().run_id, "long");
-        assert!(chunk(&l, 1, true).is_err());
-        assert_eq!(rows().len(), 3);
-    }
+    let cases = [("out", json!({})), ("{stream}.csv", json!({})), ("{stream}.csv.gz", json!({}))];
+    files::a_replace_goes_on_after_a_crash(PROGRAM, &Csv { file_rows: 1_000_000 }, &cases);
 }
 
 #[test]
@@ -772,7 +610,7 @@ fn the_receipt_counts_from_the_rename_on() {
     };
     rewind();
     fs::remove_file(dir.path().join("t/t-000002.csv")).unwrap();
-    let (l, status) = Loader::lock(&config, "t", "c").unwrap();
+    let (l, status) = lock_sink(&config, "t", "c").unwrap();
     assert_eq!(status.last_commit.unwrap().run_id, "b");
     assert!(lookup(&l.client, "b", 0).unwrap().is_some());
     drop(l);
@@ -780,7 +618,7 @@ fn the_receipt_counts_from_the_rename_on() {
     let next: Value = serde_json::from_slice(&fs::read(home.join("state.json")).unwrap()).unwrap();
     rewind();
     fs::write(home.join("stage").join(next["staged"].as_str().unwrap()), "id,v\n").unwrap();
-    let (l, status) = Loader::lock(&config, "t", "d").unwrap();
+    let (l, status) = lock_sink(&config, "t", "d").unwrap();
     assert_eq!(status.last_commit.unwrap().run_id, "a");
     assert!(lookup(&l.client, "b", 0).unwrap().is_none());
 }
@@ -797,7 +635,7 @@ fn a_single_file_and_its_receipt_agree_after_every_crash() {
     for round in 0..rounds {
         let run = format!("run{round}");
         let rows: Vec<Row> = (0..50).map(|i| pair(i, &run)).collect();
-        let (l, status) = Loader::lock(&config, "t", &run).unwrap();
+        let (l, status) = lock_sink(&config, "t", &run).unwrap();
         l.prepare(&table, WriteMode::Replace, &status).unwrap();
         l.write(&table, 0, &rows).unwrap();
         let waiting = l.send_commit(0, true, 50).unwrap();
@@ -805,7 +643,7 @@ fn a_single_file_and_its_receipt_agree_after_every_crash() {
         l.client.kill();
         let reported = waiting.wait().is_ok();
         drop(l);
-        let (l, status) = Loader::lock(&config, "t", "look").unwrap();
+        let (l, status) = lock_sink(&config, "t", "look").unwrap();
         let found = lookup(&l.client, &run, 0).unwrap().is_some();
         assert!(found || !reported);
         if found {
@@ -873,47 +711,10 @@ fn stream_names_cannot_leave_the_folder() {
     assert_eq!(visible(Path::new(&dir.path().join("out"))).unwrap().len(), 4);
 }
 
-/// Reads everything with bad rows kept: how many were good, and the source, line, column, content
-/// and header of each bad one.
-type Kept = (String, Option<i64>, String, String, String);
-fn kept(config: Value, columns: Option<&[&str]>, required: &[&str]) -> (usize, Vec<Kept>) {
+/// Reads everything with bad rows kept: how many were good, and each bad one.
+fn kept(config: Value, columns: Option<&[&str]>, required: &[&str]) -> (usize, Vec<BadRow>) {
     let source = start(Role::Source, config).unwrap();
-    open(&source, "t", ReadMode::Table).unwrap();
-    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-    let spec = ReadSpec {
-        columns: columns.map(list),
-        window: None,
-        target_partitions: 2,
-        max_rejected: u64::MAX,
-        required: list(required),
-        keep_rejected: true,
-    };
-    let Response::ReadPlan(plan) = source.call(Request::PlanRead { stream: 0, spec }).unwrap()
-    else {
-        panic!()
-    };
-    let good = read(&source, plan).unwrap().rows.len();
-    let dir = tempdir().unwrap();
-    let lane = LaneSpec::new(dir.path(), "bad").unwrap();
-    let capture = Capture::bind(&lane).unwrap();
-    let request = Request::ReadRejected { stream: 0, lane, run_id: "r".into() };
-    let waiting = source.send(request).unwrap();
-    let sent = capture.accept(|| None).unwrap();
-    let rows = capture.read(sent, &errors_schema()).unwrap();
-    waiting.wait().unwrap();
-    let text = |c: &Cell| match c {
-        Null => String::new(),
-        Cell::Text(text) => text.clone(),
-        other => panic!("{other:?}"),
-    };
-    let line = |c: &Cell| match c {
-        Cell::Int(n) => Some(*n),
-        _ => None,
-    };
-    let row = |r: &Row| (text(&r[3]), line(&r[4]), text(&r[5]), text(&r[7]), text(&r[9]));
-    let mut rows: Vec<_> = rows.iter().map(row).collect();
-    rows.sort();
-    (good, rows)
+    driver::bad_rows(&source, "t", columns, required).unwrap()
 }
 
 #[test]
@@ -979,77 +780,15 @@ fn saved_rows_are_found_again() {
         (d.join("y/{table}-x.csv"), "y/t_errors-x.csv", true, true),
     ] {
         let config = json!({"path": path, "header": header, "null": "-"});
-        let sink = if own {
+        let errors = if own {
             let own = [("t_errors", config.clone())];
             start_with(Role::Errors, &json!({"path": d.join("data")}), &own).unwrap()
         } else {
             start(Role::Errors, config.clone()).unwrap()
         };
-        let (pipeline, run_id) = ("p".into(), "r".into());
-        let streams = vec![id("t_errors")];
-        sink.call(Request::LockTarget { pipeline, streams, run_id }).unwrap();
-        let load = StreamLoad {
-            schema: errors_schema(),
-            mode: WriteMode::Replace,
-            key: vec![],
-            changes: false,
-            dedup_cursor: None,
-            alter: vec![],
-            errors: true,
-        };
-        sink.call(Request::Prepare { streams: vec![load] }).unwrap();
-        let time = Cell::Int(1_700_000_000_000_000);
-        // Contents that look like something else.
-        let row = vec![
-            t("0123"),
-            t("r"),
-            time,
-            t("a.csv"),
-            int(3),
-            Null,
-            t("bad"),
-            t("007"),
-            t("csv"),
-            t("2024-01-01\n"),
-        ];
-        let lane = LaneSpec::new(d, "lane").unwrap();
-        sink.call(Request::BindLane { lane: lane.clone() }).unwrap();
-        let slot = Slot { chunk: 0, stream: 0, partition: 0 };
-        let waiting = sink.send(Request::WriteLane { lane: lane.clone(), slot }).unwrap();
-        let mut feed = Feed::connect(&lane, &errors_schema()).unwrap();
-        feed.send(std::slice::from_ref(&row)).unwrap();
-        feed.finish().unwrap();
-        waiting.wait().unwrap();
-        let _ = fs::remove_file(&lane.path);
-        let streams = vec![StreamCommit { staged_rows: 1, state: json!({}) }];
-        sink.call(Request::Commit(CommitSpec { chunk: 0, last: true, streams })).unwrap();
-        assert!(d.join(file).exists(), "{file}");
-
-        let config = json!({"path": path, "header": header, "null": "-"});
-        let saved = start_with(Role::Saved, &config, &[("t_errors", Value::Null)]).unwrap();
-        open(&saved, "t_errors", ReadMode::Table).unwrap();
-        let got = read(&saved, plan(&saved, 1, 0).unwrap()).unwrap();
-        assert_eq!(names(&got.schema), names(&errors_schema()));
-        assert_eq!(got.rows, [row], "{file}");
+        let saved = || start_with(Role::Saved, &config, &[("t_errors", Value::Null)]);
+        files::saved_rows_are_found_again(&errors, saved, d, &d.join(file));
     }
-}
-
-fn below(folder: &Path) -> Vec<String> {
-    let mut out = vec![];
-    for entry in fs::read_dir(folder).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().into_string().unwrap();
-        if name.starts_with('.') {
-            continue;
-        }
-        if entry.path().is_dir() {
-            out.extend(below(&entry.path()).into_iter().map(|inner| format!("{name}/{inner}")));
-        } else {
-            out.push(name);
-        }
-    }
-    out.sort();
-    out
 }
 
 fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
@@ -1127,7 +866,7 @@ fn many_folders_and_full_files() {
     let config = json!({"path": dir.path(), "partition_by": "v", "max_file_rows": 2});
     let rows: Vec<_> = (0..1500).map(|i| pair(i, &(i % 300).to_string())).collect();
     let table = pairs();
-    let (l, status) = Loader::lock(&config, "t", "a").unwrap();
+    let (l, status) = lock_sink(&config, "t", "a").unwrap();
     l.prepare(&table, WriteMode::Replace, &status).unwrap();
     rows.chunks(400).for_each(|rows| l.write(&table, 0, rows).unwrap());
     l.commit(0, true, rows.len()).unwrap();
@@ -1282,7 +1021,7 @@ fn every_stream_is_written_with_its_own_settings() {
     for name in ["a", "b", "c"] {
         let sink = start_with(Role::Sink, &config, &own).unwrap();
         sink.call(Request::Check).unwrap();
-        let (l, status) = Loader::with(sink, name, name).unwrap();
+        let (l, status) = Loader::lock(sink, name, name).unwrap();
         l.prepare(&table, WriteMode::Replace, &status).unwrap();
         l.write(&table, 0, &[pair(1, "x"), pair(2, "y")]).unwrap();
         l.commit(0, true, 2).unwrap();
