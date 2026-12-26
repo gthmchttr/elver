@@ -3,11 +3,15 @@
 use elver_protocol::{Error, Result};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "elver-";
 /// Locked for as long as the directory is in use. The system lets go of it if the process dies.
 const LOCK: &str = "lock";
+
+/// Longest directory for temporary files that leaves room for a socket: its whole path has at most
+/// 103 bytes on macOS, and 107 on Linux.
+const LONGEST: usize = 103 - "/elver-123456/1234567890".len();
 
 /// A private directory for lane sockets, deleted when dropped.
 pub struct LaneDir {
@@ -18,7 +22,7 @@ pub struct LaneDir {
 impl LaneDir {
     /// Also deletes those that killed processes left behind.
     pub fn new() -> Result<Self> {
-        let temp = std::env::temp_dir();
+        let temp = roomy(std::env::temp_dir());
         clean(&temp);
         Self::inside(&temp).map_err(|e| Error::from(e).context("creating a directory for lanes"))
     }
@@ -35,6 +39,14 @@ impl LaneDir {
 
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+}
+
+fn roomy(temp: PathBuf) -> PathBuf {
+    if temp.as_os_str().len() > LONGEST {
+        "/tmp".into()
+    } else {
+        temp
     }
 }
 
@@ -65,6 +77,17 @@ fn abandoned(dir: &Path) -> Option<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_socket_fits_however_long_the_temporary_directory_is() {
+        let usual = PathBuf::from("/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/");
+        assert_eq!(roomy(usual.clone()), usual);
+        for length in [LONGEST, LONGEST + 1, 500] {
+            let temp = roomy(format!("/{}", "x".repeat(length - 1)).into());
+            let socket = temp.join("elver-123456").join("1234567890");
+            assert!(socket.as_os_str().len() <= 103, "{}", socket.display());
+        }
+    }
 
     #[test]
     fn only_abandoned_directories_are_deleted() {

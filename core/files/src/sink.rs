@@ -30,6 +30,7 @@ use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::*;
 use elver_sdk::{ByStream, Cancel, StageWriter, Target};
+use rustix::io::Errno;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -197,9 +198,18 @@ impl<T> Context<T> for std::io::Result<T> {
     }
 }
 
-/// Makes the names in a folder survive a power failure.
+/// Makes a file, or the names in a folder, survive a power failure.
+pub(crate) fn flush(file: &File) -> std::io::Result<()> {
+    match file.sync_all() {
+        // On macOS that also empties the cache of the disk, which network drives cannot do.
+        Err(e) if Errno::from_io_error(&e) == Some(Errno::NOTSUP) => Ok(rustix::fs::fsync(file)?),
+        other => other,
+    }
+}
+
+/// The names in a folder.
 fn sync(folder: &Path) -> Result<()> {
-    File::open(folder).and_then(|f| f.sync_all()).at(folder)
+    File::open(folder).and_then(|f| flush(&f)).at(folder)
 }
 
 /// The folder a path is in, which for a bare name is the current one.
@@ -222,7 +232,7 @@ fn store(path: &Path, value: &impl Serialize) -> Result<()> {
     let new = path.with_extension("new");
     let bytes = serde_json::to_vec(value).map_err(|e| Error::fatal(e.to_string()))?;
     let mut file = File::create(&new).at(&new)?;
-    file.write_all(&bytes).and_then(|()| file.sync_all()).at(&new)?;
+    file.write_all(&bytes).and_then(|()| flush(&file)).at(&new)?;
     fs::rename(&new, path).at(path)?;
     sync(parent(path))
 }
@@ -341,6 +351,17 @@ impl<F: Format> Locked<F> {
         // load would go on as if the rows were still there.
         if self.target.try_exists().at(&self.target)? {
             if let Some(other) = state.stream.as_ref().filter(|s| **s != self.stream) {
+                let (theirs, ours) =
+                    (self.config.target(other)?, self.config.target(&self.stream)?);
+                let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+                if theirs != ours && lower(&theirs) == lower(&ours) {
+                    return Err(Error::config(format!(
+                        "{} holds stream {:?}, and this file system does not tell capital letters \
+                         from small ones; give one of the two another name with `as`",
+                        self.target.display(),
+                        other.name
+                    )));
+                }
                 return Err(Error::config(format!(
                     "{} holds stream {:?}; put {{stream}} in the path to give each its own file",
                     self.target.display(),
@@ -505,6 +526,7 @@ impl<F: Format> Locked<F> {
                 format: self.format.clone(),
                 names: self.names.clone(),
                 root: path,
+                joins: (!replaces).then(|| self.target.clone()),
                 number: self.number.clone(),
                 part,
                 by: self.config.partition_by.clone(),
@@ -694,7 +716,7 @@ impl<F: Format> Locked<F> {
         let mut whole = File::create(&path).at(&path)?;
         let files: Vec<_> = files.iter().map(|f| stage.join(f)).collect();
         self.format.join(&files, &mut whole).map_err(|e| e.context(path.display()))?;
-        whole.sync_all().at(&path)?;
+        flush(&whole).at(&path)?;
         Ok(path)
     }
 }
@@ -904,7 +926,7 @@ impl<F: Format> Target for Locked<F> {
             Chunk::One(stage) => {
                 let end = stage.body.end(spec.last);
                 let end = end.map_err(|e| e.context(stage.path.display()))?;
-                stage.file.sync_all().at(&stage.path)?;
+                flush(&stage.file).at(&stage.path)?;
                 if stage.file.metadata().at(&stage.path)?.len() != end {
                     let why = "the staged file does not have the size that was written";
                     return refuse(why.into());

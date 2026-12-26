@@ -252,6 +252,7 @@ fn main() -> ExitCode {
     let command = Cli::parse().command;
     let ui = Arc::new(Ui::new());
     let cancel = Cancel::default();
+    allow_files();
     if let Err(e) = listen(&ui, &cancel) {
         ui.say(&format!("cannot listen for signals: {e}"));
         return FAILED.into();
@@ -280,6 +281,21 @@ fn main() -> ExitCode {
 }
 
 /// The first signal cancels, which leaves everything in order. The second one does not wait.
+/// Files a connector may need to have open. macOS allows a program 256 unless it asks for more.
+const OPEN_FILES: u64 = 4096;
+
+/// Lets connectors, which inherit it, open as many files as they need. Where the system refuses,
+/// they run with what there is.
+fn allow_files() {
+    use rustix::process::{getrlimit, setrlimit, Resource};
+    let mut limit = getrlimit(Resource::Nofile);
+    let wanted = limit.maximum.map_or(OPEN_FILES, |most| most.min(OPEN_FILES));
+    if limit.current.is_some_and(|now| now < wanted) {
+        limit.current = Some(wanted);
+        let _ = setrlimit(Resource::Nofile, limit);
+    }
+}
+
 fn listen(ui: &Arc<Ui>, cancel: &Cancel) -> std::io::Result<()> {
     let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
     let (ui, cancel) = (ui.clone(), cancel.clone());

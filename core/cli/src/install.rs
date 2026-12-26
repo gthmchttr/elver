@@ -1,6 +1,6 @@
 //! `elver install` and `elver upgrade`: programs from the releases, found through a list of them.
 
-use crate::connectors::{failure, Connectors, PREFIX};
+use crate::connectors::{failure, this_program, Connectors, PREFIX};
 use crate::ui::{clean, table, text_column, Style, Ui};
 use crate::Outcome;
 use elver_protocol::client::Client;
@@ -56,7 +56,11 @@ fn speaks(a: Protocol, b: Protocol) -> bool {
 }
 
 fn target() -> String {
-    let system = if cfg!(target_os = "linux") { "unknown-linux-gnu" } else { std::env::consts::OS };
+    let system = match std::env::consts::OS {
+        "linux" => "unknown-linux-gnu",
+        "macos" => "apple-darwin",
+        other => other,
+    };
     format!("{}-{system}", std::env::consts::ARCH)
 }
 
@@ -269,6 +273,12 @@ struct Change<'a> {
     path: PathBuf,
 }
 
+/// Homebrew keeps each version of a program in a directory of its own, below one with this name.
+/// The next `brew upgrade` deletes whatever else is in there.
+fn homebrews(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == "Cellar")
+}
+
 /// Downloads, checks and tries all of them before the first is put in place.
 fn apply(
     ui: &Arc<Ui>,
@@ -277,6 +287,13 @@ fn apply(
     cancel: &Cancel,
 ) -> Result<(), Vec<Failure>> {
     let names: Vec<_> = changes.iter().map(|c| c.name.as_str()).collect();
+    if let Some(change) = changes.iter().find(|c| homebrews(&c.path)) {
+        return Err(vec![wrong(
+            format!("{} belongs to Homebrew", change.path.display()),
+            "brew upgrade, for what brew installed. For another connector, elver install --dir \
+             with a directory in your PATH",
+        )]);
+    }
     let waiting = ui.waiting(format!("downloading {}", names.join(", ")));
     let (mut programs, mut failures) = (vec![], vec![]);
     for some in changes.chunks(AT_ONCE) {
@@ -546,7 +563,7 @@ pub fn upgrade(
     if names.is_empty() {
         rows.push((ELVER.to_owned(), Some(own), elver.map(|r| r.version.clone())));
         if let Some(release) = elver {
-            let path = std::env::current_exe().map_err(|e| {
+            let path = this_program().map_err(|e| {
                 vec![wrong(
                     format!("cannot tell where elver is: {e}"),
                     "install it with install.sh",
