@@ -1,0 +1,145 @@
+{
+ "format": 1,
+ "programs": {
+  "csv": [
+   {
+    "version": "0.1.0",
+    "tag": "v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 0
+    },
+    "files": {
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-csv-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "6202a2ff6d1f3f17debaf5fc8c83b0c410aece1b759c7d96d2c2bd849804bbe6"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-csv-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "a6bd22ebd0e7d9c71b161ba52031e8eaed3d8885f1450f94caaee8c913da0225"
+     }
+    }
+   }
+  ],
+  "duckdb": [
+   {
+    "version": "0.1.0",
+    "tag": "v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 0
+    },
+    "files": {
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-duckdb-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "715539a94cd80d0650dc0ede90e43f615960e206598a3640be9d7e95ff48d349"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-duckdb-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "7023e6ddbe1bbdcdbc6595c3529f8a2694979cd21bdb9a6c61397214c1ad6cea"
+     }
+    }
+   }
+  ],
+  "elver": [
+   {
+    "version": "0.1.0",
+    "tag": "v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 0
+    },
+    "files": {
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "c57deca6b3a1bf96569a97eb214a91d2e426fc9bc5c92722e0a2e1ed33b737ef"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c045669e110bc98ec738afeaf3dda82ac31ee144075c0f15905c2aa034e44b8d"
+     }
+    }
+   }
+  ],
+  "json": [
+   {
+    "version": "0.1.0",
+    "tag": "v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 0
+    },
+    "files": {
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-json-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "8334c0185789c77ed613d3df6cbe779047975d747def3b53ddccee9909a5449d"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-json-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "262132cbe5748e24cae148870ced62d3db940bdbca5f8a8afbdeeea5d2a0e1b2"
+     }
+    }
+   }
+  ],
+  "parquet": [
+   {
+    "version": "0.1.0",
+    "tag": "v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 0
+    },
+    "files": {
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-parquet-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "6e634ec1ad4663fb44daf5b84a94bfee8c93c3935d34c68fb52d404725f4b932"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-parquet-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "dd1b2a884529a66d681afac3b5cd476d06d9e4a3742a04efa638969c3165cf82"
+     }
+    }
+   }
+  ],
+  "postgres": [
+   {
+    "version": "0.1.0",
+    "tag": "v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 0
+    },
+    "files": {
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-postgres-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e6de39581c40fac2364cd45770b8839f3eccff8afaa4cfa8454ab92223a32415"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-postgres-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "1728a398c607882ff1a468a66cfe4139d560c4d8e4238903431c471ef03ed25c"
+     }
+    }
+   }
+  ],
+  "sqlite": [
+   {
+    "version": "0.1.0",
+    "tag": "v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 0
+    },
+    "files": {
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-sqlite-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "456865725cb1e01e0bcd82882a6f628bed96e499bda8c6f73879acc1452fb057"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-sqlite-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "b0285b2807abbe3453a7a82365868c60d3232dac9afa3f9923ad02201f18fa6a"
+     }
+    }
+   }
+  ]
+ }
+}
