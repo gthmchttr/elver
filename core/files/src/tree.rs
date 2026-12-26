@@ -5,8 +5,8 @@ use crate::layout::{folder, By, Part as Of};
 use crate::settings::{uncompressed, Compress};
 use crate::sink::{Body, Context, Format, Lane, Part};
 use crate::write::{Cells, Target as Column};
-use elver_sdk::arrow::array::UInt32Array;
-use elver_sdk::arrow::compute::take_record_batch;
+use elver_sdk::arrow::array::{Array, ArrayRef, UInt32Array};
+use elver_sdk::arrow::compute::{concat_batches, take_record_batch};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::{Error, ErrorClass, Result, StageWriter};
 use std::collections::HashMap;
@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// and each lane keeps rows for each of its own in memory.
 const OPEN: usize = 256;
 const OPEN_IN_LANE: usize = 32;
+/// With more folders than that, rows wait until there are so many bytes of them. Otherwise every
+/// batch would have a few rows for each folder, and each few rows would become a file.
+const WAITING: usize = 256 << 20;
 /// Into how many parts a file of limited size is written, by all lanes.
 pub const STEPS: u64 = 32;
 /// The longest name of a file or folder that file systems allow.
@@ -74,6 +77,10 @@ pub struct Tree<F: Format> {
     /// Where the lanes have the columns to divide by.
     by: Vec<(By, Column)>,
     shelf: Mutex<Shelf<F::Body>>,
+    /// Rows of all lanes that are not divided yet, and their size.
+    waiting: Mutex<(Vec<RecordBatch>, usize)>,
+    /// There are more folders than a lane can write at once.
+    many: AtomicBool,
     pub rows: AtomicU64,
     /// A lane gave up, and its rows are somewhere in the files.
     pub broken: AtomicBool,
@@ -144,7 +151,8 @@ impl<F: Format> Tree<F> {
         fs::create_dir_all(&plan.root).at(&plan.root)?;
         let shelf = Mutex::new(Shelf { open: HashMap::new(), clock: 0, done: vec![] });
         let (rows, broken) = (AtomicU64::new(0), AtomicBool::new(false));
-        Ok(Self { plan, part, by, shelf, rows, broken })
+        let (waiting, many) = (Mutex::default(), AtomicBool::new(false));
+        Ok(Self { plan, part, by, shelf, waiting, many, rows, broken })
     }
 
     pub fn writer(self: &Arc<Self>) -> Writer<F> {
@@ -187,29 +195,32 @@ impl<F: Format> Tree<F> {
         }
         // Its lanes end a full one. Any other has to go if there are too many.
         shelf.open.remove(inside);
+        let mut old = None;
         if shelf.open.len() >= OPEN {
             let oldest = shelf.open.iter().min_by_key(|(_, f)| hold(&f.usage).since);
             if let Some(name) = oldest.map(|(name, _)| name.clone()) {
-                if let Some(file) = shelf.open.remove(&name) {
-                    hold(&file.usage).full = true;
-                    self.end(&file, &mut shelf.done)?;
-                }
+                old = shelf.open.remove(&name);
             }
         }
         let file = Arc::new(self.create(inside, &self.part)?);
         take(&file);
         shelf.open.insert(inside.into(), file.clone());
+        drop(shelf);
+        if let Some(old) = old {
+            hold(&old.usage).full = true;
+            self.end(&old)?;
+        }
         Ok(file)
     }
 
     fn give_back(&self, file: &Shared<F::Body>) -> Result<()> {
-        let mut shelf = hold(&self.shelf);
         hold(&file.usage).lanes -= 1;
-        self.end(file, &mut shelf.done)
+        self.end(file)
     }
 
-    /// Completes a file that takes no more rows, once no lane has it.
-    fn end(&self, file: &Shared<F::Body>, done: &mut Vec<PathBuf>) -> Result<()> {
+    /// Completes a file that takes no more rows, once no lane has it. Syncing takes a while, so the
+    /// others can go on meanwhile.
+    fn end(&self, file: &Shared<F::Body>) -> Result<()> {
         let mut usage = hold(&file.usage);
         if !usage.full || usage.lanes > 0 || usage.ended {
             return Ok(());
@@ -221,14 +232,17 @@ impl<F: Format> Tree<F> {
             let why = "refusing to commit: a staged file does not have the size that was written";
             return Err(Error::fatal(why));
         }
-        done.push(file.path.strip_prefix(root).unwrap_or(&file.path).into());
         usage.ended = true;
+        drop(usage);
+        hold(&self.shelf).done.push(file.path.strip_prefix(root).unwrap_or(&file.path).into());
         Ok(())
     }
 
     /// Completes all files, of which there is at least one, so that the columns are known without
     /// any rows. They are relative to the root.
-    pub fn complete(&self) -> Result<Vec<PathBuf>> {
+    pub fn complete(self: &Arc<Self>) -> Result<Vec<PathBuf>> {
+        let rest = std::mem::take(&mut *hold(&self.waiting));
+        self.write_all(rest.0)?;
         let mut shelf = hold(&self.shelf);
         if shelf.open.is_empty() && shelf.done.is_empty() {
             // It is in no folder that could tell the others.
@@ -237,13 +251,32 @@ impl<F: Format> Tree<F> {
         }
         // They stay until all are done, in case this is tried again.
         let open: Vec<_> = shelf.open.values().cloned().collect();
-        for file in open {
+        drop(shelf);
+        side_by_side(&open, |file| {
             hold(&file.usage).full = true;
-            self.end(&file, &mut shelf.done)?;
-        }
+            self.end(file)
+        })?;
+        let mut shelf = hold(&self.shelf);
         shelf.open.clear();
         sync_folders(&self.plan.root)?;
         Ok(shelf.done.clone())
+    }
+
+    /// Writes what waited, one folder after the other, so that each gets one file.
+    fn write_all(self: &Arc<Self>, batches: Vec<RecordBatch>) -> Result<()> {
+        let Some(first) = batches.first() else { return Ok(()) };
+        let batch = concat_batches(&first.schema(), &batches);
+        let batch = batch.map_err(|e| Error::fatal(e.to_string()))?;
+        drop(batches);
+        let mut groups = self.divide(&batch)?;
+        drop(batch);
+        groups.sort_by(|a, b| a.0.cmp(&b.0));
+        side_by_side(&groups, |(inside, rows)| {
+            let mut writer = self.writer();
+            writer.finished = true;
+            writer.put(inside, rows)?;
+            writer.release(inside)
+        })
     }
 
     /// The rows of each folder.
@@ -316,6 +349,33 @@ impl<F: Format> Tree<F> {
     }
 }
 
+/// What the rows themselves take. Arrow's `get_array_memory_size` counts a buffer once for every
+/// column that shares it, and all columns of a batch that came through a lane do.
+fn size_of_rows(batch: &RecordBatch) -> usize {
+    let size = |c: &ArrayRef| c.to_data().get_slice_memory_size().unwrap_or(0);
+    batch.columns().iter().map(size).sum()
+}
+
+/// Calls `each` for all items, several at a time.
+fn side_by_side<T: Sync>(items: &[T], each: impl Fn(&T) -> Result<()> + Sync) -> Result<()> {
+    let threads = std::thread::available_parallelism().map_or(2, usize::from).min(items.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let work = || -> Result<()> {
+            while let Some(item) = items.get(next.fetch_add(1, SeqCst)) {
+                each(item)?;
+            }
+            Ok(())
+        };
+        let all: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        let done = all.into_iter().map(|t| {
+            t.join()
+                .unwrap_or_else(|_| Err(Error::fatal("writing files side by side failed badly")))
+        });
+        done.collect::<Result<Vec<_>>>().map(drop)
+    })
+}
+
 /// How much of `2026-01-31 10:30:00Z` says which part of the time it is. The year may be longer.
 fn cut(part: Of, shown: &[u8]) -> usize {
     let date = shown.iter().position(|b| *b == b' ').unwrap_or(shown.len());
@@ -357,7 +417,7 @@ impl<F: Format> Writer<F> {
     fn put(&mut self, inside: &str, batch: &RecordBatch) -> Result<()> {
         let tree = self.tree.clone();
         // In small steps if the size matters, as it is only known afterwards.
-        let per_row = (batch.get_array_memory_size() / batch.num_rows().max(1)).max(1) as u64;
+        let per_row = (size_of_rows(batch) / batch.num_rows().max(1)).max(1) as u64;
         let step = usize::try_from(tree.plan.max_bytes / STEPS / per_row).unwrap_or(usize::MAX);
         let mut at = 0;
         while at < batch.num_rows() {
@@ -389,6 +449,19 @@ impl<F: Format> Writer<F> {
         Ok(())
     }
 
+    /// The rows of each folder, unless there are too many to write them at once.
+    fn few(&self, batch: &RecordBatch) -> Result<Option<Vec<(String, RecordBatch)>>> {
+        if self.tree.many.load(SeqCst) {
+            return Ok(None);
+        }
+        let groups = self.tree.divide(batch)?;
+        if groups.len() > OPEN_IN_LANE {
+            self.tree.many.store(true, SeqCst);
+            return Ok(None);
+        }
+        Ok(Some(groups))
+    }
+
     fn release(&mut self, inside: &str) -> Result<()> {
         let Some(mut held) = self.held.remove(inside) else { return Ok(()) };
         self.tree.failed(held.lane.finish())?;
@@ -400,9 +473,19 @@ impl<F: Format> StageWriter for Writer<F> {
     fn write(&mut self, batch: RecordBatch) -> Result<()> {
         if self.tree.by.is_empty() {
             self.put("", &batch)?;
-        } else {
-            for (inside, rows) in self.tree.divide(&batch)? {
+        } else if let Some(groups) = self.few(&batch)? {
+            for (inside, rows) in groups {
                 self.put(&inside, &rows)?;
+            }
+        } else {
+            let full = {
+                let mut waiting = hold(&self.tree.waiting);
+                waiting.1 += size_of_rows(&batch);
+                waiting.0.push(batch.clone());
+                (waiting.1 >= WAITING).then(|| std::mem::take(&mut *waiting))
+            };
+            if let Some((batches, _)) = full {
+                self.tree.write_all(batches)?;
             }
         }
         self.rows += batch.num_rows() as u64;

@@ -332,6 +332,10 @@ impl Dialect for Db {
         Ok(Some(Schema { fields: found.columns.iter().map(field).collect() }))
     }
 
+    fn exists(&mut self, table: &Table) -> Result<bool> {
+        Ok(catalog::oid(&mut self.shared()?.connection, table)?.is_some())
+    }
+
     fn tables(&mut self, like: &Table) -> Result<Vec<Table>> {
         let schema = like.namespace.as_deref().unwrap_or("public");
         let sql = "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n \
@@ -433,6 +437,11 @@ impl Dialect for Db {
         self.execute(&format!("CREATE TABLE {} ({columns})", table.sql()), &[])
     }
 
+    /// Sorting all keys at once is much faster than adding one after the other.
+    fn adds_key_later(&self) -> bool {
+        true
+    }
+
     /// Not written to the server's log unless it is needed after a crash, which saves half the
     /// work. It is dropped soon, so nothing should tidy it up either.
     fn create_stage(&mut self, stage: &Stage) -> Result<()> {
@@ -445,8 +454,8 @@ impl Dialect for Db {
         };
         let table = stage.table.sql();
         self.execute(&format!("CREATE {kind}TABLE {table} ({columns}){options}"), &[])?;
-        let oid = self.find(&stage.table)?.oid;
-        self.created.push(oid);
+        let oid = catalog::oid(&mut self.shared()?.connection, &stage.table)?;
+        self.created.extend(oid);
         self.tallies.insert(stage.table.clone(), Arc::default());
         Ok(())
     }

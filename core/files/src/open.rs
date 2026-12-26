@@ -196,32 +196,42 @@ fn nothing<R>(reads: &ByStream<Reading<R>>, format: &str) -> Error {
 }
 
 /// The files of every stream, each found the way that stream is read.
-fn list_all<R>(reads: &ByStream<Reading<R>>, endings: &[&str]) -> Result<Streams> {
+/// Or only of those in `wanted`, which saves looking where none of them can be.
+fn list_all<R>(
+    reads: &ByStream<Reading<R>>,
+    endings: &[&str],
+    wanted: Option<&[StreamOpen]>,
+) -> Result<Streams> {
     let mut out = Streams::new();
     // Many streams may differ in other settings only, and folders can be big.
-    let mut listed: Vec<(&Find, Streams)> = vec![];
-    for (_, read) in reads.iter() {
-        let find = &read.find;
-        let same = |other: &Find| {
-            (&other.path, &other.stream, other.partitions)
-                == (&find.path, &find.stream, find.partitions)
-        };
-        let at = match listed.iter().position(|(other, _)| same(other)) {
-            Some(at) => at,
-            None => {
-                listed.push((find, list(find, endings)?));
-                listed.len() - 1
+    let mut listed: Vec<&Find> = vec![];
+    let same = |a: &Find, b: &Find| {
+        (&a.path, &a.stream, a.partitions) == (&b.path, &b.stream, b.partitions)
+    };
+    let finds: Vec<&Find> = match wanted {
+        Some(streams) => {
+            let reads = streams.iter().map(|s| Ok(&reads.of(&id(&s.stream.name))?.find));
+            reads.collect::<Result<_>>()?
+        }
+        None => reads.iter().map(|(_, read)| &read.find).collect(),
+    };
+    for find in finds {
+        if listed.iter().any(|other| same(other, find)) {
+            continue;
+        }
+        listed.push(find);
+        for (name, files) in list(find, endings)? {
+            if reads.of(&id(&name)).is_ok_and(|read| same(&read.find, find)) {
+                out.insert(name, files);
             }
-        };
-        let ours = listed[at].1.iter().filter(|(name, _)| reads.is_for(read, &id(name)));
-        out.extend(ours.map(|(name, files)| (name.clone(), files.clone())));
+        }
     }
     Ok(out)
 }
 
 /// All streams, of which there is at least one.
 pub fn streams<R>(reads: &ByStream<Reading<R>>, format: &str, endings: &[&str]) -> Result<Streams> {
-    let streams = list_all(reads, endings)?;
+    let streams = list_all(reads, endings, None)?;
     if streams.is_empty() {
         return Err(nothing(reads, format));
     }
@@ -279,9 +289,13 @@ fn attempt<F: Looked, R>(
         }
     };
     // Files that were loaded may have been moved away since, even all of them.
-    let listing = || match &position {
-        Some(p) if !p.is_empty() => list_all(reads, endings),
-        _ => streams(reads, format, endings),
+    let resumed = position.as_ref().is_some_and(|p| !p.is_empty());
+    let listing = || {
+        let found = list_all(reads, endings, Some(&spec.streams))?;
+        if found.is_empty() && !resumed {
+            return Err(nothing(reads, format));
+        }
+        Ok(found)
     };
     let before = listing()?;
     let mut views = vec![];
@@ -303,7 +317,8 @@ fn attempt<F: Looked, R>(
         }
         let known = done.map_or(&[][..], |d| &d.columns);
         let read = reads.of(&id(name))?;
-        let only = before.len() == 1;
+        // The others may just not have been looked for.
+        let only = before.len() == 1 && reads.iter().count() == 1;
         views.push(view(Wanted { name, entries, known, only, first: i == 0 }, read)?);
     }
     if listing()? != before {

@@ -424,6 +424,29 @@ fn every_mode_loads_and_leaves_a_receipt() {
 }
 
 #[test]
+fn old_receipts_and_their_states_are_forgotten() {
+    let db = Db::new();
+    let other = db.open(&["t"], "other");
+    let load = |run: &str| db.load(run, &simple(Append), &[json!([1, "a"])]).unwrap();
+    (1..=105).for_each(|n| load(&format!("r{n}")));
+    drop(other);
+    let count = |which: &str| -> u32 {
+        let sql = format!("SELECT count(*) FROM _etl_commits WHERE {which}");
+        db.connect().query_row(&sql, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(count("true"), 100);
+    assert_eq!(count("run_id IN ('r5', 'r1')"), 0);
+    assert_eq!(count("state <> 'null'"), 1);
+    assert_eq!(count("state <> 'null' AND run_id = 'r105'"), 1);
+    // One that has lost its state can still be asked for.
+    assert!(db.open(&["t"], "next").lookup("r6", 0).unwrap()[0].is_some());
+    // Those of another table stay.
+    db.connect().execute("UPDATE _etl_commits SET target = 'u'", []).unwrap();
+    load("again");
+    assert_eq!((count("target = 'u'"), count("target = 't'")), (100, 1));
+}
+
+#[test]
 fn state_belongs_to_one_pipeline() {
     let db = Db::new();
     db.load("r1", &simple(Append), &[json!([1, "a"])]).unwrap();

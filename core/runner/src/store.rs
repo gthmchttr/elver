@@ -230,6 +230,14 @@ impl Store {
                 ),
                 params![pipeline, RUNS],
             )?;
+            // States can be large, and only the newest is ever shown.
+            tx.execute(
+                &format!(
+                    "UPDATE commits SET state = 'null' WHERE pipeline = ?1 AND state != 'null' \
+                     AND status != 'pending' AND rowid NOT IN {newest}"
+                ),
+                params![pipeline],
+            )?;
             tx.execute(
                 &format!("DELETE FROM streams WHERE run_id IN {old}"),
                 params![pipeline, RUNS],
@@ -564,6 +572,10 @@ mod tests {
         assert_eq!((runs.len(), runs.last().unwrap().id.as_str()), (RUNS as usize, "r0"));
         assert_eq!(store.runs("q", 9).unwrap().len(), 1);
         assert_eq!(store.latest_commits("p").unwrap().len(), 4);
+        assert!(store.latest_commits("p").unwrap().iter().all(|c| c.state == "{}"));
+        let states = "SELECT count(*) FROM commits WHERE state = '{}'";
+        // Of p, the newest of each target and one without a known outcome. Nothing of q changed.
+        assert_eq!(store.db.query_row(states, [], |r| r.get::<_, u32>(0)).unwrap(), 6);
         assert!(store.loaded_before("p", "once").unwrap());
         assert_eq!(store.unfinished("p", "unfinished").unwrap().as_deref(), Some("part"));
         assert_eq!(store.pending("p").unwrap()[0].0, "doubt");

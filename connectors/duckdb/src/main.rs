@@ -53,6 +53,6 @@ impl Connector for DuckDb {
         Ok(Box::new(source::DuckDbSource(db::Settings::new(config.all()?)?)))
     }
     fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
-        Ok(Box::new(sink::DuckDbSink(db::Settings::new(config.all()?)?)))
+        Ok(Box::new(sink::DuckDbSink::new(db::Settings::new(config.all()?)?)))
     }
 }

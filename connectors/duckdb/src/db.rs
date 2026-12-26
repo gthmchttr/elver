@@ -112,6 +112,12 @@ impl Db {
         Ok(count > 0)
     }
 
+    /// The same open database once more.
+    pub fn again(&self) -> Result<Self> {
+        let (catalog, setup) = (self.catalog.clone(), self.setup.clone());
+        Ok(Self { catalog, first: self.connect()?, setup })
+    }
+
     /// Another connection to the same open database.
     pub fn connect(&self) -> Result<Connection> {
         let connection = self.first.try_clone().map_err(failed)?;
@@ -127,7 +133,7 @@ pub fn query(
     params: &[&str],
 ) -> Result<Vec<Vec<Option<String>>>> {
     let run = || -> duckdb::Result<_> {
-        let mut statement = connection.prepare(sql)?;
+        let mut statement = connection.prepare_cached(sql)?;
         let mut rows = statement.query(duckdb::params_from_iter(params))?;
         let mut all = vec![];
         while let Some(row) = rows.next()? {

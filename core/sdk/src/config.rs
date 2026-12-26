@@ -3,6 +3,7 @@
 use crate::protocol::settings::{self, Setting};
 use crate::protocol::{Error, Result, StreamId, StreamSettings};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -38,6 +39,10 @@ pub struct ByStream<T> {
     /// An error if a setting is missing that every stream may set for itself.
     all: Result<T>,
     own: Vec<(StreamId, T)>,
+    /// Where each of `own` is.
+    index: HashMap<StreamId, usize>,
+    /// Those of `own` that are for more than one stream.
+    patterns: Vec<usize>,
 }
 
 impl Config {
@@ -65,12 +70,12 @@ impl Config {
         }
         // Without any that a stream may set, there is nothing to ask for.
         let asked = Arc::new(accepted.iter().all(|s| s.shared).into());
-        Ok(Self { streams: ByStream { all, own }, given, asked })
+        Ok(Self { streams: ByStream::new(all, own), given, asked })
     }
 
     /// Without any for single streams.
     pub fn from_value(config: Value) -> Self {
-        let streams = ByStream { all: Ok(config), own: vec![] };
+        let streams = ByStream::new(Ok(config), vec![]);
         Self { streams, given: vec![], asked: Arc::default() }
     }
 
@@ -112,6 +117,17 @@ impl Config {
 }
 
 impl<T> ByStream<T> {
+    fn new(all: Result<T>, own: Vec<(StreamId, T)>) -> Self {
+        let (mut index, mut patterns) = (HashMap::with_capacity(own.len()), vec![]);
+        for (i, (stream, _)) in own.iter().enumerate() {
+            index.entry(stream.clone()).or_insert(i);
+            if stream.name.ends_with('*') {
+                patterns.push(i);
+            }
+        }
+        Self { all, own, index, patterns }
+    }
+
     fn map<U>(&self, f: impl Fn(Option<usize>, &T) -> Result<U>) -> Result<ByStream<U>> {
         let own = self.own.iter().enumerate().map(|(i, (stream, value))| {
             let value = f(Some(i), value).map_err(|e| e.context(shown(stream)))?;
@@ -121,12 +137,18 @@ impl<T> ByStream<T> {
             Ok(all) => Ok(f(None, all)?),
             Err(e) => Err(e.clone()),
         };
-        Ok(ByStream { all, own: own.collect::<Result<_>>()? })
+        Ok(ByStream::new(all, own.collect::<Result<_>>()?))
     }
 
     /// Which of [`iter`](Self::iter) is for this stream.
     fn position(&self, stream: &StreamId) -> Option<usize> {
-        StreamId::best(self.own.iter().map(|(id, _)| id), stream)
+        // Names come before patterns in `StreamId::best`, and there may be very many of them.
+        let bare = || self.index.get(&StreamId { namespace: None, name: stream.name.clone() });
+        if let Some(i) = self.index.get(stream).or_else(bare) {
+            return Some(*i);
+        }
+        let patterns = self.patterns.iter().map(|i| &self.own[*i].0);
+        StreamId::best(patterns, stream).map(|i| self.patterns[i])
     }
 
     pub fn of(&self, stream: &StreamId) -> Result<&T> {
@@ -155,7 +177,7 @@ impl<T> ByStream<T> {
 
 impl<T> From<T> for ByStream<T> {
     fn from(all: T) -> Self {
-        Self { all: Ok(all), own: vec![] }
+        Self::new(Ok(all), vec![])
     }
 }
 
@@ -213,6 +235,20 @@ mod tests {
             settings: settings.clone(),
         };
         Config::new(&accepted, all, streams.iter().map(own).collect())
+    }
+
+    #[test]
+    fn the_quick_way_finds_what_the_slow_one_does() {
+        let names = ["*", "a", "s.*", "s.a", "t.a", "s_*", "s_a", "t.s_a", "s_a*"].map(id);
+        for chosen in 0..1_u32 << names.len() {
+            let own = names.iter().enumerate().filter(|(i, _)| chosen >> i & 1 == 1);
+            let own: Vec<_> = own.map(|(i, name)| (name.clone(), i)).collect();
+            let by = ByStream::new(Ok(99), own.clone());
+            for stream in ["a", "b", "s.a", "s.b", "t.a", "t.b", "s_a", "s_ab", "t.s_a"].map(id) {
+                let slow = StreamId::best(own.iter().map(|(name, _)| name), &stream);
+                assert_eq!(by.position(&stream), slow, "{stream:?} of {own:?}");
+            }
+        }
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub struct Apply {
     pub key: Vec<String>,
     /// Rows are upserts and deletes.
     pub changes: bool,
+    /// This load created the target, so it has no rows yet.
+    pub fresh: bool,
     /// `ORDER BY` terms that put the row to keep first.
     pub newest_first: String,
 }
@@ -83,7 +85,7 @@ impl Apply {
         let keys = self.key.iter().filter_map(|k| self.columns.iter().find(|c| c.column == *k));
         let values = keys.map(|c| c.value.as_str()).collect::<Vec<_>>().join(", ");
         let (target, staged, key) = (self.target.sql(), self.staged.sql(), list(&self.key));
-        self.changes.then(|| {
+        (self.changes && !self.fresh).then(|| {
             format!(
                 "DELETE FROM {target} WHERE ({key}) IN \
                  (SELECT {values} FROM {staged} AS {S} WHERE {S}.{})",
@@ -98,7 +100,7 @@ impl Apply {
         let loaded = self.columns.iter().filter(|c| !self.key.contains(&c.column));
         let loaded = loaded.map(|c| format!("{} = {}", quote(&c.column), c.value));
         let set = loaded.collect::<Vec<_>>().join(", ");
-        (!set.is_empty()).then(|| {
+        (!set.is_empty() && !self.fresh).then(|| {
             format!(
                 "UPDATE {} AS {T} SET {set} FROM {} AS {S} WHERE {}{}",
                 self.target.sql(),
@@ -111,6 +113,10 @@ impl Apply {
 
     /// A join instead of `NOT EXISTS`, which SQLite runs once per row if the key has no index.
     pub fn insert_missing(&self) -> String {
+        if self.fresh {
+            let kept = self.kept().replacen(" AND", " WHERE", 1);
+            return self.insert() + &kept;
+        }
         format!(
             "{} LEFT JOIN {} AS {T} ON {} WHERE {T}.{} IS NULL{}",
             self.insert(),

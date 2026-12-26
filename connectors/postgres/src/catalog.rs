@@ -215,7 +215,19 @@ pub fn list(db: &mut Connection) -> Result<Vec<Relation>> {
     relations(db, &condition, &[])
 }
 
+/// The number of a relation, which is far cheaper to ask for than the rest.
+pub fn oid(db: &mut Connection, table: &Table) -> Result<Option<u32>> {
+    let schema = table.namespace.as_deref().unwrap_or("public");
+    let sql = "SELECT c.oid::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+               WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')";
+    let found = db.query(sql, &[schema, &table.name])?.into_iter().next();
+    found.map(|row| number(row.into_iter().next().flatten())).transpose()
+}
+
 pub fn look_for(db: &mut Connection, table: &Table) -> Result<Option<Relation>> {
+    if oid(db, table)?.is_none() {
+        return Ok(None);
+    }
     let schema = table.namespace.as_deref().unwrap_or("public");
     let found = relations(db, "n.nspname = $1 AND c.relname = $2", &[schema, &table.name]);
     Ok(found?.pop())
