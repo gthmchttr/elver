@@ -1,5 +1,6 @@
 //! The real command over real connector processes.
 
+use elver_protocol::{errors_schema, ColumnType, Field, Schema};
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
@@ -756,7 +757,6 @@ fn a_terminal_gets_color_a_live_line_and_nothing_too_wide() {
     }
 }
 
-/// Reading the rows back needs a real connector, whose own tests have it.
 #[test]
 fn saved_rows_can_only_be_asked_for_if_they_are_saved() {
     let p = Place::new(5);
@@ -782,6 +782,69 @@ fn read_back(p: &Place, streams: &str, tables: &[(&str, Value, Vec<Value>)]) {
     p.write("e.yaml", &format!("{ends}\nstreams: {streams}\nsettings: {{ errors: true }}\n"));
 }
 
+fn bad_row(source: &str, format: &str, header: Option<&str>, raw: Option<&str>) -> Value {
+    let text = |t: Option<&str>| t.map_or(json!("Null"), |t| json!({ "Text": t }));
+    json!([
+        {"Text": "1"}, {"Text": "run"}, {"Int": 0}, {"Text": source}, {"Int": 2}, "Null",
+        {"Text": "odd"}, text(raw), {"Text": format}, text(header)
+    ])
+}
+
+#[test]
+fn saved_rows_come_back_as_the_file_they_were() {
+    let p = Place::new(0);
+    let schema = json!(errors_schema());
+    let saved = |rows: &[Value]| read_back(&p, "[t]", &[("t_errors", schema.clone(), rows.into())]);
+    let head = Some("id,v");
+    let (one, two) = (
+        bad_row("a.csv", "csv", head, Some("1,x")),
+        bad_row("a.csv", "csv", head, Some("2,\"y\nz\"")),
+    );
+    saved(&[one.clone(), two, bad_row("a.csv", "csv", head, None)]);
+    let said = p.elver(&["errors", "e.yaml", "t"]).code(0);
+    assert_eq!(said.out, "id,v\n1,x\n2,\"y\nz\"\n");
+    has(&said.err, &["2 bad rows from t_errors. Of 1 more row, the content is not saved."]);
+
+    // Rows of files with other columns would make a file that nothing can read.
+    saved(&[one, bad_row("b.csv", "csv", Some("v,id\n"), Some("x,3"))]);
+    let said = p.elver(&["errors", "e.yaml", "t"]).code(2);
+    has(&said.err, &["different columns, such as those of a.csv and b.csv", "--source"]);
+    assert_eq!(said.out, "");
+    let said = p.elver(&["errors", "e.yaml", "t", "--source", "b.csv"]).code(0);
+    assert_eq!(said.out, "v,id\nx,3\n");
+    let said = p.elver(&["errors", "e.yaml", "t", "--source", "c.csv"]).code(0);
+    assert!(said.out.is_empty() && said.err.contains("0 bad rows from t_errors"), "{}", said.err);
+
+    // Each JSON object needs a line, and what is not text was saved in digits.
+    saved(&[bad_row("a.json", "json", None, Some("{\"id\":\r\n1}"))]);
+    assert_eq!(p.elver(&["errors", "e.yaml", "t"]).code(0).out, "{\"id\":  1}\n");
+    saved(&[bad_row("a.csv", "csv base64", Some("aWQ="), Some("YQBi"))]);
+    assert_eq!(p.elver(&["errors", "e.yaml", "t"]).code(0).out, "id\na\0b\n");
+    p.nothing_left();
+}
+
+#[test]
+fn saved_rows_are_found_by_the_name_of_their_stream() {
+    let p = Place::new(0);
+    let schema = json!(errors_schema());
+    let row = |raw| vec![bad_row("a.csv", "csv", None, Some(raw))];
+    // A table of that name with other columns is someone else's.
+    let other = json!(Schema { fields: vec![Field::new("id", ColumnType::Text, true)] });
+    let tables = [
+        ("people_errors", schema.clone(), row("people")),
+        ("x_errors", schema.clone(), row("x")),
+        ("mine_errors", other, vec![]),
+    ];
+    let raw = |name: &str| p.elver(&["errors", "e.yaml", name]).code(0).out;
+    read_back(&p, "[t: { as: people }]", &tables);
+    assert_eq!((&*raw("t"), &*raw("people")), ("people\n", "people\n"));
+    has(&p.elver(&["errors", "e.yaml", "x"]).code(2).err, &["the file has no stream \"x\""]);
+    read_back(&p, "all", &tables);
+    assert_eq!(raw("x"), "x\n");
+    let said = p.elver(&["errors", "e.yaml", "mine"]).code(2);
+    has(&said.err, &["no bad rows are saved in mine_errors"]);
+}
+
 /// "There are none" would be wrong if nobody could look.
 #[test]
 fn saved_rows_that_cannot_be_reached_are_not_called_missing() {
@@ -796,4 +859,171 @@ fn saved_rows_that_cannot_be_reached_are_not_called_missing() {
     let said = p.elver(&["errors", "e.yaml", "t"]).code(1);
     has(&said.err, &["ledger: ", "make sure that the destination is running"]);
     assert!(!said.err.contains("no bad rows"), "{}", said.err);
+}
+
+#[test]
+fn preview_names_the_type_of_every_column() {
+    let p = Place::new(0);
+    use ColumnType::*;
+    let types = [
+        (Bool, json!({"Bool": true}), "true or false", "true"),
+        (Int16, json!({"Int": -1}), "int16", "-1"),
+        (Int32, json!({"Int": 2}), "int32", "2"),
+        (Float32, json!({"Float": 0.5f64.to_bits()}), "float32", "0.5"),
+        (Float64, json!({"Float": 0.25f64.to_bits()}), "float64", "0.25"),
+        (Decimal { precision: 9, scale: 2 }, json!({"Decimal": "-1234"}), "decimal(9,2)", "-12.34"),
+        (NumericText, json!({"Text": "1e9"}), "decimal", "1e9"),
+        (Binary, json!({"Bytes": "01ff"}), "binary", "01ff"),
+        (Date, json!({"Int": 1}), "date", "1970-01-02"),
+        (Time, json!({"Int": 1_000_000}), "time", "00:00:01"),
+        (Timestamp { utc: true }, json!({"Int": 0}), "timestamp, UTC", "1970-01-01"),
+        (Timestamp { utc: false }, json!({"Int": 0}), "timestamp", "1970-01-01"),
+        (Uuid, json!({"Bytes": "07".repeat(16)}), "uuid", "07070707-0707-0707-0707-070707070707"),
+        (Json, json!({"Text": "[1]"}), "json", "[1]"),
+    ];
+    for (ty, value, name, shown) in types {
+        let schema = json!(Schema { fields: vec![Field::new("c", ty, true)] });
+        read_back(&p, "all", &[("t", schema, vec![json!([value]), json!(["Null"])])]);
+        p.write("t.yaml", "from: { ledger: { dir: l } }\nto: duckdb\nstreams: all\n");
+        let out = p.elver(&["preview", "t.yaml"]).code(0).out;
+        let mut lines = out.lines().map(str::trim);
+        assert_eq!(lines.next(), Some("c"), "{out}");
+        assert_eq!(lines.next(), Some(name), "{out}");
+        assert!(lines.next().is_some_and(|l| l.starts_with(shown)), "{shown:?} is not in: {out}");
+        has(&out, &["All 2 rows in t."]);
+    }
+}
+
+#[test]
+fn plan_says_what_changes_in_the_destination() {
+    let p = Place::new(9);
+    let append = |columns: &str| {
+        p.pipeline(
+            0,
+            &format!("streams: [t: {{ {columns}read: {{ cursor: at }}, write: append }}]"),
+        );
+    };
+    append("columns: [id, at], ");
+    p.elver(&["run", "p.yaml"]).code(0);
+    let mut target: Value =
+        serde_json::from_str(&std::fs::read_to_string(p.path("b/target.json")).unwrap()).unwrap();
+    target["t"]["schema"]["fields"][1] = json!(Field::new("at", ColumnType::Int32, false));
+    p.write("b/target.json", &target.to_string());
+    append("");
+    let said = p.elver(&["plan", "p.yaml"]).code(0);
+    let text = said.out.split_whitespace().collect::<Vec<_>>().join(" ");
+    has(&text, &["alter", "widen at to int64, add column v (text)"]);
+    let said = p.elver(&["plan", "p.yaml", "--json"]).code(0).json();
+    let stream = &said["units"][0]["streams"][0];
+    assert_eq!(stream["alter"].as_array().unwrap().len(), 2);
+    assert_eq!(stream["read"], json!({"mode": "cursor", "column": "at"}));
+
+    // Only a replace may lift a rule of the destination, as it makes the table anew.
+    p.pipeline(0, "streams: [t]");
+    has(&p.elver(&["plan", "p.yaml"]).code(0).out, &["allow null in at"]);
+}
+
+#[test]
+fn plan_repeats_what_the_file_asks_for() {
+    let p = Place::new(9);
+    let table = json!({"rows": [[1, 1, "a"]], "unique": true});
+    p.write("a/source.json", &json!({"t": table, "u": table}).to_string());
+    p.pipeline(0, "streams: [t, u]\nsettings: { together: true, max_rejected: 9 }");
+    let said = p.elver(&["plan", "p.yaml"]).code(0);
+    has(&said.out, &["2 streams from table to table", "read from one moment", "up to 9"]);
+    assert_eq!(said.out.matches("you allowed that many").count(), 1, "said once for both");
+    p.pipeline(0, "streams: [t]\nsettings: { max_rejected: 2% }");
+    has(&p.elver(&["plan", "p.yaml"]).code(0).out, &["up to 2%"]);
+    p.pipeline(0, "streams: [t, \"*\"]");
+    let said = p.elver(&["check", "p.yaml"]).code(0);
+    has(&said.out, &["1 stream and all others that match"]);
+
+    // Two loads into one table would each undo the other.
+    p.write("a/source.json", &json!({"t": table, "t_errors": table}).to_string());
+    p.pipeline(0, "streams: [t: { errors: true }, t_errors]");
+    for command in ["plan", "run"] {
+        let said = p.elver(&[command, "p.yaml"]).code(2);
+        has(&said.err, &["would be saved in \"t_errors\"", "give each its own name"]);
+    }
+    assert_eq!(p.loaded(), 0);
+}
+
+#[test]
+fn a_commit_nobody_can_confirm_is_reported_as_unknown() {
+    let p = Place::new(9);
+    p.fault("b", "commit_exit_after");
+    p.fault("b", "lookup");
+    let said = p.elver(&["run", "p.yaml"]).code(1);
+    has(&said.err, &["destination changed: unknown"]);
+    let said = p.elver(&["status", "p.yaml"]).code(0);
+    has(&said.out, &["destination changed: unknown"]);
+    let said = p.elver(&["status", "p.yaml", "--json"]).code(0).json();
+    let stream = &said["pipelines"][0]["runs"][0]["streams"][0];
+    assert_eq!(stream["destination_changed"], "unknown");
+
+    // The next run finds out.
+    p.elver(&["run", "p.yaml"]).code(0);
+    assert_eq!(p.loaded(), 9);
+
+    let p = Place::new(9);
+    p.fault("b", "commit_exit_after");
+    p.fault("b", "lookup");
+    let said = p.elver(&["run", "p.yaml", "--json"]).code(1).json();
+    assert_eq!(said["streams"][0]["failure"]["destination_changed"], "unknown");
+}
+
+#[test]
+fn places_that_cannot_be_written_or_read_are_named() {
+    let p = Place::new(5);
+    let said = p.elver(&["init", "gone/x.yaml", "--from", "table", "--to", "table"]).code(2);
+    has(&said.err, &["cannot write gone/x.yaml", "choose a directory that exists"]);
+
+    p.write(".elver", "in the way");
+    let said = p.elver(&["run", "p.yaml"]).code(2);
+    has(&said.err, &["cannot create", ".elver", "--state"]);
+    let said = p.elver(&["run", "p.yaml", "--json"]).code(2).json();
+    assert_eq!(said["status"], "failed");
+    has(said["problems"][0]["what"].as_str().unwrap(), &["cannot create"]);
+    assert_eq!(p.loaded(), 0);
+
+    p.write("other.db", &"this is no history ".repeat(99));
+    let said = p.elver(&["status", "--state", "other.db"]).code(2);
+    has(&said.err, &["other.db", "or name another with --state"]);
+}
+
+#[test]
+fn what_to_type_next_can_be_typed() {
+    let p = Place::new(5);
+    let text = std::fs::read_to_string(p.path("p.yaml")).unwrap();
+    p.write("it's mine.yaml", &text);
+    let said = p.elver(&["check", "it's mine.yaml"]).code(0);
+    has(&said.out, &[r"elver plan 'it'\''s mine.yaml'"]);
+    let said = p.elver(&["init", "new.yaml"]).code(0);
+    has(&said.out, &["Connectors found: fake, ledger, table. Choose others with --from and --to"]);
+}
+
+#[test]
+fn many_streams_and_many_bad_rows_are_summed_up() {
+    let p = Place::new(0);
+    let rows: Vec<_> = (0..60).map(|i| (i, i, if i % 2 == 0 { "BAD" } else { "x" })).collect();
+    let tables = (10..24).map(|i| (format!("t{i}"), json!({"rows": rows, "unique": true})));
+    p.write("a/source.json", &Value::Object(tables.collect()).to_string());
+    p.pipeline(0, "streams: all\nsettings: { max_rejected: 50% }");
+    let said = p.elver(&["preview", "p.yaml", "-n", "3"]).code(0);
+    has(&said.out, &["3 rows of about 60 in t10", "Other streams to preview: t11,", "and 3 more"]);
+    p.pipeline(0, "streams: [t10]\nsettings: { max_rejected: 50% }");
+    let said = p.elver(&["run", "p.yaml"]).code(0);
+    has(&said.out, &["t10: 30 rows rejected", "\n  and 20 more\n"]);
+}
+
+#[test]
+fn columns_that_do_not_fit_on_a_terminal_are_named() {
+    let p = Place::new(0);
+    let field = |i| Field::new(format!("column{i}"), ColumnType::Int64, true);
+    let schema = json!(Schema { fields: (0..9).map(field).collect() });
+    let row: Vec<_> = (0..9).map(|i| json!({ "Int": i })).collect();
+    read_back(&p, "all", &[("t", schema, vec![json!(row)])]);
+    p.write("t.yaml", "from: { ledger: { dir: l } }\nto: duckdb\nstreams: all\n");
+    let text = terminal(&p, &["preview", "t.yaml"], 44, &[("NO_COLOR", "1")]);
+    has(&text, &["column0", "Too wide to show here:", "column8"]);
 }
