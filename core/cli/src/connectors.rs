@@ -269,6 +269,9 @@ impl Connector {
     ) -> Result<Self> {
         let side = if role == Role::Source { "source" } else { "destination" };
         let connector = Self::start(connectors, side, &pipeline.end(role).connector, cancel)?;
+        if let Some(storage) = pipeline.storage_for(connector.capabilities()) {
+            connector.call(storage)?;
+        }
         connector.call(pipeline.configure(role))?;
         Ok(connector)
     }

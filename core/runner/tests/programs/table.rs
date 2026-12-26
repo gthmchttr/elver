@@ -49,6 +49,10 @@ impl Dir {
     fn new(config: &Config) -> Result<Self> {
         let dir = serde_json::from_value(config.all()?.clone());
         let mut dir: Self = dir.map_err(|e| Error::config(e.to_string()))?;
+        if !config.storage().is_empty() {
+            let file = format!("storage-{}.json", std::process::id());
+            store(&dir.dir.join(file), &**config.storage())?;
+        }
         dir.refuse = Some(config.each(|c| Ok(c["refuse"].as_str().map(String::from)))?);
         Ok(dir)
     }
@@ -162,11 +166,13 @@ impl Connector for Table {
                 .default(0)
                 .shared(),
             Setting::optional("refuse", SettingKind::Text, "Why a stream cannot be used"),
+            Setting::optional("note", SettingKind::Text, "Nobody looks at this"),
         ];
         let caps = Capabilities {
             source_settings: settings.clone(),
             sink_settings: settings,
             max_readers: Some(3),
+            storage: std::env::var_os("TABLE_STORAGE").is_some(),
             ..Capabilities::default()
         };
         let caps = caps.limit(Feature::Resume, "it keeps no log");

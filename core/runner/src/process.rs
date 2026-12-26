@@ -188,6 +188,9 @@ impl Connector {
         let name = format!("{side} {}", endpoint.connector);
         let command = (runner.find)(&endpoint.connector).map_err(|e| e.context(&name))?;
         let connector = Self::start(name, command, patience.cancel(), patience)?;
+        if let Some(storage) = pipeline.storage_for(connector.capabilities()) {
+            connector.call(storage, patience)?;
+        }
         connector.call(pipeline.configure(role), patience)?;
         Ok(connector)
     }

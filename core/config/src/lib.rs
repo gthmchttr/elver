@@ -7,7 +7,9 @@ mod error;
 mod parse;
 mod yaml;
 
-use elver_protocol::{Request, Role, StreamId, StreamSettings, WriteMode};
+use elver_protocol::{
+    Capabilities, ConnectorInfo, Request, Role, Storage, StreamId, StreamSettings, WriteMode,
+};
 use serde_json::Value;
 
 pub use error::{Error, Problem};
@@ -18,6 +20,8 @@ pub struct Pipeline {
     pub name: String,
     pub source: Endpoint,
     pub sink: Endpoint,
+    /// How to reach object stores, for the connectors that use them.
+    pub storage: Storage,
     /// Never empty.
     pub streams: Vec<Stream>,
     /// The part of `settings` that applies to the whole load.
@@ -107,10 +111,29 @@ impl Pipeline {
         Request::Configure { role, config: self.end(role).settings.clone(), streams }
     }
 
+    /// Tells a connector how to reach object stores, if it uses them.
+    pub fn storage_for(&self, connector: &Capabilities) -> Option<Request> {
+        let wanted = connector.storage && !self.storage.is_empty();
+        wanted.then(|| Request::Storage { storage: self.storage.clone() })
+    }
+
+    /// An error if `storage` would have no effect.
+    pub fn storage_is_used(&self, ends: [&ConnectorInfo; 2]) -> Result<(), elver_protocol::Error> {
+        if self.storage.is_empty() || ends.iter().any(|end| end.capabilities.storage) {
+            return Ok(());
+        }
+        let [from, to] = ends.map(|end| end.name.as_str());
+        Err(elver_protocol::Error::config(format!(
+            "`storage` describes cloud storage (beta), but neither the source {from} nor the \
+             destination {to} can use that; leave it out, or load from or to files"
+        )))
+    }
+
     /// Every value given to a connector, for hiding them.
     pub fn all_settings(&self) -> impl Iterator<Item = &Value> {
         let own = self.streams.iter().flat_map(|s| [&s.own.from, &s.own.to]);
-        [&self.source.settings, &self.sink.settings].into_iter().chain(own)
+        let ends = [&self.source.settings, &self.sink.settings];
+        ends.into_iter().chain(own).chain(self.storage.all())
     }
 }
 

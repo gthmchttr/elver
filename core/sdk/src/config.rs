@@ -1,7 +1,7 @@
 //! The settings a user gave, for the whole connector and for single streams.
 
 use crate::protocol::settings::{self, Setting};
-use crate::protocol::{Error, Result, StreamId, StreamSettings};
+use crate::protocol::{Error, Result, Storage, StreamId, StreamSettings};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -16,6 +16,7 @@ pub struct Config {
     given: Vec<Vec<String>>,
     /// Also by whoever has changed a copy.
     asked: Arc<AtomicBool>,
+    storage: Arc<Storage>,
 }
 
 /// A stream with settings of its own.
@@ -65,13 +66,24 @@ impl Config {
         }
         // Without any that a stream may set, there is nothing to ask for.
         let asked = Arc::new(accepted.iter().all(|s| s.shared).into());
-        Ok(Self { streams: ByStream { all, own }, given, asked })
+        Ok(Self { streams: ByStream { all, own }, given, asked, storage: Arc::default() })
     }
 
     /// Without any for single streams.
     pub fn from_value(config: Value) -> Self {
         let streams = ByStream { all: Ok(config), own: vec![] };
-        Self { streams, given: vec![], asked: Arc::default() }
+        Self { streams, given: vec![], asked: Arc::default(), storage: Arc::default() }
+    }
+
+    pub fn with_storage(mut self, storage: Storage) -> Self {
+        self.storage = Arc::new(storage);
+        self
+    }
+
+    /// How to reach object stores. Empty unless the connector's capabilities say that it uses
+    /// this.
+    pub fn storage(&self) -> &Arc<Storage> {
+        &self.storage
     }
 
     /// For settings that are [`shared`](Setting::shared).
@@ -102,7 +114,8 @@ impl Config {
     /// Changes the settings.
     pub fn map(&self, change: impl Fn(&Value) -> Result<Value>) -> Result<Self> {
         let streams = self.streams.map(|_, config| change(config))?;
-        Ok(Self { streams, given: self.given.clone(), asked: self.asked.clone() })
+        let storage = self.storage.clone();
+        Ok(Self { streams, given: self.given.clone(), asked: self.asked.clone(), storage })
     }
 
     /// Whether settings of single streams went unnoticed.

@@ -1,4 +1,4 @@
-use crate::{lane_schema, Error, Result, Schema, SchemaChange, Setting};
+use crate::{lane_schema, Error, Result, Schema, SchemaChange, Setting, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -35,6 +35,11 @@ pub struct ResponseEnvelope {
 pub enum Request {
     Hello {
         protocol: Version,
+    },
+    /// How to reach object stores. Comes before `Configure`, and only to a connector that
+    /// [uses it](Capabilities::storage).
+    Storage {
+        storage: Storage,
     },
     Configure {
         role: Role,
@@ -246,6 +251,9 @@ pub struct Capabilities {
     /// `None` means no limit.
     pub max_readers: Option<u32>,
     pub max_writers: Option<u32>,
+    /// Paths may lead to object stores, which `storage` in a pipeline file describes.
+    #[serde(default)]
+    pub storage: bool,
     pub limits: Vec<Limit>,
 }
 

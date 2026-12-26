@@ -48,6 +48,10 @@ pub fn check(
         (Err(e), Ok(b)) => (Err(b.in_the_way(e)), Ok(b)),
         both => both,
     };
+    let used = match (&source, &sink) {
+        (Ok(a), Ok(b)) => pipeline.storage_is_used([a.info(), b.info()]),
+        _ => Ok(()),
+    };
     let stopped = |c: Connector| {
         let version = c.info().version.clone();
         c.stop();
@@ -64,10 +68,12 @@ pub fn check(
         source.map(stopped).map_err(|e| explain(e, "from")),
         sink.map(stopped).map_err(|e| explain(e, "to")),
     ];
+    let used = used.map_err(|e| explain(e, "storage"));
     drop(waiting);
     connectors.last_words();
 
-    let problems: Vec<_> = reached.iter().filter_map(|r| r.as_ref().err()).collect();
+    let problems: Vec<_> = reached.iter().filter_map(|r| r.as_ref().err());
+    let problems: Vec<_> = problems.chain(used.as_ref().err()).collect();
     let code = if problems.is_empty() {
         0
     } else if cancel.is_set() {
@@ -116,6 +122,10 @@ pub fn check(
                     line(side, "failed", format!("{}\nnext: {}", clean_lines(&f.what), f.next))
                 }
             });
+        }
+        if let Err(f) = &used {
+            let why = format!("{}\nnext: {}", clean_lines(&f.what), f.next);
+            rows.push(line("storage", "failed", why));
         }
         let columns = [
             text_column("part").paint(Style::name),

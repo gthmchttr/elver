@@ -1030,3 +1030,37 @@ fn columns_that_do_not_fit_on_a_terminal_are_named() {
     let text = terminal(&p, &["preview", "t.yaml"], 44, &[("NO_COLOR", "1")]);
     has(&text, &["column0", "Too wide to show here:", "column8"]);
 }
+
+#[test]
+fn cloud_storage_is_called_beta_and_its_secrets_are_hidden() {
+    let p = Place::new(5);
+    p.pipeline(
+        0,
+        "streams: [t]\nstorage: { s3://lake: { access_key_id: me-1, secret_access_key: hunter2 } }",
+    );
+    let elver = |args: &[&str], uses: bool| {
+        let mut c = p.command(args);
+        if uses {
+            c.env("TABLE_STORAGE", "1");
+        }
+        finish(c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap())
+    };
+    let said = elver(&["check", "p.yaml"], false).code(2);
+    has(&said.out, &["storage", "(beta)", "neither the source table", "correct `storage`"]);
+    let said = elver(&["plan", "p.yaml"], false).code(2);
+    has(&said.err, &["neither the source table"]);
+    elver(&["check", "p.yaml"], true).code(0);
+    elver(&["preview", "p.yaml"], true).code(0);
+    elver(&["run", "p.yaml"], true).code(0);
+    has(&elver(&["connectors", "table"], true).code(0).out, &["Azure", "This is beta"]);
+
+    let to = "to: { table: { dir: b, note: \"s3://lake/{stream}\", refuse: \"no hunter2\" } }";
+    let text = std::fs::read_to_string(p.path("p.yaml")).unwrap();
+    p.write("p.yaml", &text.replace("to: { table: { dir: b } }", to));
+    let said = elver(&["plan", "p.yaml"], true);
+    assert!(!said.err.contains("hunter2"), "{}", said.err);
+    let text = std::fs::read_to_string(p.path("p.yaml")).unwrap();
+    p.write("p.yaml", &text.replace(", refuse: \"no hunter2\"", ""));
+    let said = elver(&["plan", "p.yaml"], true).code(0);
+    has(&said.out, &["cloud (beta)", "s3://lake", "NOT IN ONE STEP"]);
+}

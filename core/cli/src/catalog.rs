@@ -130,6 +130,7 @@ fn describe(name: &str, info: &ConnectorInfo) -> Value {
         "version": info.version,
         "max_readers": info.capabilities.max_readers,
         "max_writers": info.capabilities.max_writers,
+        "cloud_storage": if info.capabilities.storage { "beta" } else { "no" },
         "source_settings": info.capabilities.source_settings,
         "sink_settings": info.capabilities.sink_settings,
     });
@@ -187,6 +188,9 @@ fn detail(style: Style, name: &str, info: &ConnectorInfo) -> String {
             let lanes = if most == 1 { "lane" } else { "lanes" };
             writeln!(out, "It {side} with at most {most} {lanes}.").unwrap();
         }
+    }
+    if caps.storage {
+        out += "Its files may be in S3, Google Cloud Storage or Azure. This is beta.\n";
     }
     if caps.source_settings == caps.sink_settings {
         out += &settings(style, "Settings in `from` and `to`", &caps.source_settings);

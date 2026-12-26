@@ -19,7 +19,8 @@ pub fn programs() -> &'static Path {
         let dir = exe.ancestors().find(profile).expect("run by cargo").to_path_buf();
         if let Some(cargo) = std::env::var_os("CARGO") {
             let mut build = Command::new(cargo);
-            build.args(["build", "--locked", "--quiet", "--workspace", "--bins", "--examples"]);
+            build.args(["build", "--locked", "--quiet", "-p", "elver-runner", "-p"]);
+            build.args(["elver-testkit", "--bins", "--examples"]);
             build.arg("--target-dir").arg(dir.parent().unwrap());
             if dir.ends_with("release") {
                 build.arg("--release");
@@ -83,6 +84,7 @@ pub fn pipeline(from: &str, a: &Path, to: &str, b: &Path, streams: &[&str]) -> P
         name: "test".into(),
         source: end(from, a),
         sink: end(to, b),
+        storage: Storage::default(),
         streams: streams.iter().map(|s| stream(s)).collect(),
         options: Options { parallelism: Some(4), ..Options::default() },
     }

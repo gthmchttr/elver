@@ -6,12 +6,12 @@ use crate::yaml::{self, Key, Kind, Node};
 use crate::{
     Endpoint, Error, Limit, Options, Own, Pipeline, Problem, Profile, Read, Stream, STREAM_NAME,
 };
-use elver_protocol::{StreamId, WriteMode};
+use elver_protocol::{Storage, StreamId, WriteMode};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-const TOP: &[&str] = &["name", "from", "to", "streams", "settings"];
+const TOP: &[&str] = &["name", "from", "to", "streams", "settings", "storage"];
 const STREAM: &[&str] =
     &["as", "from", "to", "read", "write", "key", "columns", "max_rejected", "errors"];
 /// What applies to the whole load, so that a stream cannot set it.
@@ -81,7 +81,7 @@ impl File<'_, '_> {
             }
         };
         let (mut name, mut from, mut to, mut streams) = (None, None, None, None);
-        let mut settings = None;
+        let (mut settings, mut storage) = (None, None);
         for (key, value) in entries {
             match key.text.as_str() {
                 "name" => name = Some(value),
@@ -89,6 +89,7 @@ impl File<'_, '_> {
                 "to" => to = Some(value),
                 "streams" => streams = Some(value),
                 "settings" => settings = Some(value),
+                "storage" => storage = Some(value),
                 _ => self.unknown(&key, "setting", TOP),
             }
         }
@@ -105,7 +106,34 @@ impl File<'_, '_> {
         let sink = to.and_then(|n| self.endpoint(n, "to"));
         let (shared, options) = settings.map(|n| self.settings(n)).unwrap_or_default();
         let streams = streams.map(|n| self.streams(n, &shared));
-        Some(Pipeline { name: name?, source: source?, sink: sink?, streams: streams?, options })
+        let storage = storage.map(|n| self.storage(n)).unwrap_or_default();
+        Some(Pipeline {
+            name: name?,
+            source: source?,
+            sink: sink?,
+            storage,
+            streams: streams?,
+            options,
+        })
+    }
+
+    /// `storage`: settings by the address of a store.
+    fn storage(&mut self, node: Node) -> Storage {
+        let mut storage = Storage::default();
+        for (key, value) in self.entries(node, "storage").unwrap_or_default() {
+            let address = match env::expand(&key.text, self.env) {
+                Ok(address) => address,
+                Err(whys) => {
+                    whys.into_iter().for_each(|why| self.add(key.pos, why));
+                    continue;
+                }
+            };
+            let Some(settings) = json(value) else { continue };
+            if let Err(e) = storage.add(&address, settings) {
+                self.add(key.pos, format!("storage: {}", e.message));
+            }
+        }
+        storage
     }
 
     fn unknown(&mut self, key: &Key, what: &str, known: &[&str]) {
@@ -114,6 +142,7 @@ impl File<'_, '_> {
             "source" => Some("from"),
             "sink" | "target" | "destination" => Some("to"),
             "tables" => Some("streams"),
+            "cloud" | "stores" => Some("storage"),
             "mode" => Some("write"),
             text => nearest(text, known),
         };

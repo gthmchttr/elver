@@ -5,7 +5,9 @@ use crate::failure::Failure;
 use crate::Tuning;
 use elver_config::{Limit, Pipeline, Profile, Read, Stream};
 use elver_protocol::settings::distance;
+use elver_protocol::storage::Address;
 use elver_protocol::*;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -122,7 +124,10 @@ pub(crate) fn plan(
     let mut planned = vec![];
     for (stream, info) in &streams {
         match planner.stream(stream, info) {
-            Ok(plan) => planned.push(plan),
+            Ok(mut plan) => {
+                plan.choices.extend(cloud(pipeline, source, sink, stream, plan.write));
+                planned.push(plan);
+            }
             Err(e) => problems.push(Failure::early(Some(&label(&stream.target)), e)),
         }
     }
@@ -309,6 +314,54 @@ fn feature(write: WriteMode) -> Feature {
         WriteMode::Replace => Feature::Replace,
         WriteMode::Merge => Feature::Merge,
     }
+}
+
+/// The store that a setting of this stream leads to, if the connector can go there.
+fn store(info: &ConnectorInfo, all: &Value, own: &Value) -> Option<Address> {
+    if !info.capabilities.storage {
+        return None;
+    }
+    let own = own.as_object();
+    let taken = |name: &String| own.is_some_and(|o| o.contains_key(name));
+    let all = all.as_object().into_iter().flatten().filter(|(name, _)| !taken(name));
+    let mut texts = own.into_iter().flatten().chain(all).filter_map(|(_, v)| v.as_str());
+    texts.find_map(|text| Address::parse(text).ok()).map(|a| a.store())
+}
+
+/// What to know about a stream that comes from or goes to an object store.
+fn cloud(
+    pipeline: &Pipeline,
+    source: &ConnectorInfo,
+    sink: &ConnectorInfo,
+    s: &Stream,
+    write: WriteMode,
+) -> Vec<Choice> {
+    let from = store(source, &pipeline.source.settings, &s.own.from);
+    let to = store(sink, &pipeline.sink.settings, &s.own.to);
+    let mut stores: Vec<_> = from.iter().chain(&to).map(Address::to_string).collect();
+    stores.dedup();
+    if stores.is_empty() {
+        return vec![];
+    }
+    let beta = "new, and not yet tested enough on real clouds; check what it loads";
+    let mut choices = vec![choice("cloud (beta)", stores.join(", "), beta)];
+    if to.is_some() {
+        let (chosen, why) = match write {
+            WriteMode::Replace => (
+                "NOT IN ONE STEP",
+                "the new files appear one after another and then the old ones go, so whoever \
+                 lists the folder meanwhile sees rows twice: usually for seconds, after a crash \
+                 until the next run. One file for one other is one step",
+            ),
+            _ => (
+                "not in one step",
+                "they appear one after another: usually within seconds, after a crash with the \
+                 next run. One file is one step",
+            ),
+        };
+        choices.push(choice("several files", chosen, why));
+    }
+    choices
 }
 
 impl Planner<'_> {
@@ -695,7 +748,14 @@ mod tests {
     fn pipeline(streams: Vec<Stream>) -> Pipeline {
         let end = || Endpoint { connector: "x".into(), settings: serde_json::Value::Null };
         let options = Options { parallelism: Some(8), ..Options::default() };
-        Pipeline { name: "p".into(), source: end(), sink: end(), streams, options }
+        Pipeline {
+            name: "p".into(),
+            source: end(),
+            sink: end(),
+            storage: Storage::default(),
+            streams,
+            options,
+        }
     }
     fn side(limits: &[Feature]) -> ConnectorInfo {
         let caps = limits.iter().fold(Capabilities::default(), |c, f| c.limit(*f, "it is a test"));
