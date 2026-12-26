@@ -41,6 +41,8 @@ struct Version {
     columns: Vec<(String, u32, i32)>,
     /// Where the key is.
     key: Vec<usize>,
+    /// The log says which row an update changed, even if it changed the key.
+    identified: bool,
 }
 
 /// The last change of a row, if the log does not hold all of it.
@@ -294,9 +296,9 @@ impl<'a> Log<'a> {
     fn relation(&mut self, m: &mut Message, db: &mut Connection) -> Result<()> {
         let table = m.u32()?;
         let (_, _, _, count) = (m.text()?, m.text()?, m.byte()?, m.u16()?);
-        let mut columns = vec![];
+        let (mut columns, mut identity) = (vec![], vec![]);
         for _ in 0..count {
-            m.byte()?;
+            identity.push(m.byte()? & 1 == 1);
             columns.push((m.text()?, m.u32()?, m.u32()? as i32));
         }
         let is = |t: &Tracked| t.oid == table || t.files.iter().any(|f| f.0 == table);
@@ -324,8 +326,9 @@ impl<'a> Log<'a> {
             let name = self.tracked[stream].table().sql();
             position_lost(format!("{name} had a key column renamed or dropped"))
         })?;
+        let identified = key.iter().all(|i| identity[*i]);
         self.current.insert(table, Some(self.versions.len()));
-        self.versions.push(Version { stream, columns, key });
+        self.versions.push(Version { stream, columns, key, identified });
         Ok(())
     }
 
@@ -351,6 +354,10 @@ impl<'a> Log<'a> {
                 }
             }
         }
+        // Without it, an update of the key looks like any other.
+        if kind == b'U' && old.is_none() && !self.versions[version].identified {
+            return Err(self.other_identity(version));
+        }
         let old_key = old.as_ref().map(|t| self.key(version, t)).transpose()?;
         let new_key = new.as_ref().map(|t| self.key(version, t)).transpose()?;
         match (kind, &old_key, &new_key) {
@@ -367,19 +374,20 @@ impl<'a> Log<'a> {
         }
     }
 
+    fn other_identity(&self, version: usize) -> Error {
+        let name = self.tracked[self.versions[version].stream].table().sql();
+        position_lost(format!(
+            "{name} had another replica identity for a while, so the log does not say which rows \
+             changed"
+        ))
+    }
+
     fn key(&self, version: usize, tuple: &[Value]) -> Result<Vec<u8>> {
-        let version = &self.versions[version];
         let mut key = vec![];
-        for i in &version.key {
+        for i in &self.versions[version].key {
             match tuple.get(*i) {
                 Some(Value::Text(v)) => put_value(&mut key, Some(v)),
-                _ => {
-                    let name = self.tracked[version.stream].table().sql();
-                    return Err(position_lost(format!(
-                        "{name} had another replica identity for a while, so the log does not say \
-                         which rows changed"
-                    )));
-                }
+                _ => return Err(self.other_identity(version)),
             }
         }
         Ok(key)

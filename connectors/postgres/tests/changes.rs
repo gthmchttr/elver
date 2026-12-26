@@ -293,6 +293,9 @@ fn changes_of_the_table_are_followed_or_reported() {
         "ALTER PUBLICATION $p SET (publish = 'insert'); UPDATE t SET n = 9; \
          ALTER PUBLICATION $p SET (publish = 'insert, update, delete, truncate')",
         "ALTER TABLE t RENAME id TO k; INSERT INTO t VALUES (50, 1, 'x')",
+        "ALTER TABLE t ALTER n SET NOT NULL; CREATE UNIQUE INDEX other ON t (n); \
+         ALTER TABLE t REPLICA IDENTITY USING INDEX other; UPDATE t SET id = 90 WHERE id = 1; \
+         ALTER TABLE t REPLICA IDENTITY DEFAULT",
     ];
     let followed = [
         "ALTER TABLE t ADD COLUMN c int; INSERT INTO t VALUES (50, 1, 'x', 5)",
