@@ -607,11 +607,14 @@ impl Connection {
                 (self.start, self.end) = (0, 0);
             }
             if self.start + wanted > self.input.len() || self.input.len() - self.end < 1024 {
-                self.input.copy_within(self.start..self.end, 0);
-                self.end -= self.start;
-                self.start = 0;
-                if wanted > self.input.len() {
-                    self.input.resize(wanted.next_power_of_two(), 0);
+                if self.start > 0 {
+                    self.input.copy_within(self.start..self.end, 0);
+                    self.end -= self.start;
+                    self.start = 0;
+                }
+                // Only as data arrives: what is not Postgres may seem to announce gigabytes.
+                if wanted > self.input.len() && self.input.len() - self.end < 1024 {
+                    self.input.resize(self.input.len() * 2, 0);
                 }
             }
             match self.stream.read(&mut self.input[self.end..]) {

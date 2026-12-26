@@ -2,12 +2,13 @@
 
 mod support;
 
-use elver_sdk::protocol::*;
+use elver_sdk::protocol::{client::Client, *};
 use elver_testkit::data::Cell;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixListener;
+use std::process::Command;
 use support::*;
 
 fn check(config: &Value) -> Result<()> {
@@ -175,5 +176,44 @@ fn ways_to_log_in_that_are_not_supported() {
         let e = refused(config);
         assert_eq!(e.class, ErrorClass::Config, "{e}");
         assert!(e.message.contains(words), "{e}");
+    }
+}
+
+/// Something else listens there, or breaks off.
+#[test]
+fn servers_that_make_no_sense() {
+    let sent = [
+        // Read as a message, this is one of 1.4 GB. Nobody has sent that much yet.
+        b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(),
+        message(b'R', b"\0"),
+        // The end of a login that never began.
+        authentication(12, b"v=x"),
+        authentication(5, b"\x01"),
+        vec![b'R', 0, 0, 0, 1],
+    ];
+    for asks in sent {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            read_untagged(&mut client);
+            client.write_all(&asks).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let _ = client.read(&mut [0]);
+        });
+        let mut command = Command::new("sh");
+        let program = env!("CARGO_BIN_EXE_elver-connector-postgres");
+        // Where there is such a limit, taking 2 GB for the message ends the process.
+        command.args(["-c", "ulimit -v 1500000 2>/dev/null; exec \"$0\"", program]);
+        let source = Client::spawn(command, LIMIT).unwrap();
+        let config = json!({
+            "host": "127.0.0.1", "port": port, "password": "secret", "sslmode": "disable",
+        });
+        source.call(Request::Configure { role: Role::Source, config }).unwrap();
+        let e = source.call(Request::Check).unwrap_err();
+        assert!(e.message.contains("Postgres") || e.message.contains("server"), "{e}");
+        // It is still there to say so.
+        source.call(Request::Check).unwrap_err();
+        source.call(Request::Hello { protocol: PROTOCOL }).unwrap();
     }
 }
