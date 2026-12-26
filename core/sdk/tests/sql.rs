@@ -974,3 +974,70 @@ fn a_group_commits_together() {
     assert_eq!(found, receipts);
     assert_eq!((db.table("b").len(), db.table("a").len()), (1, 2));
 }
+
+/// Only what every dialect must say. The rest is what a new connector starts with.
+#[derive(Default)]
+struct Plain {
+    statements: Vec<String>,
+    broken: bool,
+}
+
+impl Dialect for Plain {
+    fn execute(&mut self, sql: &str, _: &[&str]) -> Result<()> {
+        self.statements.push(sql.into());
+        match self.broken {
+            true => Err(Error::new(ErrorClass::Transient, "connection lost")),
+            false => Ok(()),
+        }
+    }
+    fn query(&mut self, _: &str, _: &[&str]) -> Result<Vec<Vec<Option<String>>>> {
+        Ok(vec![])
+    }
+    fn lock(&mut self, _: &[Table]) -> Result<()> {
+        Ok(())
+    }
+    fn type_name(&self, ty: &ColumnType) -> String {
+        format!("{ty:?}").to_uppercase()
+    }
+    fn describe(&mut self, _: &Table) -> Result<Option<Schema>> {
+        Ok(None)
+    }
+    fn tables(&mut self, _: &Table) -> Result<Vec<Table>> {
+        Ok(vec![])
+    }
+    fn writer(&mut self, _: &Stage, _: Slot, _: &Cancel) -> Result<Box<dyn StageWriter>> {
+        Err(Error::fatal("nothing is written here"))
+    }
+}
+
+#[test]
+fn a_dialect_that_adds_nothing_speaks_standard_sql() {
+    let mut plain = Plain::default();
+    let table = Table { namespace: Some("s".into()), name: "a \"b\"".into() };
+    let schema = Schema { fields: vec![] };
+    let changes = [
+        SchemaChange::AddColumn { field: Field::new("new", Text, true) },
+        SchemaChange::Widen { column: "n".into(), to: Int64 },
+        SchemaChange::AllowNull { column: "v".into() },
+    ];
+    plain.begin().unwrap();
+    plain.alter(&table, &schema, &schema, &changes).unwrap();
+    plain.commit().unwrap();
+    plain.rollback().unwrap();
+    let expected = [
+        "BEGIN",
+        "ALTER TABLE \"s\".\"a \"\"b\"\"\" ADD COLUMN \"new\" TEXT",
+        "ALTER TABLE \"s\".\"a \"\"b\"\"\" ALTER COLUMN \"n\" TYPE INT64",
+        "ALTER TABLE \"s\".\"a \"\"b\"\"\" ALTER COLUMN \"v\" DROP NOT NULL",
+        "COMMIT",
+        "ROLLBACK",
+    ];
+    assert_eq!(plain.statements, expected);
+    // Without proof that it can, it takes the slower and safer way.
+    assert!(!plain.can_swap(&table).unwrap());
+    assert!(!plain.direct(&simple(WriteMode::Append)));
+    plain.finish_direct(&table).unwrap_err();
+    // Whether a commit without an answer happened is not for the dialect to guess.
+    plain.broken = true;
+    assert_eq!(plain.commit().unwrap_err().class, ErrorClass::CommitUnknown);
+}

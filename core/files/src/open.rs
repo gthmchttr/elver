@@ -195,3 +195,95 @@ pub fn share<T: Clone>(mut pieces: Vec<(u64, T)>, lanes: usize) -> Vec<Vec<T>> {
     }
     out.into_iter().map(|(_, pieces)| pieces).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    struct Looked(Vec<Entry>);
+
+    impl Opening for Looked {
+        fn fields(&self) -> &[Field] {
+            &[]
+        }
+        fn files(&self) -> impl Iterator<Item = (&Entry, u64)> {
+            self.0.iter().map(|e| (e, 1))
+        }
+        fn truncate(&mut self, files: usize) {
+            self.0.truncate(files);
+        }
+    }
+
+    /// Opens the stream `t` of a folder, and calls `meanwhile` while its files are looked at.
+    fn look(
+        folder: &Path,
+        mode: ReadMode,
+        mut meanwhile: impl FnMut(),
+    ) -> Result<(Vec<String>, ReadEnd)> {
+        let find = Find::new(&json!({ "path": folder }))?;
+        let stream = StreamId { namespace: None, name: "t".into() };
+        let spec = OpenSpec { streams: vec![StreamOpen { stream, cursor: None }], mode };
+        let (views, end) = open(&find, "CSV", &[".csv"], &spec, &Cancel::default(), |wanted| {
+            meanwhile();
+            Ok(Looked(wanted.entries))
+        })?;
+        let names = views[0].0.iter().map(|e| e.name.clone()).collect();
+        Ok((names, end))
+    }
+
+    /// What is read was all there at one moment, or it is not read.
+    #[test]
+    fn files_that_change_while_they_are_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let add = |name: &str| {
+            fs::create_dir_all(dir.path().join("t")).unwrap();
+            fs::write(dir.path().join("t").join(name), "a\n1\n").unwrap();
+        };
+        add("0.csv");
+        let mut attempts = 0;
+        let once = || {
+            attempts += 1;
+            if attempts == 1 {
+                add("1.csv");
+            }
+        };
+        let (names, _) = look(dir.path(), ReadMode::Table, once).unwrap();
+        assert_eq!(names, ["t/0.csv", "t/1.csv"]);
+        assert_eq!(attempts, 2);
+
+        let mut n = 1;
+        let always = || {
+            n += 1;
+            add(&format!("{n}.csv"));
+        };
+        let e = look(dir.path(), ReadMode::Table, always).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Transient);
+        assert!(e.message.contains("the files keep changing"), "{e}");
+    }
+
+    /// Files may be moved away once they are loaded.
+    #[test]
+    fn a_stream_without_files_is_only_fine_after_a_load() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["t.csv", "u.csv"] {
+            fs::write(dir.path().join(name), "a\n1\n").unwrap();
+        }
+        let resume = |position| ReadMode::Resume { position, max_rows: None };
+        let (names, end) = look(dir.path(), resume(None), || ()).unwrap();
+        assert_eq!(names, ["t.csv"]);
+        fs::remove_file(dir.path().join("t.csv")).unwrap();
+        let (names, end) = look(dir.path(), resume(end.position), || ()).unwrap();
+        assert!(names.is_empty());
+        fs::remove_file(dir.path().join("u.csv")).unwrap();
+        assert!(look(dir.path(), resume(end.position), || ()).unwrap().0.is_empty());
+
+        fs::write(dir.path().join("u.csv"), "a\n1\n").unwrap();
+        for mode in [ReadMode::Table, resume(None)] {
+            let e = look(dir.path(), mode, || ()).unwrap_err();
+            assert_eq!(e.class, ErrorClass::Config);
+            assert!(e.message.contains("there is no stream \"t\"; there are u"), "{e}");
+        }
+    }
+}
