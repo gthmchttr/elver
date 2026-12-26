@@ -18,6 +18,8 @@ Look here before writing any of it again. What two connectors need belongs in on
 | A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks. Implement `sql::Dialect` |
 | A source of files | `elver_files::open` for finding, resuming, keys and plans, `cursor` for windows. For text also `source::Format`, which does all the rest |
 | A sink of files | `sink::Format`: folders for values, splitting, commits and recovery are done |
+| Testing any connector | `elver_testkit::driver`: start it, read and load step by step (`Loader`), `copy`. `data` for rows, `text` to write and read values as systems do |
+| Testing a connector for files | `elver_testkit::files`: implement `Format`, and `FileHarness` is the whole conformance harness and sandbox. Also shared tests, `put`, `visible`, `below`, `content` |
 
 What stays in the connector: how to talk to its system, its types, and its fastest way to read and write.
 
@@ -53,7 +55,7 @@ The class decides what the runner does, so choose it carefully: `Transient` is r
 A connector must not outlive its runner. The SDK cancels as soon as the runner is gone, and ends the process five seconds later if it is still there, whatever it is doing. The next run must cope with that at any moment, as with any crash.
 
 ## The conformance suite
-`elver-testkit` decides whether a connector is correct. It starts the real program, speaks the real protocol, and tests every `Feature` that is not declared as a limit, including kills in the middle of loads. It needs three things, in `tests/conformance.rs` of the connector (see `connectors/duckdb` and `connectors/csv`):
+`elver-testkit` decides whether a connector is correct. It starts the real program, speaks the real protocol, and tests every `Feature` that is not declared as a limit, including kills in the middle of loads. It needs three things, in `tests/conformance.rs` of the connector (the template has a start; see `connectors/duckdb`, and `connectors/parquet` for files, where `FileHarness` has the first two):
 
 1. **A `Harness`** that starts the program and makes sandboxes: an empty database or directory for each check.
 2. **A `Sandbox`** that prepares and changes source tables, reads targets, and creates bad rows and lost positions. Use the system's own library or tools, never the connector's code, or its mistakes stay hidden.
