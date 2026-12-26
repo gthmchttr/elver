@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       connectors: ${{ steps.affected.outputs.connectors }}
+      macos: ${{ steps.affected.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
@@ -45,8 +46,11 @@ jobs:
             *) names="$(jq -cn '[env.NAME]')" ;;
           esac
           list="$(python3 tools/service.py matrix "$names")"
+          macos="$(python3 tools/service.py matrix-macos "$names")"
           echo "Testing: $list"
+          echo "On macOS: $macos"
           echo "connectors=$list" >> "$GITHUB_OUTPUT"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
 
   # The script's own tests, and the check that index.toml matches the connector directories.
   tools:
@@ -64,6 +68,14 @@ jobs:
         run: |
           tools/new-connector.sh ci-smoke
           cd connectors/ci-smoke && cargo test --locked
+
+  installer-macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: python3 -m unittest discover -s tools -p test_install.py -v
 
   connector:
     needs: plan
@@ -98,18 +110,47 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with: { manifest-path: "connectors/${{ matrix.connector }}/Cargo.toml" }
 
+  # The same tests. What does not depend on the system was checked above.
+  connector-macos:
+    needs: plan
+    if: needs.plan.outputs.macos != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.macos) }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CONNECTOR: ${{ matrix.connector }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: "connectors/${{ matrix.connector }}" }
+      - name: Start the server its tests need
+        run: python3 tools/service.py start-macos "$CONNECTOR"
+      - name: Test
+        run: |
+          # As elver allows its connectors. The tests start them without it.
+          ulimit -n 4096
+          cd "connectors/$CONNECTOR" && cargo test --locked
+
   # The one check branch protection needs to require. It passes when the matrix was skipped only
   # because nothing changed; a skipped matrix with a non-empty list means something went wrong.
   connectors-ok:
     if: always()
-    needs: [plan, tools, connector]
+    needs: [plan, tools, installer-macos, connector, connector-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
       TOOLS_RESULT: ${{ needs.tools.result }}
+      INSTALLER_RESULT: ${{ needs.installer-macos.result }}
       CONNECTOR_RESULT: ${{ needs.connector.result }}
       CONNECTORS: ${{ needs.plan.outputs.connectors }}
+      MACOS_RESULT: ${{ needs.connector-macos.result }}
+      MACOS: ${{ needs.plan.outputs.macos }}
     steps:
       - name: Check results
         run: |
@@ -117,13 +158,19 @@ jobs:
           fail=0
           [ "$PLAN_RESULT" = success ] || { echo "plan: $PLAN_RESULT"; fail=1; }
           [ "$TOOLS_RESULT" = success ] || { echo "tools: $TOOLS_RESULT"; fail=1; }
-          case "$CONNECTOR_RESULT" in
-            success) ;;
-            skipped)
-              if [ "$CONNECTORS" != "[]" ]; then
-                echo "connector: skipped although connectors are $CONNECTORS"
-                fail=1
-              fi ;;
-            *) echo "connector: $CONNECTOR_RESULT"; fail=1 ;;
-          esac
+          [ "$INSTALLER_RESULT" = success ] || { echo "installer-macos: $INSTALLER_RESULT"; fail=1; }
+          # matrix JOB RESULT LIST
+          matrix() {
+            case "$2" in
+              success) ;;
+              skipped)
+                if [ "$3" != "[]" ]; then
+                  echo "$1: skipped although connectors are $3"
+                  fail=1
+                fi ;;
+              *) echo "$1: $2"; fail=1 ;;
+            esac
+          }
+          matrix connector "$CONNECTOR_RESULT" "$CONNECTORS"
+          matrix connector-macos "$MACOS_RESULT" "$MACOS"
           exit "$fail"

@@ -39,8 +39,9 @@ jobs:
         include:
           - { os: ubuntu-latest, rust: stable }
           - { os: ubuntu-latest, rust: "1.89" } # oldest supported
+          - { os: macos-latest, rust: stable }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }

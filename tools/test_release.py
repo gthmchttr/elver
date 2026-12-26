@@ -11,6 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_glibc  # noqa: E402
+import check_macos  # noqa: E402
 import release  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -252,6 +253,55 @@ class GlibcTests(unittest.TestCase):
 
     def test_finding_nothing_is_a_failure(self):
         self.assertIn("nothing was checked", check_glibc.problems("p", "")[0])
+
+
+OTOOL = """
+Load command 9
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 11.0
+      sdk 26.2
+Load command 10
+      cmd LC_ID_DYLIB
+     name @rpath/itself (offset 24)
+Load command 12
+          cmd LC_LOAD_DYLIB
+      cmdsize 56
+         name /usr/lib/libSystem.B.dylib (offset 24)
+Load command 13
+          cmd LC_LOAD_WEAK_DYLIB
+         name /System/Library/Frameworks/Security.framework/Versions/A/Security (offset 24)
+Load command 14
+          cmd LC_RPATH
+         path /opt/homebrew/lib (offset 12)
+"""
+
+
+class MacTests(unittest.TestCase):
+    def test_what_every_mac_has_is_fine(self):
+        self.assertEqual(check_macos.needed(OTOOL)[0], (11, 0))
+        self.assertEqual(len(check_macos.needed(OTOOL)[1]), 2)
+        self.assertEqual(check_macos.problems("p", OTOOL), [])
+        old = OTOOL.replace("LC_BUILD_VERSION", "LC_VERSION_MIN_MACOSX").replace("minos 11.0", "version 10.12")
+        self.assertEqual(check_macos.needed(old)[0], (10, 12))
+
+    def test_a_newer_system_or_a_library_of_this_machine_fails(self):
+        for old, new, why in [("minos 11.0", "minos 26.1", "needs macOS 26.1, the limit is 11.0"),
+                              ("/usr/lib/", "/opt/homebrew/lib/", "loads /opt/homebrew/lib/libSystem"),
+                              ("/usr/lib/", "@rpath/", "loads @rpath/libSystem")]:
+            with self.subTest(new=new):
+                [found] = check_macos.problems("p", OTOOL.replace(old, new))
+                self.assertIn(why, found)
+
+    def test_finding_nothing_is_a_failure(self):
+        self.assertIn("nothing was checked", check_macos.problems("p", "")[0])
+
+    def test_everything_names_the_same_macos(self):
+        oldest = ".".join(map(str, check_macos.NEWEST))
+        script = pathlib.Path(REPO, "tools/build-release-macos.sh").read_text()
+        self.assertIn(f"MACOSX_DEPLOYMENT_TARGET={oldest}\n", script)
+        self.assertIn(f"min_macos={check_macos.NEWEST[0]}\n", pathlib.Path(REPO, "install.sh").read_text())
 
 
 if __name__ == "__main__":

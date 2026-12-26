@@ -63,6 +63,7 @@ class Index(unittest.TestCase):
             ('POSTGRES_PASSWORD = "secret"', "POSTGRES_PASSWORD = 1", "environment"),
             ('args = ["-c", "wal_level=logical"]', "args = [1]", "args"),
             ('image = "postgres"\n', "", "lacks ['image']"),
+            ("port = 5432", 'port = 5432\nmacos = "/bin/sh"', "macos must be a script"),
             ("port = 5432", "port = 5432\ncolour = 1", "unknown keys ['colour']"),
         ]:
             with self.subTest(new=new):
@@ -112,6 +113,28 @@ class Index(unittest.TestCase):
             self.start('[ "$1" != exec ] || exit 1')
         self.assertEqual(self.calls[-1], "logs elver-test-service")
         self.assertEqual(self.environment, "")
+
+    def test_on_a_mac_a_script_starts_it(self):
+        self.assertEqual(service.matrix_macos(["csv", "postgres"], self.root), [{"connector": "csv"}])
+        self.index(POSTGRES + 'macos = "tools/pg.sh"\n')
+        self.assertEqual(check_index.problems(self.root), [])
+        self.assertEqual(service.matrix_macos(["postgres"], self.root), [{"connector": "postgres"}])
+        root = pathlib.Path(self.root)
+        (root / "tools").mkdir()
+        (root / "tools/pg.sh").write_text(f'#!/bin/sh\necho "$@" >"{root}/calls"\n')
+        (root / "tools/pg.sh").chmod(0o755)
+        with mock.patch.dict(os.environ, {"GITHUB_ENV": str(root / "env")}):
+            service.start_macos("csv", self.root)
+            self.assertFalse((root / "env").exists())
+            service.start_macos("postgres", self.root)
+        self.assertEqual((root / "calls").read_text(), "5432 -c wal_level=logical\n")
+        self.assertEqual((root / "env").read_text(),
+                         "ELVER_TEST_POSTGRES=postgres://postgres:secret@127.0.0.1:5432\n")
+
+    def test_the_real_servers_have_their_scripts(self):
+        for name, found in service.services().items():
+            if found and "macos" in found:
+                self.assertTrue(os.access(os.path.join(service.ROOT, found["macos"]), os.X_OK), name)
 
     def test_no_version_starts_nothing(self):
         self.start("exit 1", version="")
