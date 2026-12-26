@@ -76,7 +76,8 @@ there instead, as in `cannot open <path>`.
 
 ## Connectors
 A connector is a program named `elver-connector-<name>`. It is looked for next to `elver`, then in
-the directory `ELVER_CONNECTORS` names, then in `PATH`. The first one found is used.
+the directory `ELVER_CONNECTORS` names, then in `PATH`. If Homebrew installed `elver`, it is also
+looked for where Homebrew links programs. The first one found is used.
 
 ## Installing connectors
 ```sh

@@ -25,13 +25,15 @@ elver run orders.yaml    # load
 curl -fsSLO https://github.com/gthmchttr/elver/releases/latest/download/install.sh
 sh install.sh csv duckdb     # elver and the connectors you need
 ```
-For Linux on x86-64 and ARM64. Later, `elver install postgres` adds a connector and `elver upgrade` brings everything up to date.
+For Linux and, [after version 0.1.0](docs/releasing.md#where-it-runs), macOS, on x86-64 and ARM64. Later, `elver install postgres` adds a connector and `elver upgrade` brings everything up to date.
 
 ## Build
 ```sh
 (cd core && cargo build --release --locked)
 for c in csv json parquet duckdb postgres sqlite; do (cd connectors/$c && cargo build --release --locked); done
 ```
+On a Mac this needs the command line tools: `xcode-select --install`.
+
 Put `core/target/release/elver` and the `elver-connector-*` programs from each connector's `target/release` in one directory, and that directory in your `PATH`.
 
 ## What is where
