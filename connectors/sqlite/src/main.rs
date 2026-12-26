@@ -56,6 +56,8 @@ impl Connector for Sqlite {
             max_readers: Some(readers()),
             // SQLite lets one connection write at a time.
             max_writers: Some(1),
+            default_namespace: Some("main".into()),
+            flat: true,
             ..Capabilities::default()
         };
         capabilities.limit(

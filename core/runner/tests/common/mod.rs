@@ -1,7 +1,7 @@
 //! What all tests share.
 #![allow(dead_code, unused_imports)]
 
-pub use elver_config::{Endpoint, Limit, Options, Own, Pipeline, Profile, Read, Stream};
+pub use elver_config::{Endpoint, Limit, Names, Options, Own, Pipeline, Profile, Read, Stream};
 pub use elver_protocol::*;
 pub use elver_runner::{Cancel, Changed, Event, Failure, Report, Runner, Store, Tuning};
 pub use serde_json::{json, Value};
@@ -65,6 +65,7 @@ pub fn stream(name: &str) -> Stream {
     Stream {
         source: id(name),
         target: id(name),
+        renamed: false,
         read: None,
         write: None,
         key: None,

@@ -1,7 +1,7 @@
 //! Connector processes, and waiting for them without ever getting stuck.
 
 use crate::Runner;
-use elver_config::Pipeline;
+use elver_config::{Names, Pipeline};
 use elver_protocol::client::{Client, InFlight};
 use elver_protocol::*;
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -177,7 +177,8 @@ impl Connector {
         Ok(connector)
     }
 
-    pub(crate) fn configured(
+    /// Starts the one a pipeline has in this role.
+    pub(crate) fn of(
         runner: &Runner,
         role: Role,
         pipeline: &Pipeline,
@@ -187,8 +188,18 @@ impl Connector {
         let side = if role == Role::Source { "source" } else { "sink" };
         let name = format!("{side} {}", endpoint.connector);
         let command = (runner.find)(&endpoint.connector).map_err(|e| e.context(&name))?;
-        let connector = Self::start(name, command, patience.cancel(), patience)?;
-        connector.call(pipeline.configure(role), patience)?;
+        Self::start(name, command, patience.cancel(), patience)
+    }
+
+    pub(crate) fn configured(
+        runner: &Runner,
+        role: Role,
+        pipeline: &Pipeline,
+        names: &Names,
+        patience: &Patience,
+    ) -> Result<Self> {
+        let connector = Self::of(runner, role, pipeline, patience)?;
+        connector.call(pipeline.configure(role, names), patience)?;
         Ok(connector)
     }
 

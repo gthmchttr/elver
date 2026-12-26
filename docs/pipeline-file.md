@@ -66,7 +66,19 @@ run reads the rows above the highest value loaded so far.
   not tell which are already loaded.
 
 A table's schema can be left out if only one table in the source has that name: `orders` finds
-`public.orders`. It is then loaded into the destination's default schema.
+`public.orders`.
+
+**Names in the destination** follow the source, unless you choose one with `as`:
+
+| Source: Postgres | Postgres | DuckDB | SQLite | Files |
+|---|---|---|---|---|
+| `public.orders` | `public.orders` | `main.orders` | `orders` | `public.orders` |
+| `sales.orders` | `sales.orders` | `sales.orders` | `sales_orders` | `sales.orders` |
+
+- **The default schema** of the source becomes the default schema of the destination: `public` in
+  Postgres, `main` in DuckDB.
+- **SQLite has no schemas**, so any other schema becomes the start of the name.
+- **Files** keep the full name, which `{stream}`, `{schema}` and `{table}` in a `path` can use.
 
 The first dot splits schema from table. Put double quotes around a part that itself contains a dot:
 `public."odd.name"`. If the whole line starts with a double quote, wrap it in single quotes:

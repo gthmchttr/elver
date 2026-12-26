@@ -3,7 +3,7 @@
 
 use crate::failure::Failure;
 use crate::Tuning;
-use elver_config::{Limit, Pipeline, Profile, Read, Stream};
+use elver_config::{Limit, Names, Pipeline, Profile, Read, Stream};
 use elver_protocol::settings::distance;
 use elver_protocol::*;
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ pub struct Plan {
     pub lanes: u32,
     /// Loaded one after the other.
     pub units: Vec<Unit>,
+    pub(crate) names: Names,
 }
 
 /// Streams that are read from one view and committed together. Usually just one.
@@ -110,7 +111,8 @@ pub(crate) fn plan(
     tuning: &Tuning,
 ) -> Result<Plan, Vec<Failure>> {
     let mut problems = vec![];
-    let streams = expand(&pipeline.streams, found, &mut problems);
+    let names = Names::new(&source.capabilities, &sink.capabilities);
+    let streams = expand(&pipeline.streams, found, &names, &mut problems);
     let planner = Planner {
         source,
         sink,
@@ -188,7 +190,7 @@ pub(crate) fn plan(
         .into_iter()
         .flatten()
         .fold(pipeline.options.parallelism.unwrap_or_else(cpus), u32::min);
-    Ok(Plan { pipeline: pipeline.name.clone(), lanes: lanes.max(1), units: out })
+    Ok(Plan { pipeline: pipeline.name.clone(), lanes: lanes.max(1), units: out, names })
 }
 
 /// A name without a namespace means the only stream of that name, wherever it is. The target keeps
@@ -235,6 +237,7 @@ fn instead(wanted: &StreamId, found: &[StreamInfo]) -> String {
 fn expand<'a>(
     wanted: &[Stream],
     found: &'a [StreamInfo],
+    names: &Names,
     problems: &mut Vec<Failure>,
 ) -> Vec<(Stream, &'a StreamInfo)> {
     let wanted: Vec<Stream> = wanted.iter().map(|s| with_namespace(s, found)).collect();
@@ -246,7 +249,7 @@ fn expand<'a>(
         };
         if s.source.name != ALL {
             match found.iter().find(|f| f.id == s.source) {
-                Some(info) => out.push((s.clone(), info)),
+                Some(info) => out.push((names.settle(s), info)),
                 None => {
                     let what = format!("the source has no stream {:?}", label(&s.source));
                     problem(what, &instead(&s.source, found));
@@ -279,8 +282,10 @@ fn expand<'a>(
             );
         }
         for info in matching.into_iter().filter(|f| !named(&f.id)) {
-            let namespace = if moved { &s.target.namespace } else { &info.id.namespace }.clone();
-            let target = StreamId { namespace, name: info.id.name.clone() };
+            let mut target = names.target(&info.id);
+            if moved {
+                target = StreamId { namespace: s.target.namespace.clone(), ..info.id.clone() };
+            }
             out.push((Stream { source: info.id.clone(), target, ..s.clone() }, info));
         }
     }
@@ -682,6 +687,7 @@ mod tests {
     fn wanted(source: StreamId) -> Stream {
         Stream {
             target: source.clone(),
+            renamed: false,
             source,
             read: None,
             write: None,
@@ -868,6 +874,38 @@ mod tests {
     }
 
     #[test]
+    fn names_follow_what_the_destination_has() {
+        let with = |namespace: Option<&str>, flat| Capabilities {
+            default_namespace: namespace.map(String::from),
+            flat,
+            ..Capabilities::default()
+        };
+        let postgres = with(Some("public"), false);
+        let (duckdb, sqlite) = (with(Some("main"), false), with(Some("main"), true));
+        let found = [("public", "orders"), ("billing", "orders"), ("billing", "paid")]
+            .map(|(namespace, name)| table(id(Some(namespace), name), &[]));
+        let targets = |sink: &Capabilities, streams: &[Stream]| {
+            let mut problems = vec![];
+            let names = Names::new(&postgres, sink);
+            let out = expand(streams, &found, &names, &mut problems);
+            assert!(problems.is_empty(), "{problems:?}");
+            out.iter().map(|(s, _)| label(&s.target)).collect::<Vec<_>>()
+        };
+        let all = [wanted(id(None, ALL))];
+        let same = ["public.orders", "billing.orders", "billing.paid"];
+        assert_eq!(targets(&postgres, &all), same);
+        assert_eq!(targets(&with(None, false), &all), same);
+        assert_eq!(targets(&duckdb, &all), ["main.orders", "billing.orders", "billing.paid"]);
+        assert_eq!(targets(&sqlite, &all), ["orders", "billing_orders", "billing_paid"]);
+
+        let (public, bare) = (wanted(id(Some("public"), "orders")), wanted(id(None, "paid")));
+        let own =
+            Stream { target: public.source.clone(), renamed: true, ..wanted(id(None, "paid")) };
+        assert_eq!(targets(&sqlite, &[public.clone(), bare]), ["orders", "paid"]);
+        assert_eq!(targets(&duckdb, &[public, own]), ["main.orders", "public.orders"]);
+    }
+
+    #[test]
     fn a_bare_name_finds_the_only_stream_of_that_name() {
         let found = [
             table(id(Some("main"), "orders"), &["id"]),
@@ -878,7 +916,7 @@ mod tests {
         ];
         let expand = |streams: &[Stream]| {
             let mut problems = vec![];
-            let out = super::expand(streams, &found, &mut problems);
+            let out = super::expand(streams, &found, &Names::default(), &mut problems);
             let out: Vec<_> =
                 out.into_iter().map(|(s, i)| (label(&i.id), label(&s.target), s.write)).collect();
             (out, problems)

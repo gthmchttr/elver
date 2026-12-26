@@ -6,7 +6,8 @@ Written for AI agents, and useful to people. Read `core/sdk/src/traits.rs` first
 1. **One project per system** in `connectors/<name>/`, with its own `Cargo.lock`, building one program, `elver-connector-<name>`, that is both source and sink.
 2. **Support every `Feature`.** If the system makes one impossible, declare it with `Capabilities::limit` and a reason a user would understand. Being hard, slow or unfinished is not a reason.
 3. **Describe every setting** with a type, a default where a sensible one exists, and one line of help. Mark passwords, tokens and URLs containing them `secret()`. Give numbers their limits with `between` or `at_least`, so that wrong ones are refused the same way everywhere. Users can set each of them for single streams, unless it is marked `shared()`: do that only for what belongs to the connection or the whole database. Read shared settings with `config.all()` and all others with `config.each(…)`, which gives the right ones for a stream with `of(stream)`. File connectors get this from `elver-files`.
-4. **Never write to stdout.** It carries the protocol. Log to stderr, without secrets or row contents.
+4. **Say what the system calls its tables.** `default_namespace` is the one meant where none is given, as `public` in Postgres. A sink without namespaces sets `flat`, and gets `sales_orders` for `sales.orders`.
+5. **Never write to stdout.** It carries the protocol. Log to stderr, without secrets or row contents.
 
 ## What is already there
 Look here before writing any of it again. What two connectors need belongs in one of these places.

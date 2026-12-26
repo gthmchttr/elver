@@ -902,7 +902,7 @@ fn settings_of_one_stream_reach_only_that_stream() {
     other.errors = p.streams[0].errors.clone();
     other.own = Own { from: refuse("not u"), to: refuse("not u") };
     // The source has no `u`, so only `t` is loaded; what is for `u` does not matter to it.
-    let configured = |p: &Pipeline, role| match p.configure(role) {
+    let configured = |p: &Pipeline, role| match p.configure(role, &Names::default()) {
         Request::Configure { streams, .. } => streams,
         other => panic!("{other:?}"),
     };
