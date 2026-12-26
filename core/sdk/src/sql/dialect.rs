@@ -1,4 +1,4 @@
-use super::{list, quote, Apply, Table};
+use super::{alteration, definitions, quote, Apply, Table};
 use crate::protocol::{ColumnType, Schema, SchemaChange, Slot, StreamId, StreamLoad};
 use crate::{Cancel, Error, ErrorClass, Result, StageWriter};
 use arrow::datatypes::SchemaRef;
@@ -98,15 +98,8 @@ pub trait Dialect: Send + 'static {
     /// primary key out if merging is faster without, or if it would block [`alter`](Self::alter):
     /// DuckDB cannot widen a column that is part of one.
     fn create_table(&mut self, table: &Table, schema: &Schema, key: &[String]) -> Result<()> {
-        let column = |f: &crate::protocol::Field| {
-            let not_null = if f.nullable { "" } else { " NOT NULL" };
-            format!("{} {}{not_null}", quote(&f.name), self.type_name(&f.ty))
-        };
-        let mut parts: Vec<String> = schema.fields.iter().map(column).collect();
-        if !key.is_empty() {
-            parts.push(format!("PRIMARY KEY ({})", list(key)));
-        }
-        self.execute(&format!("CREATE TABLE {} ({})", table.sql(), parts.join(", ")), &[])
+        let columns = definitions(schema, key, |ty| self.type_name(ty));
+        self.execute(&format!("CREATE TABLE {} ({columns})", table.sql()), &[])
     }
     /// Writers on other connections must be able to see the table.
     fn create_stage(&mut self, stage: &Stage) -> Result<()> {
@@ -128,17 +121,7 @@ pub trait Dialect: Send + 'static {
         changes: &[SchemaChange],
     ) -> Result<()> {
         for change in changes {
-            let what = match change {
-                SchemaChange::AddColumn { field } => {
-                    format!("ADD COLUMN {} {}", quote(&field.name), self.type_name(&field.ty))
-                }
-                SchemaChange::Widen { column, to } => {
-                    format!("ALTER COLUMN {} TYPE {}", quote(column), self.type_name(to))
-                }
-                SchemaChange::AllowNull { column } => {
-                    format!("ALTER COLUMN {} DROP NOT NULL", quote(column))
-                }
-            };
+            let what = alteration(change, |ty| self.type_name(ty));
             self.execute(&format!("ALTER TABLE {} {what}", table.sql()), &[])?;
         }
         Ok(())
@@ -187,7 +170,8 @@ pub trait Dialect: Send + 'static {
     fn can_swap(&mut self, _target: &Table) -> Result<bool> {
         Ok(false)
     }
-    /// Puts `new` in the place of `target`, which may not exist.
+    /// Puts `new` in the place of `target`, which may not exist. To do this in
+    /// [`append`](Self::append), call [`sql::swap`](super::swap), which keeps more of the target.
     fn swap(&mut self, new: &Table, target: &Table) -> Result<()> {
         self.drop_table(target)?;
         self.rename(new, target)

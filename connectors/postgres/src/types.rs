@@ -1,7 +1,6 @@
 //! Which Postgres type is which Elver type, in both directions.
 
 use elver_sdk::protocol::ColumnType as T;
-use elver_sdk::sql::quote;
 
 /// How the value of a column arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,10 +144,6 @@ pub fn name(ty: &T, jsonb: bool) -> String {
         T::Json => "json",
     }
     .into()
-}
-
-pub fn column_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
-    names.into_iter().map(quote).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]

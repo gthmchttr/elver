@@ -1,7 +1,8 @@
 //! Opening a database file, and what its errors mean.
 
 use duckdb::{AccessMode, Config, Connection};
-use elver_sdk::{Error, ErrorClass, Result};
+use elver_sdk::sql::literal;
+use elver_sdk::{file, Error, ErrorClass, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -18,15 +19,11 @@ pub struct Settings {
 impl Settings {
     pub fn new(config: &Value) -> Result<Self> {
         let text = |name: &str| config[name].as_str().map(String::from);
-        let path = text("path").unwrap_or_default();
-        if path.is_empty() || path.starts_with(':') {
-            return Err(Error::config("path must name a database file"));
-        }
         let threads = config["threads"].as_i64();
         if threads.is_some_and(|t| t < 1) {
             return Err(Error::config("threads must be at least 1"));
         }
-        Ok(Self { path: path.into(), memory_limit: text("memory_limit"), threads })
+        Ok(Self { path: file::path(config, &[":"])?, memory_limit: text("memory_limit"), threads })
     }
 
     fn config(&self, mode: AccessMode) -> Result<Config> {
@@ -64,9 +61,9 @@ impl Db {
     /// `schemas` are names that will be used as schema names, besides those in the file.
     pub fn open(settings: &Settings, write: bool, schemas: &[&str]) -> Result<Self> {
         let path = &settings.path;
-        let context = |e: Error| e.context(format!("database {}", path.display()));
-        if !write && !path.exists() {
-            return Err(context(Error::config("there is no such file")));
+        let context = |e: Error| file::context(path, e);
+        if !write {
+            file::exists(path)?;
         }
         let mode = || match write {
             true => AccessMode::ReadWrite,
@@ -122,11 +119,6 @@ impl Db {
         connection.execute_batch(&self.setup).map_err(failed)?;
         Ok(connection)
     }
-}
-
-/// A string as written in SQL.
-pub fn literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
 }
 
 /// Every column of every row, as text.

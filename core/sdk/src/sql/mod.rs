@@ -1,4 +1,4 @@
-//! What SQL connectors share. Sources have [`condition`]. Sinks share receipts, staging, and what happens inside the one transaction
+//! What SQL connectors share. Sources have [`condition`] and [`not_own`]. Sinks share receipts, staging, and what happens inside the one transaction
 //! that makes a load visible.
 //!
 //! A connector implements [`Dialect`] for one connection to its database and returns
@@ -34,10 +34,10 @@ mod window;
 
 pub use apply::{Apply, Assign};
 pub use dialect::{Dialect, Stage};
-pub use target::SqlTarget;
+pub use target::{swap, SqlTarget};
 pub use window::condition;
 
-use crate::protocol::StreamId;
+use crate::protocol::{ColumnType, Field, Schema, SchemaChange, StreamId};
 
 /// Holds the receipts, in the namespace of each target.
 pub const RECEIPTS: &str = "_etl_commits";
@@ -50,8 +50,52 @@ pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn list(names: &[String]) -> String {
-    names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ")
+/// A text exactly as it is, in a database where only quotes are special in it.
+pub fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Quoted names with commas between them.
+pub fn list<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
+    names.into_iter().map(|n| quote(n.as_ref())).collect::<Vec<_>>().join(", ")
+}
+
+/// The condition for tables that are the user's and not kept by Elver itself. `name` is the column
+/// of the catalog with their names.
+pub fn not_own(name: &str) -> String {
+    format!("substr({name}, 1, 5) <> '_etl_' AND substr({name}, 1, 7) <> '_elver_'")
+}
+
+/// What `CREATE TABLE` has in its parentheses.
+pub fn definitions(
+    schema: &Schema,
+    key: &[String],
+    type_name: impl Fn(&ColumnType) -> String,
+) -> String {
+    let column = |f: &Field| {
+        let not_null = if f.nullable { "" } else { " NOT NULL" };
+        format!("{} {}{not_null}", quote(&f.name), type_name(&f.ty))
+    };
+    let mut parts: Vec<String> = schema.fields.iter().map(column).collect();
+    if !key.is_empty() {
+        parts.push(format!("PRIMARY KEY ({})", list(key)));
+    }
+    parts.join(", ")
+}
+
+/// What follows `ALTER TABLE` and its name.
+pub fn alteration(change: &SchemaChange, type_name: impl Fn(&ColumnType) -> String) -> String {
+    match change {
+        SchemaChange::AddColumn { field } => {
+            format!("ADD COLUMN {} {}", quote(&field.name), type_name(&field.ty))
+        }
+        SchemaChange::Widen { column, to } => {
+            format!("ALTER COLUMN {} TYPE {}", quote(column), type_name(to))
+        }
+        SchemaChange::AllowNull { column } => {
+            format!("ALTER COLUMN {} DROP NOT NULL", quote(column))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -90,8 +134,8 @@ impl From<&StreamId> for Table {
     }
 }
 
-/// FNV-1a. Names must stay the same between versions, which the standard hasher does not promise.
-fn hash(s: &str) -> u64 {
+/// FNV-1a, for names and locks. These must stay the same between versions, which the standard hasher does not promise.
+pub fn hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -109,7 +153,7 @@ mod tests {
         assert_eq!(t(Some("public"), "orders").label(), "public.orders");
         assert_ne!(t(None, "a.b").label(), t(Some("a"), "b").label());
         assert_ne!(t(Some("a.b"), "c").label(), t(Some("a"), "b.c").label());
-        assert_eq!(hash("orders"), hash("orders"));
+        assert_eq!(hash("a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(hash(""), 0xcbf2_9ce4_8422_2325);
     }
 }

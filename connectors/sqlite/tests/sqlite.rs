@@ -451,17 +451,20 @@ fn values_that_fit_are_read_exactly_in_every_form_sqlite_users_write_them() {
 #[test]
 fn types_can_be_given_for_columns_that_store_something_else() {
     let files = Files::new();
-    let sql = "CREATE TABLE t (s INTEGER, ms INTEGER, us INTEGER, j REAL, f INTEGER, x TEXT);
-        INSERT INTO t VALUES (981173106, 981173106789, 981173106789012, 2451944.5, 1, '1.50')";
+    let sql = "CREATE TABLE t (s INTEGER, ms INTEGER, us INTEGER, j REAL, f INTEGER, x TEXT, big INTEGER);
+        INSERT INTO t VALUES (981173106, 981173106789, 981173106789012, 2451944.5, 1, '1.50', 5000000000)";
     let path = files.db("t.db", sql);
     let types = json!({ "t.s": "unix_seconds", "t.ms": "unix_millis", "t.us": "unix_micros",
-        "T.J": "julian_day", "t.f": "bool", "t.x": "decimal(5,2)" });
+        "T.J": "julian_day", "t.f": "bool", "t.x": "decimal(5,2)", "t.big": "bigint" });
     let source = connector_with(Role::Source, json!({ "path": path, "types": types }));
     open(&source, "t", None).unwrap();
     let plan = plan(&source, spec(1)).unwrap();
     let utc = T::Timestamp { utc: true };
     let decimal = T::Decimal { precision: 5, scale: 2 };
-    assert_eq!(types_of(&plan), [utc.clone(), utc.clone(), utc.clone(), utc, T::Bool, decimal]);
+    assert_eq!(
+        types_of(&plan),
+        [utc.clone(), utc.clone(), utc.clone(), utc, T::Bool, decimal, T::Int64]
+    );
     let (rows, _) = read(&files, &source, &plan).unwrap();
     let expected = vec![
         Cell::Int(981_173_106_000_000),
@@ -470,6 +473,7 @@ fn types_can_be_given_for_columns_that_store_something_else() {
         Cell::Int(981_244_800_000_000),
         Cell::Bool(true),
         Cell::decimal(150),
+        Cell::Int(5_000_000_000),
     ];
     assert_eq!(rows, [expected]);
     for wrong in [json!({ "t.nothing": "bool" }), json!({ "gone.s": "bool" })] {
@@ -537,7 +541,6 @@ fn cursors_order_as_the_values_mean_and_claim_uniqueness_only_when_true() {
         ("id", CursorValue::Int(2), true, CursorValue::Int(1), 1),
         ("dec", decimal("10.00"), false, decimal("9.5"), 1),
         ("num", decimal("10"), true, decimal("9.5"), 1),
-        ("r", decimal("1.5"), false, decimal("0.5"), 1),
         (
             "at",
             time.clone(),
@@ -558,6 +561,7 @@ fn cursors_order_as_the_values_mean_and_claim_uniqueness_only_when_true() {
         assert_eq!(read(&files, &source, &plan).unwrap().0.len(), rows, "{cursor}");
     }
     assert_eq!(open(&source, "t", Some("mixed")).unwrap_err().class, ErrorClass::BadData);
+    assert_eq!(open(&source, "t", Some("r")).unwrap_err().class, ErrorClass::Config);
 }
 
 /// Everything a user may have declared on a target, and a view of it.
@@ -1006,7 +1010,7 @@ fn wrong_settings_and_names_are_explained() {
     for (more, words) in [
         (json!({ "path": "" }), "path must name a database file"),
         (json!({ "busy_timeout": -1 }), "busy_timeout must not be negative"),
-        (json!({ "types": { "t.d": "datum" } }), "\"t.d\" has an unknown type; use bool"),
+        (json!({ "types": { "t.d": "datum" } }), "\"t.d\" has an unknown type; the types are"),
         (json!({ "types": { "t.d": "decimal(4)x" } }), "\"t.d\" has an unknown type"),
         (json!({ "types": { "t.d": 5 } }), "\"t.d\" has an unknown type"),
     ] {

@@ -879,6 +879,19 @@ fn a_reported_count_must_match_and_never_stands_for_the_keys_of_a_merge() {
 }
 
 #[test]
+fn a_column_that_allowed_null_still_does_after_a_replace() {
+    for swap in [false, true] {
+        let db = Db::with(Switches { swap, ..Switches::default() });
+        let load = |v_nullable| load(Replace, &[("id", Int64, false), ("v", Text, v_nullable)], &[]);
+        db.load("r1", &load(true), &[json!([1, "old"])]).unwrap();
+        db.load("r2", &load(false), &[json!([2, "new"])]).unwrap();
+        assert_eq!(db.table("t"), ["2 new"]);
+        let not_null = db.rows("SELECT name, \"notnull\" FROM pragma_table_info('t')");
+        assert_eq!(not_null, ["id 1", "v 0"], "swap: {swap}");
+    }
+}
+
+#[test]
 fn a_chunked_replace_appears_only_at_the_end() {
     for swap in [false, true] {
         let db = Db::with(Switches { swap, ..Switches::default() });

@@ -3,6 +3,7 @@
 //! the text forms of what SQLite has no type for.
 
 use elver_sdk::protocol::ColumnType as T;
+use elver_sdk::Result;
 use rusqlite::types::{Value as Sql, ValueRef};
 use std::cmp::Ordering;
 
@@ -140,6 +141,14 @@ impl Form {
         Self::JulianDay,
     ];
 
+    /// How a column of this type stores its values unless told otherwise.
+    pub fn of(ty: &T) -> Self {
+        match ty {
+            T::Timestamp { utc: true } => Self::Utc,
+            _ => Self::Local,
+        }
+    }
+
     pub fn code(self) -> i64 {
         self as i64
     }
@@ -149,38 +158,17 @@ impl Form {
     }
 }
 
-/// A type given in the `types` setting.
-pub fn named(text: &str) -> Option<(T, Form)> {
-    let utc = T::Timestamp { utc: true };
-    let number = |form| Some((utc.clone(), form));
-    let ty = match text.trim().to_ascii_lowercase().as_str() {
-        "unix_seconds" => return number(Form::UnixSeconds),
-        "unix_millis" => return number(Form::UnixMillis),
-        "unix_micros" => return number(Form::UnixMicros),
-        "julian_day" => return number(Form::JulianDay),
-        "bool" => T::Bool,
-        "int16" => T::Int16,
-        "int32" => T::Int32,
-        "int64" => T::Int64,
-        "float32" => T::Float32,
-        "float64" => T::Float64,
-        "numeric" => T::NumericText,
-        "text" => T::Text,
-        "binary" => T::Binary,
-        "date" => T::Date,
-        "time" => T::Time,
-        "timestamp" => T::Timestamp { utc: false },
-        "timestamptz" => utc.clone(),
-        "uuid" => T::Uuid,
-        "json" => T::Json,
-        other if other.starts_with("decimal(") => match of(other)? {
-            ty @ T::Decimal { .. } => ty,
-            _ => return None,
-        },
-        _ => return None,
+/// A type given in the `types` setting: one that every connector knows, or a number that stands for
+/// a time.
+pub fn named(text: &str) -> Result<(T, Form)> {
+    let form = match text.trim().to_ascii_lowercase().as_str() {
+        "unix_seconds" => Form::UnixSeconds,
+        "unix_millis" => Form::UnixMillis,
+        "unix_micros" => Form::UnixMicros,
+        "julian_day" => Form::JulianDay,
+        _ => return T::parse(text).map(|ty| (ty.clone(), Form::of(&ty))),
     };
-    let form = if ty == utc { Form::Utc } else { Form::Local };
-    Some((ty, form))
+    Ok((T::Timestamp { utc: true }, form))
 }
 
 // Exact decimals.

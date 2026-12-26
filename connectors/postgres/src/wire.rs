@@ -7,6 +7,7 @@
 use crate::settings::{Binding, Settings, Tls, Wanted};
 use crate::tls;
 use elver_sdk::cancel::HookGuard;
+use elver_sdk::sql::literal;
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
 use postgres_protocol::authentication::{md5_hash, sasl};
 use rustls::{ClientConnection, StreamOwned};
@@ -941,11 +942,6 @@ fn classify(code: &str) -> ErrorClass {
 pub fn code(e: &Error) -> &str {
     let code = e.message.rsplit_once('[').and_then(|(_, code)| code.strip_suffix(']'));
     code.filter(|c| c.len() == 5).unwrap_or_default()
-}
-
-/// A text literal, whatever it contains.
-pub fn literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
 }
 
 /// An array literal of texts, for parameters like `$1::text[]`.

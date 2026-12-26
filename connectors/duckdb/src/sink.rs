@@ -7,26 +7,17 @@ use elver_sdk::arrow::compute::{cast_with_options, CastOptions};
 use elver_sdk::arrow::datatypes::DataType;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{ColumnType, Field, Schema, SchemaChange, Slot, StreamId};
-use elver_sdk::sql::{quote, Apply, Dialect, SqlTarget, Stage, Table};
-use elver_sdk::{Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
+use elver_sdk::sql::{
+    alteration, definitions, literal, quote, swap, Apply, Dialect, SqlTarget, Stage, Table,
+};
+use elver_sdk::{file, Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
 use std::sync::Arc;
 
 pub struct DuckDbSink(pub Settings);
 
 impl Sink for DuckDbSink {
     fn check(&self, _cancel: &Cancel) -> Result<()> {
-        let path = &self.0.path;
-        if path.exists() {
-            return Db::open(&self.0, true, &[]).map(drop);
-        }
-        // Checking must not create anything.
-        let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-        match folder {
-            Some(folder) if !folder.is_dir() => {
-                Err(Error::config(format!("there is no directory {}", folder.display())))
-            }
-            _ => Ok(()),
-        }
+        file::check(&self.0.path, || Db::open(&self.0, true, &[]).map(drop))
     }
 
     fn lock(
@@ -139,7 +130,7 @@ impl DuckDb {
             "COMMENT ON COLUMN {}.{} IS {}",
             table.sql(),
             quote(column),
-            db::literal(NUMERIC_COMMENT)
+            literal(NUMERIC_COMMENT)
         );
         self.execute(&sql, &[])
     }
@@ -243,12 +234,8 @@ impl Dialect for DuckDb {
 
     /// Without the key: DuckDB cannot widen a column that is part of one.
     fn create_table(&mut self, table: &Table, schema: &Schema, _key: &[String]) -> Result<()> {
-        let column = |f: &Field| {
-            let not_null = if f.nullable { "" } else { " NOT NULL" };
-            format!("{} {}{not_null}", quote(&f.name), types::name(&f.ty))
-        };
-        let columns: Vec<_> = schema.fields.iter().map(column).collect();
-        self.execute(&format!("CREATE TABLE {} ({})", table.sql(), columns.join(", ")), &[])?;
+        let columns = definitions(schema, &[], types::name);
+        self.execute(&format!("CREATE TABLE {} ({columns})", table.sql()), &[])?;
         for f in schema.fields.iter().filter(|f| f.ty == ColumnType::NumericText) {
             self.mark_numeric(table, &f.name)?;
         }
@@ -269,21 +256,7 @@ impl Dialect for DuckDb {
                     continue;
                 }
             }
-            let (what, numeric) = match change {
-                SchemaChange::AddColumn { field } => {
-                    let what =
-                        format!("ADD COLUMN {} {}", quote(&field.name), types::name(&field.ty));
-                    (what, (field.ty == ColumnType::NumericText).then_some(&field.name))
-                }
-                SchemaChange::Widen { column, to } => {
-                    let what = format!("ALTER COLUMN {} TYPE {}", quote(column), types::name(to));
-                    (what, (*to == ColumnType::NumericText).then_some(column))
-                }
-                SchemaChange::AllowNull { column } => {
-                    (format!("ALTER COLUMN {} DROP NOT NULL", quote(column)), None)
-                }
-            };
-            let sql = format!("ALTER TABLE {} {what}", table.sql());
+            let sql = format!("ALTER TABLE {} {}", table.sql(), alteration(change, types::name));
             self.execute(&sql, &[]).map_err(|e| {
                 let why = format!(
                     "DuckDB cannot change this table, often because of an index, key or view on \
@@ -292,7 +265,12 @@ impl Dialect for DuckDb {
                 );
                 Error::new(ErrorClass::Schema, why)
             })?;
-            if let Some(column) = numeric {
+            let (column, ty) = match change {
+                SchemaChange::AddColumn { field } => (&field.name, &field.ty),
+                SchemaChange::Widen { column, to } => (column, to),
+                SchemaChange::AllowNull { .. } => continue,
+            };
+            if *ty == ColumnType::NumericText {
                 self.mark_numeric(table, column)?;
             }
         }
@@ -304,7 +282,7 @@ impl Dialect for DuckDb {
     fn append(&mut self, load: &Apply) -> Result<()> {
         self.refuse_lossy(load)?;
         if self.can_take_place(load)? {
-            return self.swap(&load.staged, &load.target);
+            return swap(self, &load.staged, &load.target);
         }
         self.execute(&load.insert(), &[])
     }
@@ -349,24 +327,6 @@ impl Dialect for DuckDb {
             }
         }
         Ok(true)
-    }
-
-    fn swap(&mut self, new: &Table, target: &Table) -> Result<()> {
-        // A column that allowed null keeps allowing it, whatever this load holds.
-        let old = self.columns(target)?;
-        for column in self.columns(new)? {
-            let was_nullable = old.iter().any(|c| c.name == column.name && c.nullable);
-            if was_nullable && !column.nullable {
-                let sql = format!(
-                    "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL",
-                    new.sql(),
-                    quote(&column.name)
-                );
-                self.execute(&sql, &[])?;
-            }
-        }
-        self.drop_table(target)?;
-        self.rename(new, target)
     }
 
     fn clear(&mut self, target: &Table) -> Result<()> {

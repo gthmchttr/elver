@@ -3,12 +3,15 @@
 use crate::catalog::{self, Column, Relation};
 use crate::encode;
 use crate::settings::Settings;
-use crate::types::{self, column_list, PgType, Shape, BPCHAR};
-use crate::wire::{code, literal, reason, Canceller, Connection};
+use crate::types::{self, PgType, Shape, BPCHAR};
+use crate::wire::{code, reason, Canceller, Connection};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::cancel::HookGuard;
 use elver_sdk::protocol::{ColumnType, Field, Schema, SchemaChange, Slot, StreamId, StreamLoad};
-use elver_sdk::sql::{quote, Apply, Dialect, SqlTarget, Stage, Table};
+use elver_sdk::sql::{
+    alteration, definitions, hash, list, literal, quote, swap, Apply, Dialect, SqlTarget, Stage,
+    Table,
+};
 use elver_sdk::{ByStream, Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -101,15 +104,6 @@ fn table(stream: &StreamId) -> Table {
     Table { namespace: Some(schema), name: stream.name.clone() }
 }
 
-/// The columns as `CREATE TABLE` takes them.
-fn definitions(schema: &Schema, jsonb: bool) -> Vec<String> {
-    let column = |f: &Field| {
-        let not_null = if f.nullable { "" } else { " NOT NULL" };
-        format!("{} {}{not_null}", quote(&f.name), types::name(&f.ty, jsonb))
-    };
-    schema.fields.iter().map(column).collect()
-}
-
 struct Db {
     shared: Arc<Mutex<Shared>>,
     /// For the connections of lanes, to the very same server.
@@ -149,6 +143,12 @@ fn share(shared: &Mutex<Shared>) -> Result<MutexGuard<'_, Shared>> {
 }
 
 impl Db {
+    /// The names of types in this table.
+    fn names(&self, table: &Table) -> impl Fn(&ColumnType) -> String {
+        let jsonb = self.jsonb.contains(table);
+        move |ty| types::name(ty, jsonb)
+    }
+
     fn shared(&self) -> Result<MutexGuard<'_, Shared>> {
         share(&self.shared)
     }
@@ -350,7 +350,7 @@ impl Dialect for Db {
                 stage.schema.fields.iter().map(jsonb).collect()
             }
         };
-        let names = column_list(stage.schema.fields.iter().map(|f| &*f.name));
+        let names = list(stage.schema.fields.iter().map(|f| &*f.name));
         let copy = format!("COPY {} ({names}) FROM STDIN (FORMAT binary)", stage.table.sql());
         let tally = self.tallies.get(&stage.table).cloned();
         if let Some(tally) = &tally {
@@ -429,12 +429,8 @@ impl Dialect for Db {
     }
 
     fn create_table(&mut self, table: &Table, schema: &Schema, key: &[String]) -> Result<()> {
-        let mut parts = definitions(schema, self.jsonb.contains(table));
-        if !key.is_empty() {
-            let key = column_list(key.iter().map(String::as_str));
-            parts.push(format!("PRIMARY KEY ({key})"));
-        }
-        self.execute(&format!("CREATE TABLE {} ({})", table.sql(), parts.join(", ")), &[])
+        let columns = definitions(schema, key, self.names(table));
+        self.execute(&format!("CREATE TABLE {} ({columns})", table.sql()), &[])
     }
 
     /// Not written to the server's log unless it is needed after a crash, which saves half the
@@ -442,12 +438,12 @@ impl Dialect for Db {
     fn create_stage(&mut self, stage: &Stage) -> Result<()> {
         let logged =
             stage.durable || *self.direct.lock().map_err(|_| poisoned())? == Some(Direct::Swap);
-        let columns = definitions(&stage.schema, self.jsonb.contains(&stage.target));
+        let columns = definitions(&stage.schema, &[], self.names(&stage.target));
         let (kind, options) = match logged {
             true => ("", ""),
             false => ("UNLOGGED ", " WITH (autovacuum_enabled = false)"),
         };
-        let (table, columns) = (stage.table.sql(), columns.join(", "));
+        let table = stage.table.sql();
         self.execute(&format!("CREATE {kind}TABLE {table} ({columns}){options}"), &[])?;
         let oid = self.find(&stage.table)?.oid;
         self.created.push(oid);
@@ -463,24 +459,19 @@ impl Dialect for Db {
         changes: &[SchemaChange],
     ) -> Result<()> {
         let relation = self.find(table)?;
-        let jsonb = self.jsonb.contains(table);
+        let names = self.names(table);
         let mut steps = vec![];
         for change in changes {
+            let step = alteration(change, &names);
             steps.push(match change {
-                SchemaChange::AddColumn { field } => {
-                    format!("ADD COLUMN {} {}", quote(&field.name), types::name(&field.ty, jsonb))
-                }
                 SchemaChange::Widen { column, to } => {
-                    let (column, to) = (quote(column), types::name(to, jsonb));
-                    format!("ALTER COLUMN {column} TYPE {to} USING {column}::{to}")
+                    format!("{step} USING {}::{}", quote(column), names(to))
                 }
                 // Part of what a primary key means. A null in it fails later, and says so.
                 SchemaChange::AllowNull { column } if relation.primary_key.contains(column) => {
                     continue
                 }
-                SchemaChange::AllowNull { column } => {
-                    format!("ALTER COLUMN {} DROP NOT NULL", quote(column))
-                }
+                _ => step,
             });
         }
         if steps.is_empty() {
@@ -518,11 +509,11 @@ impl Dialect for Db {
         // Nobody sees the target change, because the first query of this transaction that uses it
         // is this one, and swapping locks it.
         let empty = format!("SELECT (NOT EXISTS (SELECT FROM {}))::text", load.target.sql());
-        let swap = *self.direct.lock().map_err(|_| poisoned())? == Some(Direct::Swap);
-        if swap && self.data.as_ref() == Some(&load.target) {
+        let wants_swap = *self.direct.lock().map_err(|_| poisoned())? == Some(Direct::Swap);
+        if wants_swap && self.data.as_ref() == Some(&load.target) {
             self.execute(&format!("LOCK TABLE {}", load.target.sql()), &[])?;
             if self.is(&empty, &[])? && self.can_swap(&load.target)? {
-                return self.swap(&load.staged, &load.target);
+                return swap(self, &load.staged, &load.target);
             }
         }
         let (load, relation) = self.guard(load)?;
@@ -609,25 +600,13 @@ impl Dialect for Db {
     }
 
     fn swap(&mut self, new: &Table, target: &Table) -> Result<()> {
-        let now = self.find(new)?;
-        let mut steps = vec![];
-        if let Some(old) = self.look_for(target)? {
-            // A column that allowed null keeps allowing it, whatever this load holds.
-            for c in now.columns.iter().filter(|c| !c.nullable) {
-                if old.columns.iter().any(|o| o.name == c.name && o.nullable) {
-                    steps.push(format!("ALTER COLUMN {} DROP NOT NULL", quote(&c.name)));
-                }
-            }
-        }
-        if !steps.is_empty() {
-            self.execute(&format!("ALTER TABLE {} {}", new.sql(), steps.join(", ")), &[])?;
-        }
+        let oid = self.find(new)?.oid;
         self.drop_table(target)?;
         self.rename(new, target)?;
         // From version 18 on, NOT NULL has a name of its own, made from that of the table.
         let sql = "SELECT conname::text, conkey[1]::text FROM pg_constraint \
                    WHERE conrelid = $1::oid AND contype = 'n'";
-        for row in self.query(sql, &[&now.oid.to_string()])? {
+        for row in self.query(sql, &[&oid.to_string()])? {
             let mut row = row.into_iter().map(Option::unwrap_or_default);
             let (name, column) = (row.next().unwrap_or_default(), row.next().unwrap_or_default());
             let (table, name) = (target.sql(), quote(&name));
@@ -672,7 +651,7 @@ fn overriding(load: &Apply, relation: &Relation, insert: String) -> String {
     if !relation.columns.iter().any(numbered) {
         return insert;
     }
-    let names = column_list(load.columns.iter().map(|c| &*c.column));
+    let names = list(load.columns.iter().map(|c| &*c.column));
     let head = format!("INSERT INTO {} ({names})", load.target.sql());
     match insert.strip_prefix(&head) {
         Some(rest) => format!("{head} OVERRIDING SYSTEM VALUE{rest}"),
@@ -682,9 +661,7 @@ fn overriding(load: &Apply, relation: &Relation, insert: String) -> String {
 
 /// The lock of a table, as a number. It must stay the same between versions of this program.
 fn key(table: &Table) -> String {
-    let name = format!("elver {}", table.sql());
-    let mix = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-    (name.bytes().fold(0xcbf2_9ce4_8422_2325, mix) as i64).to_string()
+    (hash(&format!("elver {}", table.sql())) as i64).to_string()
 }
 
 enum To {

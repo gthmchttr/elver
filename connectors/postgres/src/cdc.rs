@@ -16,11 +16,10 @@ use crate::catalog::{self, Column, Relation, UNIQUE};
 use crate::changes::{end_change, Changes, Log, Past};
 use crate::settings::Settings;
 use crate::source::{self, chosen, View};
-use crate::types::column_list;
-use crate::wire::{code, garbled, literal, Connection};
+use crate::wire::{code, garbled, Connection};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::{Field, Partition, ReadEnd, ReadSpec, Schema, StreamId, StreamPlan};
-use elver_sdk::sql::{quote, Table};
+use elver_sdk::sql::{hash, list, literal, quote, Table};
 use elver_sdk::{ByStream, Cancel, Error, ErrorClass, LaneWriter, Result, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -141,9 +140,7 @@ pub fn end_of_log(db: &mut Connection) -> Result<Lsn> {
 fn tables_hash(tables: &[Table]) -> String {
     let mut names: Vec<String> = tables.iter().map(Table::sql).collect();
     names.sort();
-    // FNV-1a, because the name must stay the same between versions of this program.
-    let mix = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-    let hash = names.join(",").bytes().fold(0xcbf2_9ce4_8422_2325, mix);
+    let hash = hash(&names.join(","));
     format!("{:08x}", hash ^ hash >> 32 & 0xffff_ffff).split_off(8)
 }
 
@@ -890,7 +887,7 @@ fn same_table(
         return lost("was taken out of the publication for a while".into());
     }
     if was.key != now.key {
-        return lost(format!("has another key now: {}", column_list(now.key.iter().map(|k| &**k))));
+        return lost(format!("has another key now: {}", list(&now.key)));
     }
     let mut altered = false;
     for (known, c) in now.columns.iter().zip(&relation.columns) {

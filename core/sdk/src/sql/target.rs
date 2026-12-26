@@ -543,7 +543,7 @@ impl<D: Dialect> Inner<D> {
         check_history(load, &now, &self.places[i].label)?;
         let (changes, after) = fit(schema, &now, &load.alter)?;
         if same_columns(schema, &after) && self.db.can_swap(&table)? {
-            return self.db.swap(from, &table);
+            return swap(&mut self.db, from, &table);
         }
         self.db.clear(&table)?;
         if !changes.is_empty() {
@@ -553,6 +553,25 @@ impl<D: Dialect> Inner<D> {
         self.db.append(&apply)?;
         self.db.drop_table(from)
     }
+}
+
+/// Puts `new` in the place of `target`. Its columns that allowed null keep allowing it, whatever this
+/// load holds.
+pub fn swap(db: &mut impl Dialect, new: &Table, target: &Table) -> Result<()> {
+    if let (Some(now), Some(old)) = (db.describe(new)?, db.describe(target)?) {
+        let mut after = now.clone();
+        let mut changes = vec![];
+        for f in after.fields.iter_mut().filter(|f| !f.nullable) {
+            if column(&old, &f.name).is_some_and(|c| c.nullable) {
+                f.nullable = true;
+                changes.push(SchemaChange::AllowNull { column: f.name.clone() });
+            }
+        }
+        if !changes.is_empty() {
+            db.alter(new, &now, &after, &changes)?;
+        }
+    }
+    db.swap(new, target)
 }
 
 fn fold(db: &impl Dialect, name: &str) -> String {

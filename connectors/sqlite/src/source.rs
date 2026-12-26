@@ -11,7 +11,7 @@ use elver_sdk::protocol::{
 };
 use elver_sdk::reject::json_object;
 use elver_sdk::rows::{is_json, Column as Builder};
-use elver_sdk::sql::{condition, quote};
+use elver_sdk::sql::{condition, not_own, quote};
 use elver_sdk::{
     ByStream, Cancel, Config, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source,
 };
@@ -75,14 +75,13 @@ impl SqliteSource {
             }
         };
         for (column, ty) in given.into_iter().flatten() {
-            let Some(named) = ty.as_str().and_then(types::named) else {
-                let why = format!(
-                    "types: {column:?} has an unknown type; use bool, int16, int32, int64, float32, \
-                     float64, decimal(p,s), numeric, text, binary, date, time, timestamp, \
-                     timestamptz, uuid, json, unix_seconds, unix_millis, unix_micros or julian_day"
-                );
-                return Err(Error::config(why));
-            };
+            let named = types::named(ty.as_str().unwrap_or_default()).map_err(|e| {
+                Error::config(format!(
+                    "types: {column:?} has an unknown type; {}; for times stored as numbers there \
+                     are also unix_seconds, unix_millis, unix_micros and julian_day",
+                    e.message
+                ))
+            })?;
             types.insert(column.to_ascii_lowercase(), named);
         }
         Ok(types)
@@ -155,10 +154,12 @@ fn connections(source: &SqliteSource, count: usize, cancel: &Cancel) -> Result<V
 
 /// Every table and view that is the user's own.
 fn relations(connection: &Connection) -> Result<Vec<String>> {
-    let sql = "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type <> 'shadow' \
-               AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_etl\\_%' ESCAPE '\\' \
-               AND name NOT LIKE '\\_elver\\_%' ESCAPE '\\' ORDER BY name";
-    Ok(db::query(connection, sql, &[])?.into_iter().flatten().flatten().collect())
+    let sql = format!(
+        "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type <> 'shadow' \
+         AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND {} ORDER BY name",
+        not_own("lower(name)")
+    );
+    Ok(db::query(connection, &sql, &[])?.into_iter().flatten().flatten().collect())
 }
 
 fn missing(name: &str) -> Error {
@@ -208,8 +209,8 @@ impl SqliteSource {
                         unknown.push(columns.len());
                         T::Text
                     });
-                    let utc = ty == T::Timestamp { utc: true };
-                    (ty, if utc { Form::Utc } else { Form::Local })
+                    let form = Form::of(&ty);
+                    (ty, form)
                 }
             };
             let alias = is_rowid && key[0] == column && declared.eq_ignore_ascii_case("integer");
@@ -385,7 +386,7 @@ enum Cursor {
 fn cursor_kind(column: &Column) -> Result<Cursor> {
     Ok(match column.ty {
         T::Int16 | T::Int32 | T::Int64 => Cursor::Int,
-        T::Float32 | T::Float64 | T::Decimal { .. } | T::NumericText => Cursor::Decimal,
+        T::Decimal { .. } | T::NumericText => Cursor::Decimal,
         T::Date => Cursor::Date,
         T::Timestamp { utc } => Cursor::Timestamp { utc },
         T::Text => Cursor::Text,

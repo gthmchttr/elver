@@ -13,8 +13,10 @@ use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{
     ColumnType as T, Field as Column, Schema, SchemaChange, Slot, StreamId, StreamLoad, DELETED,
 };
-use elver_sdk::sql::{quote, Apply, Dialect, SqlTarget, Stage, Table};
-use elver_sdk::{Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
+use elver_sdk::sql::{
+    alteration, definitions, literal, quote, Apply, Dialect, SqlTarget, Stage, Table,
+};
+use elver_sdk::{file, Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, Statement};
 use std::collections::HashMap;
@@ -26,19 +28,10 @@ pub struct SqliteSink(pub Settings);
 
 impl Sink for SqliteSink {
     fn check(&self, _cancel: &Cancel) -> Result<()> {
-        let path = &self.0.path;
-        if path.exists() {
+        file::check(&self.0.path, || {
             let connection = self.0.open(false)?;
-            return writable(&connection).map_err(|e| self.0.context(e));
-        }
-        // Checking must not create anything.
-        let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-        match folder {
-            Some(folder) if !folder.is_dir() => {
-                Err(Error::config(format!("there is no directory {}", folder.display())))
-            }
-            _ => Ok(()),
-        }
+            writable(&connection).map_err(|e| self.0.context(e))
+        })
     }
 
     fn lock(
@@ -226,20 +219,6 @@ fn info(connection: &Connection, table: &str) -> Result<Option<Info>> {
     Ok(Some(Info { name: name.clone(), sql, columns, without_rowid }))
 }
 
-/// The statement that creates a table of this schema.
-fn create(name: &str, schema: &Schema, key: &[String]) -> String {
-    let column = |f: &Column| {
-        let not_null = if f.nullable { "" } else { " NOT NULL" };
-        format!("{} {}{not_null}", quote(&f.name), types::name(&f.ty))
-    };
-    let mut parts: Vec<String> = schema.fields.iter().map(column).collect();
-    if !key.is_empty() {
-        let key: Vec<_> = key.iter().map(|k| quote(k)).collect();
-        parts.push(format!("PRIMARY KEY ({})", key.join(", ")));
-    }
-    format!("CREATE TABLE {} ({})", quote(name), parts.join(", "))
-}
-
 /// Whether the table says what happens on a conflict, which would let rows vanish or be replaced
 /// without a word. Statements then say `OR ABORT`.
 fn decides_conflicts(sql: &str) -> bool {
@@ -362,8 +341,8 @@ impl Sqlite {
                 _ => false,
             };
             let c = quote(&column.name);
-            let declared = column.declared.replace('\'', "''");
-            let odd = format!("{c} IS NOT elver_canonical({c}, '{declared}')");
+            let declared = literal(&column.declared);
+            let odd = format!("{c} IS NOT elver_canonical({c}, {declared})");
             if written && self.any(&load.target, &odd)? {
                 let why = format!(
                     "key column {:?} of {} holds values written another way than Elver writes them, \
@@ -672,10 +651,6 @@ impl Dialect for Sqlite {
         Ok(())
     }
 
-    fn create_table(&mut self, table: &Table, schema: &Schema, key: &[String]) -> Result<()> {
-        self.execute(&create(&table.name, schema, key), &[])
-    }
-
     fn create_stage(&mut self, stage: &Stage) -> Result<()> {
         locked(&self.shared)?.start()?;
         self.create_table(&stage.table, &stage.schema, &[])
@@ -698,29 +673,23 @@ impl Dialect for Sqlite {
         let mut widens = vec![];
         for change in changes {
             match change {
-                SchemaChange::AddColumn { field } => {
-                    let sql = format!(
-                        "ALTER TABLE {} ADD COLUMN {} {}",
-                        table.sql(),
-                        quote(&field.name),
-                        types::name(&field.ty)
-                    );
-                    self.execute(&sql, &[]).map_err(schema_error)?;
+                SchemaChange::Widen { column, to } => {
+                    widens.push((column.as_str(), to));
+                    continue;
                 }
-                SchemaChange::Widen { column, to } => widens.push((column.as_str(), to)),
-                SchemaChange::AllowNull { column } => {
-                    let info = self.existing(table)?;
-                    // A key column cannot always allow null, and then refuses one that turns up.
-                    if info.column(column).is_some_and(|c| c.not_null && !c.in_key) {
-                        let sql = format!(
-                            "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL",
-                            table.sql(),
-                            quote(column)
-                        );
-                        self.execute(&sql, &[]).map_err(schema_error)?;
-                    }
+                // A key column cannot always allow null, and then refuses one that turns up.
+                SchemaChange::AllowNull { column }
+                    if self
+                        .existing(table)?
+                        .column(column)
+                        .is_none_or(|c| !c.not_null || c.in_key) =>
+                {
+                    continue
                 }
+                _ => {}
             }
+            let sql = format!("ALTER TABLE {} {}", table.sql(), alteration(change, types::name));
+            self.execute(&sql, &[]).map_err(schema_error)?;
         }
         if !widens.is_empty() {
             self.rebuild(table, &widens).map_err(schema_error)?;
@@ -769,26 +738,16 @@ impl Dialect for Sqlite {
         let info = self.existing(target)?;
         let extras = "SELECT (SELECT count(*) FROM pragma_index_list($1)) + (SELECT count(*) \
                       FROM sqlite_schema WHERE type = 'trigger' AND lower(tbl_name) = lower($1))";
-        let plain = create(&info.name, &info.schema(), &[]);
+        let columns = definitions(&info.schema(), &[], types::name);
+        let plain = format!("CREATE TABLE {} ({columns})", quote(&info.name));
         Ok(self.number(extras, &[&info.name])? == 0 && info.sql == plain)
     }
 
+    /// Under the old name exactly as it was written.
     fn swap(&mut self, new: &Table, target: &Table) -> Result<()> {
-        let Some(old) = self.info(target)? else { return self.rename(new, target) };
-        // A column that allowed null keeps allowing it, whatever this load holds.
-        for column in self.existing(new)?.columns {
-            let was_nullable = old.column(&column.name).is_some_and(|c| !c.not_null);
-            if was_nullable && column.not_null {
-                let sql = format!(
-                    "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL",
-                    new.sql(),
-                    quote(&column.name)
-                );
-                self.execute(&sql, &[])?;
-            }
-        }
+        let old = self.info(target)?.map(|old| target.sibling(old.name));
         self.drop_table(target)?;
-        self.rename(new, &target.sibling(old.name))
+        self.rename(new, old.as_ref().unwrap_or(target))
     }
 
     fn cast(&self, value: &str, from: &T, to: &T) -> String {

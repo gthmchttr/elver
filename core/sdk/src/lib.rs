@@ -7,6 +7,7 @@
 pub mod cancel;
 mod config;
 pub mod convert;
+pub mod file;
 pub mod lane;
 pub mod reject;
 pub mod rows;

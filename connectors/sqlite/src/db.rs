@@ -2,7 +2,7 @@
 
 use crate::types::{self, Form};
 use elver_sdk::protocol::ColumnType as T;
-use elver_sdk::{Error, ErrorClass, Result};
+use elver_sdk::{file, Error, ErrorClass, Result};
 use rusqlite::ffi;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
@@ -22,25 +22,21 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(config: &Value) -> Result<Self> {
-        let path = config["path"].as_str().unwrap_or_default();
-        // These name databases that are not files, and would be gone with the process.
-        if path.is_empty() || path.starts_with(':') || path.starts_with("file:") {
-            return Err(Error::config("path must name a database file"));
-        }
+        let path = file::path(config, &[":", "file:"])?;
         let seconds = config["busy_timeout"].as_i64().unwrap_or(10);
         let seconds = u64::try_from(seconds)
             .map_err(|_| Error::config("busy_timeout must not be negative"))?;
-        Ok(Self { path: path.into(), busy_timeout: Duration::from_secs(seconds) })
+        Ok(Self { path, busy_timeout: Duration::from_secs(seconds) })
     }
 
     pub fn context(&self, e: Error) -> Error {
-        e.context(format!("database {}", self.path.display()))
+        file::context(&self.path, e)
     }
 
     /// A connection to a file that must exist, unless `create`. The journal mode is never changed.
     pub fn open(&self, create: bool) -> Result<Connection> {
-        if !create && !self.path.exists() {
-            return Err(self.context(Error::config("there is no such file")));
+        if !create {
+            file::exists(&self.path)?;
         }
         // Read-write where the file allows it, so that the log of a crashed writer can be
         // recovered. Sources forbid themselves to change anything with `query_only`.

@@ -18,7 +18,7 @@ use elver_sdk::protocol::{
 };
 use elver_sdk::reject::{json_object, json_value};
 use elver_sdk::rows::is_json;
-use elver_sdk::sql::{condition, quote, Table};
+use elver_sdk::sql::{condition, literal, not_own, quote, Table};
 use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -124,21 +124,22 @@ impl Source for DuckDbSource {
 
 /// Every table and view, with DuckDB's estimate of its rows.
 fn relations(db: &Db, connection: &Connection) -> Result<Vec<(Table, Option<u64>)>> {
-    let sql = "SELECT schema_name, table_name, CAST(estimated_size AS VARCHAR) \
-               FROM duckdb_tables() WHERE database_name = $1 AND NOT internal \
-               UNION ALL SELECT schema_name, view_name, NULL FROM duckdb_views() \
-               WHERE database_name = $1 AND NOT internal ORDER BY 1, 2";
+    // What Elver itself keeps is not data.
+    let sql = format!(
+        "SELECT schema_name, table_name, CAST(estimated_size AS VARCHAR) \
+         FROM duckdb_tables() WHERE database_name = $1 AND NOT internal AND {} \
+         UNION ALL SELECT schema_name, view_name, NULL FROM duckdb_views() \
+         WHERE database_name = $1 AND NOT internal AND {} ORDER BY 1, 2",
+        not_own("table_name"),
+        not_own("view_name")
+    );
     let relation = |row: Vec<Option<String>>| {
         let mut row = row.into_iter();
         let namespace = row.next().flatten();
         let name = row.next().flatten().unwrap_or_default();
         (Table { namespace, name }, row.next().flatten().and_then(|n| n.parse().ok()))
     };
-    let mut all: Vec<_> =
-        db::query(connection, sql, &[&db.catalog])?.into_iter().map(relation).collect();
-    // What Elver itself keeps is not data.
-    all.retain(|(t, _)| !t.name.starts_with("_etl_") && !t.name.starts_with("_elver_"));
-    Ok(all)
+    Ok(db::query(connection, &sql, &[&db.catalog])?.into_iter().map(relation).collect())
 }
 
 fn describe(db: &Db, connection: &Connection, table: &Table) -> Result<Relation> {
@@ -303,7 +304,7 @@ fn inside(relation: &Relation, window: &Window) -> Result<String> {
         Ok(Some(match (&kind, &bound.value) {
             (Cursor::Int, CursorValue::Int(v)) => format!("CAST('{v}' AS BIGINT)"),
             (Cursor::Decimal, CursorValue::Decimal(v)) => {
-                format!("CAST({} AS {duck})", db::literal(v))
+                format!("CAST({} AS {duck})", literal(v))
             }
             (Cursor::Date, CursorValue::Date(v)) => format!("(DATE '1970-01-01' + ({v}))"),
             (Cursor::Timestamp { utc: false }, CursorValue::TimestampMicros { micros, .. }) => {
@@ -312,7 +313,7 @@ fn inside(relation: &Relation, window: &Window) -> Result<String> {
             (Cursor::Timestamp { utc: true }, CursorValue::TimestampMicros { micros, .. }) => {
                 format!("make_timestamptz(CAST('{micros}' AS BIGINT))")
             }
-            (Cursor::Text, CursorValue::Text(v)) => db::literal(v),
+            (Cursor::Text, CursorValue::Text(v)) => literal(v),
             _ => return Ok(None),
         }))
     };

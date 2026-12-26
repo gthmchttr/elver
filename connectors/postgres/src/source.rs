@@ -6,7 +6,7 @@ use crate::decode::{Bad, Fields, Reader, SIGNATURE};
 use crate::raw;
 use crate::settings::Settings;
 use crate::types::{BPCHAR, TEXT, VARCHAR};
-use crate::wire::{garbled, literal, Connection};
+use crate::wire::{garbled, Connection};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::cancel::HookGuard;
 use elver_sdk::protocol::{
@@ -14,7 +14,7 @@ use elver_sdk::protocol::{
     ReadMode, ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
 };
 use elver_sdk::rows;
-use elver_sdk::sql::{condition, quote, Table};
+use elver_sdk::sql::{condition, literal, quote, Table};
 use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source};
 use serde_json::{json, Value};
 use std::sync::{Mutex, MutexGuard};
@@ -441,13 +441,10 @@ impl Snapshot for View {
         let relation = self.relation(stream)?;
         let columns = chosen(relation, &spec.columns)?;
         let field = |c: &&Column| Field::new(&c.name, c.read_type(), c.nullable);
-        // Without all of its columns the key says nothing.
-        let has = |k: &String| columns.iter().any(|c| c.name == *k);
-        let whole = relation.primary_key.iter().all(has);
         Ok(StreamPlan {
             schema: Schema { fields: columns.iter().map(field).collect() },
             changes: false,
-            key: if whole { relation.primary_key.clone() } else { vec![] },
+            key: relation.primary_key.clone(),
             partitions: self.partitions(relation, spec)?,
         })
     }

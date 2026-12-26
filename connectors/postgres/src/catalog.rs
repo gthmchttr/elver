@@ -3,7 +3,7 @@
 use crate::types::PgType;
 use crate::wire::{Connection, Rows};
 use elver_sdk::protocol::ColumnType;
-use elver_sdk::sql::Table;
+use elver_sdk::sql::{not_own, Table};
 use elver_sdk::{Error, ErrorClass, Result};
 use std::collections::HashMap;
 
@@ -203,14 +203,16 @@ fn relations(db: &mut Connection, condition: &str, params: &[&str]) -> Result<Ve
 /// Everything worth offering: not the system's own tables, not single partitions, whose rows come
 /// with the table they belong to, not what an extension brought, and nothing that may not be read.
 pub fn list(db: &mut Connection) -> Result<Vec<Relation>> {
-    let condition = "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+    let condition = format!(
+        "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
          AND n.nspname NOT LIKE '\\_timescaledb%' AND c.relpersistence <> 't' \
-         AND NOT c.relispartition AND NOT starts_with(c.relname, '_etl_') \
-         AND NOT starts_with(c.relname, '_elver_') \
+         AND NOT c.relispartition AND {} \
          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_class'::regclass \
              AND d.objid = c.oid AND d.deptype = 'e') \
-         AND has_schema_privilege(n.oid, 'USAGE') AND has_any_column_privilege(c.oid, 'SELECT')";
-    relations(db, condition, &[])
+         AND has_schema_privilege(n.oid, 'USAGE') AND has_any_column_privilege(c.oid, 'SELECT')",
+        not_own("c.relname")
+    );
+    relations(db, &condition, &[])
 }
 
 pub fn look_for(db: &mut Connection, table: &Table) -> Result<Option<Relation>> {
