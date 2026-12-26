@@ -475,6 +475,8 @@ fn settings_are_checked() {
 fn a_rejected_row_is_kept_once_with_what_the_file_has() {
     let dir = tempdir().unwrap();
     let times = TimestampNanosecondArray::from(vec![Some(2000), Some(-1), Some(1), Some(3000)]);
+    let utc = TimestampMicrosecondArray::from(vec![1, 2, 3, 1_767_465_600_000_000]);
+    let utc = utc.with_timezone("UTC");
     let nan = Float64Array::from(vec![1.0, f64::NAN, 2.0, 3.0]);
     let list = ListArray::new(
         Arc::new(arrow::Field::new("item", arrow::DataType::Float64, true)),
@@ -485,6 +487,7 @@ fn a_rejected_row_is_kept_once_with_what_the_file_has() {
     let columns: Vec<(&str, ArrayRef)> = vec![
         ("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4]))),
         ("at", Arc::new(times)),
+        ("utc", Arc::new(utc)),
         ("l", Arc::new(list)),
         ("v", Arc::new(StringArray::from(vec![Some("a"), Some("b"), None, None]))),
     ];
@@ -518,9 +521,9 @@ fn a_rejected_row_is_kept_once_with_what_the_file_has() {
     assert_eq!(places, [at(2, "at"), at(3, "at"), at(4, "v")]);
     let raw: Vec<_> = kept.iter().map(|k| k.raw.as_deref().unwrap()).collect();
     let expected = [
-        r#"{"id":2,"at":"1969-12-31T23:59:59.999999999","l":"[NaN]","v":"b"}"#,
-        r#"{"id":3,"at":"1970-01-01T00:00:00.000000001","l":"[2.0]","v":null}"#,
-        r#"{"id":4,"at":"1970-01-01T00:00:00.000003","l":"[3.0]","v":null}"#,
+        r#"{"id":2,"at":"1969-12-31T23:59:59.999999999","utc":"1970-01-01T00:00:00.000002Z","l":"[NaN]","v":"b"}"#,
+        r#"{"id":3,"at":"1970-01-01T00:00:00.000000001","utc":"1970-01-01T00:00:00.000003Z","l":"[2.0]","v":null}"#,
+        r#"{"id":4,"at":"1970-01-01T00:00:00.000003","utc":"2026-01-03T18:40:00Z","l":"[3.0]","v":null}"#,
     ];
     assert_eq!(raw, expected);
 }

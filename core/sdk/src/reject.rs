@@ -3,7 +3,7 @@
 use crate::lane::LaneWriter;
 use crate::protocol::{Error, Result};
 use crate::rows::Column;
-use arrow::array::{Array, ArrayRef};
+use arrow::array::{make_array, Array, ArrayRef};
 use arrow::datatypes::DataType;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,13 @@ pub fn json_value(array: &ArrayRef, row: usize) -> Value {
     }
     let text = |array: &ArrayRef, row| -> Option<String> {
         let options = FormatOptions::default();
+        // Arrow knows zones by name only with a large table of them. What it holds is always UTC.
+        if let DataType::Timestamp(unit, Some(_)) = array.data_type() {
+            let plain = array.to_data().into_builder().data_type(DataType::Timestamp(*unit, None));
+            let plain = make_array(plain.build().ok()?);
+            let shown = ArrayFormatter::try_new(&plain, &options).ok()?.value(row).try_to_string();
+            return Some(shown.ok()? + "Z");
+        }
         ArrayFormatter::try_new(array, &options).ok()?.value(row).try_to_string().ok()
     };
     // Dates and times that no calendar has are shown as the number they are stored as.
