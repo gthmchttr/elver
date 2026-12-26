@@ -60,7 +60,8 @@ impl Output {
 }
 
 fn target() -> String {
-    format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
+    let system = if cfg!(target_os = "macos") { "apple-darwin" } else { "unknown-linux-gnu" };
+    format!("{}-{system}", std::env::consts::ARCH)
 }
 
 fn program(name: &str) -> String {
@@ -397,6 +398,35 @@ fn elver_waits_for_a_connector_that_has_no_version_for_it() {
         "json 0.1.0 up to date",
         "elver 99.0.0 is out, but these connectors have no version for it yet: csv",
     ]);
+}
+
+/// As Homebrew installs it.
+#[test]
+fn a_link_leads_to_the_program_and_homebrews_are_left_alone() {
+    let mut p = Place::new();
+    p.release("elver", "99.0.0", NOW);
+    p.release("csv", "0.1.0", NOW);
+    p.release("csv", "0.2.0", NOW);
+    let links = p.dir.path().join("links");
+    std::fs::create_dir(&links).unwrap();
+    let linked = |p: &Place, dir: &Path, args: &[&str]| {
+        let _ = std::fs::remove_file(links.join("elver"));
+        std::os::unix::fs::symlink(dir.join("elver"), links.join("elver")).unwrap();
+        let c = p.command(args);
+        let env: Vec<_> =
+            c.get_envs().map(|(k, v)| (k.to_owned(), v.unwrap().to_owned())).collect();
+        output(Command::new(links.join("elver")).args(args).env_clear().envs(env))
+    };
+    linked(&p, &p.bin(), &["install", "csv@0.1.0"]).code(0);
+    assert_eq!(p.there(), ["elver", "elver-connector-csv"]);
+
+    let keg = p.dir.path().join("Cellar/elver/0.1.0/bin");
+    std::fs::create_dir_all(&keg).unwrap();
+    std::fs::rename(p.bin().join("elver"), keg.join("elver")).unwrap();
+    for args in [&["install", "csv"][..], &["upgrade"]] {
+        linked(&p, &keg, args).code(2).has(&["belongs to Homebrew", "brew upgrade", "--dir"]);
+    }
+    assert_eq!(keg.read_dir().unwrap().count(), 1);
 }
 
 #[test]

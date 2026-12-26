@@ -36,7 +36,7 @@ pub struct Connectors {
 impl Connectors {
     pub fn new(ui: Arc<Ui>) -> Self {
         let whole = |dir: PathBuf| std::path::absolute(&dir).unwrap_or(dir);
-        let own = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_path_buf()));
+        let own = this_program().ok().and_then(|p| Some(p.parent()?.to_path_buf()));
         let variable = std::env::var_os(VARIABLE).filter(|v| !v.is_empty());
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::split_paths(&path).filter(|p| !p.as_os_str().is_empty());
@@ -163,6 +163,16 @@ impl Connectors {
         while self.logging() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+}
+
+/// The file this program is in. Linux follows links to it by itself, macOS does not.
+pub fn this_program() -> std::io::Result<PathBuf> {
+    let path = std::env::current_exe()?;
+    if path.is_symlink() {
+        path.canonicalize()
+    } else {
+        Ok(path)
     }
 }
 

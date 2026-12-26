@@ -110,7 +110,25 @@ impl Place {
         let mut c = self.command(args);
         c.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }
+    /// Processes this place started that still exist. macOS shows nobody the environment of its own
+    /// programs, but everything here runs in the directory of the place.
+    #[cfg(target_os = "macos")]
+    fn left(&self) -> Vec<String> {
+        let home = self.0.path().canonicalize().unwrap();
+        let mut lsof = Command::new("lsof");
+        let said = lsof.args(["-w", "-a", "-d", "cwd", "+c", "0", "-F", "cn"]).output().unwrap();
+        let (mut name, mut left) = (String::new(), vec![]);
+        for line in String::from_utf8_lossy(&said.stdout).lines() {
+            match line.split_at(1) {
+                ("c", command) => name = command.into(),
+                ("n", place) if Path::new(place) == home => left.push(name.clone()),
+                _ => {}
+            }
+        }
+        left
+    }
     /// Processes this place started that still exist.
+    #[cfg(not(target_os = "macos"))]
     fn left(&self) -> Vec<String> {
         let mark = format!("{MARK}={}", self.0.path().display());
         let mut left = vec![];
@@ -504,10 +522,30 @@ fn a_reader_that_goes_away_is_no_error() {
             assert_eq!(p.loaded(), 50);
         }
     }
-    let full = std::fs::File::options().write(true).open("/dev/full").unwrap();
+    // macOS has none.
+    let Ok(full) = std::fs::File::options().write(true).open("/dev/full") else { return };
     let mut c = p.command(&["status"]);
     let said = finish(c.stdout(full).stderr(Stdio::piped()).spawn().unwrap()).code(1);
     has(&said.err, &["cannot write the result"]);
+}
+
+/// macOS allows 256 files unless a program asks for more, and connectors inherit what elver may.
+#[test]
+fn connectors_may_open_many_files() {
+    let p = Place::new(0);
+    std::fs::create_dir(p.path("bin")).unwrap();
+    p.write("bin/elver-connector-count", "#!/bin/sh\nulimit -Sn >count\nexit 3\n");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(p.path("bin/elver-connector-count"), mode).unwrap();
+    let mut c = Command::new("sh");
+    c.args(["-c", "ulimit -Sn 256 && exec \"$0\" connectors count", ELVER]);
+    c.current_dir(p.0.path()).env("ELVER_CONNECTORS", p.path("bin"));
+    c.stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+    let count = std::fs::read_to_string(p.path("count")).unwrap();
+    assert!(
+        count.trim().parse::<u64>().is_ok_and(|n| n >= 1024) || count == "unlimited\n",
+        "{count}"
+    );
 }
 
 #[test]
@@ -696,10 +734,11 @@ fn terminal(p: &Place, args: &[&str], width: u16, env: &[(&str, &str)]) -> Strin
     let main = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
     grantpt(&main).unwrap();
     unlockpt(&main).unwrap();
-    let size = rustix::termios::Winsize { ws_row: 24, ws_col: width, ws_xpixel: 0, ws_ypixel: 0 };
-    rustix::termios::tcsetwinsize(&main, size).unwrap();
     let name = ptsname(&main, vec![]).unwrap().into_string().unwrap();
     let side = std::fs::File::options().read(true).write(true).open(name).unwrap();
+    // macOS knows no size before this side is open.
+    let size = rustix::termios::Winsize { ws_row: 24, ws_col: width, ws_xpixel: 0, ws_ypixel: 0 };
+    rustix::termios::tcsetwinsize(&side, size).unwrap();
     let mut c = p.command(args);
     c.envs(env.iter().copied()).stdout(side.try_clone().unwrap()).stderr(side);
     let child = c.spawn().unwrap();

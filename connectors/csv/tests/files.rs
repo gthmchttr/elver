@@ -1169,6 +1169,49 @@ fn folders_that_cannot_be_made_are_refused() {
     assert!(e.message.contains("too long") && !e.message.contains("secret"), "{e}");
 }
 
+/// On most Macs `v=IN` and `v=in` are the same folder.
+#[test]
+fn values_that_differ_in_capital_letters_are_never_mixed_up() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("probe"), "").unwrap();
+    let one_name = dir.path().join("PROBE").exists();
+    let table = pairs();
+    let load = |stream: &str, run: &str, mode, rows: &[Row]| {
+        let config = json!({"path": dir.path().join(stream), "partition_by": "v"});
+        load(&config, run, mode, &table, rows)
+    };
+    for mode in [WriteMode::Append, WriteMode::Replace] {
+        let name = format!("{mode:?}");
+        let (upper, lower) = (pair(1, "IN"), pair(2, "in"));
+        let both = [upper.clone(), lower.clone()];
+        load(&name, "a", mode, &[upper]).unwrap();
+        // Together, and one after the other.
+        let after = load(&name, "b", mode, &[lower]);
+        assert_eq!(after.is_err(), one_name && mode == WriteMode::Append, "{after:?}");
+        let together = load(&name, "c", mode, &both);
+        assert_eq!(together.is_err(), one_name);
+        if let Err(e) = together {
+            assert!(e.message.contains("capital letters"), "{e}");
+        } else {
+            let types = json!({"path": dir.path().join(&name).join("t"), "types": {"v": "text"}});
+            let rows = read_with(types, "t", 1, 0).unwrap().rows;
+            assert_eq!(rows.iter().filter(|r| r[1] == t("in")).count(), rows.len() / 2);
+        }
+    }
+
+    let file = json!({"path": dir.path().join("{stream}.csv")});
+    let stream = |name: &str| {
+        let table = TableDef::new(name, &[("id", T::Int64), ("v", T::Text)], &[]);
+        self::load(&file, "a", WriteMode::Replace, &table, &[pair(1, "x")])
+    };
+    stream("Orders").unwrap();
+    let after = stream("orders");
+    assert_eq!(after.is_err(), one_name, "{after:?}");
+    if let Err(e) = after {
+        assert!(e.message.contains("Orders") && e.message.contains("capital letters"), "{e}");
+    }
+}
+
 #[test]
 fn a_cursor_may_be_the_name_of_a_folder() {
     let dir = tempdir().unwrap();
