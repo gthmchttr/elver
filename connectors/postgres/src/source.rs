@@ -5,7 +5,7 @@ use crate::cdc;
 use crate::decode::{Bad, Fields, Reader, SIGNATURE};
 use crate::raw;
 use crate::settings::Settings;
-use crate::types::{BPCHAR, TEXT, VARCHAR};
+use crate::types::{BPCHAR, NUMERIC, TEXT, VARCHAR};
 use crate::wire::{garbled, Connection};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::cancel::HookGuard;
@@ -14,7 +14,7 @@ use elver_sdk::protocol::{
     ReadMode, ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
 };
 use elver_sdk::rows;
-use elver_sdk::sql::{condition, literal, quote, Table};
+use elver_sdk::sql::{condition, literal, quote, Cursor, Table};
 use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source};
 use serde_json::{json, Value};
 use std::sync::{Mutex, MutexGuard};
@@ -128,33 +128,15 @@ fn replaced(db: &mut Connection, relations: &[Relation]) -> Result<bool> {
     Ok(!db.query(sql, &[&format!("{{{}}}", oids.join(","))])?.is_empty())
 }
 
-/// What a column can be compared as, if it can be a cursor.
-#[derive(Clone, Copy)]
-enum Cursor {
-    Int,
-    Decimal,
-    Date,
-    Timestamp { utc: bool },
-    Text,
-    Uuid,
-}
-
 fn cursor_kind(column: &Column) -> Result<Cursor> {
-    Ok(match (column.read_type(), column.ty.oid) {
-        (T::Int16 | T::Int32 | T::Int64, _) => Cursor::Int,
-        (T::Decimal { .. }, _) | (_, crate::types::NUMERIC) => Cursor::Decimal,
-        (T::Date, _) => Cursor::Date,
-        (T::Timestamp { utc }, _) => Cursor::Timestamp { utc },
-        (_, TEXT | VARCHAR | BPCHAR) => Cursor::Text,
-        (T::Uuid, _) => Cursor::Uuid,
-        _ => {
-            return Err(Error::config(format!(
-                "column {:?} of type {} cannot be a cursor; use a number, date, timestamp, uuid or \
-                 text column",
-                column.name, column.ty.name
-            )))
-        }
-    })
+    let kind = match (column.read_type(), column.ty.oid) {
+        // Other types do not sort as the text they are read as.
+        (T::Text, TEXT | VARCHAR | BPCHAR) | (T::Uuid, _) => Some(Cursor::Text),
+        (T::NumericText, NUMERIC) => Some(Cursor::Decimal),
+        (T::Text | T::NumericText, _) => None,
+        (ty, _) => Cursor::of(&ty),
+    };
+    kind.ok_or_else(|| Cursor::refused(&column.name, &column.ty.name))
 }
 
 fn cursor_bounds(db: &mut Connection, relation: &Relation, cursor: &str) -> Result<CursorBounds> {
@@ -189,14 +171,7 @@ fn cursor_bounds(db: &mut Connection, relation: &Relation, cursor: &str) -> Resu
             let why = format!("cursor column {cursor:?} holds {v}, which no window can end at");
             return Err(Error::new(ErrorClass::BadData, why));
         }
-        let number = v.parse::<i64>().map_err(|_| garbled());
-        Ok(match kind {
-            Cursor::Int => CursorValue::Int(number?),
-            Cursor::Decimal => CursorValue::Decimal(v),
-            Cursor::Date => CursorValue::Date(number? as i32),
-            Cursor::Timestamp { utc } => CursorValue::TimestampMicros { micros: number?, utc },
-            Cursor::Text | Cursor::Uuid => CursorValue::Text(v),
-        })
+        kind.value(v)
     });
     Ok(CursorBounds {
         max: max.transpose()?,
@@ -228,10 +203,10 @@ fn inside(relation: &Relation, window: &Window) -> Result<String> {
                 format!("(({}) AT TIME ZONE 'UTC')", micros(*v))
             }
             (Cursor::Text, CursorValue::Text(v)) => match column.ty.oid {
+                _ if column.read_type() == T::Uuid => format!("({}::uuid)", literal(v)),
                 BPCHAR => format!("({}::bpchar)", literal(v)),
                 _ => format!("({}::text)", literal(v)),
             },
-            (Cursor::Uuid, CursorValue::Text(v)) => format!("({}::uuid)", literal(v)),
             _ => return Ok(None),
         }))
     };

@@ -62,7 +62,8 @@ impl Connector for Postgres {
                 "lock_timeout",
                 SettingKind::Int,
                 "seconds a statement may wait for others to release the target; default 300",
-            ),
+            )
+            .between(1, 86_400),
         ]);
         Capabilities { source_settings, sink_settings, ..Capabilities::default() }
     }
@@ -82,7 +83,7 @@ impl Connector for Postgres {
             tables: config.each(|c| {
                 Ok(sink::Options {
                     jsonb: c["json_type"] == "jsonb",
-                    lock_timeout: c["lock_timeout"].as_i64().unwrap_or(300).clamp(1, 86_400),
+                    lock_timeout: c["lock_timeout"].as_i64().unwrap_or(300),
                 })
             })?,
         }))

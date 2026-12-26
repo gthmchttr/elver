@@ -39,6 +39,7 @@ impl Connector for Sqlite {
                     "seconds to wait while another program holds the database",
                 )
                 .default(10)
+                .at_least(0)
                 .shared(),
             ]
         };

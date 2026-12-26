@@ -2,7 +2,7 @@
 
 use crate::token::Dialect;
 use crate::value::Nulls;
-use elver_files::settings::{count, names, parse, uncompressed, Find, Place};
+use elver_files::settings::{names, parse, uncompressed, Find, Place};
 use elver_sdk::protocol::{Setting, SettingKind};
 use elver_sdk::{Error, Result};
 use serde::Deserialize;
@@ -18,7 +18,7 @@ pub fn source_settings() -> Vec<Setting> {
         on("quote", Text, "around fields; empty if quotes have no meaning").default("\""),
         on("header", Bool, "the first row holds the column names").default(true),
         on("columns", List, "column names, for files without a header"),
-        on("skip_rows", Int, "lines to leave out at the top of each file").default(0),
+        on("skip_rows", Int, "lines to leave out at the top of each file").default(0).at_least(0),
         on("null", Json, "what stands for null: a text, or a list of them").default(""),
         on("quoted_null", Bool, "treat it as null inside quotes too").default(false),
         on(
@@ -51,7 +51,7 @@ struct Source {
     quote: String,
     header: bool,
     columns: Option<Vec<Value>>,
-    skip_rows: i64,
+    skip_rows: u64,
     null: Value,
     quoted_null: bool,
     short_rows: Short,
@@ -129,7 +129,7 @@ impl Read {
             quote,
             header: raw.header,
             columns,
-            skip_rows: count("skip_rows", raw.skip_rows)?,
+            skip_rows: raw.skip_rows,
             nulls: Nulls {
                 texts: nulls.into_iter().map(String::into_bytes).collect(),
                 quoted: raw.quoted_null,

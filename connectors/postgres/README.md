@@ -19,7 +19,7 @@ For source and sink. A separate setting wins over the same part of `url`.
 | `sslmode` | `prefer` | `disable`, `prefer`, `require`, `verify-ca` or `verify-full`. Only `verify-full` is safe on a network you do not trust. |
 | `sslrootcert` | those of the system | PEM file of the authority to trust. With it, `require` checks the certificate too. |
 | `sslcert`, `sslkey` | | PEM files of a client certificate. |
-| `connect_timeout` | 10 | Seconds to wait for one server. |
+| `connect_timeout` | 10 | Seconds to wait for one server, from 1 to 3600. |
 
 Only the source, and only for reading changes:
 
@@ -33,7 +33,7 @@ Only the sink:
 | Setting | Default | What it is |
 |---|---|---|
 | `json_type` | `json` | Type of new JSON columns. `jsonb` is faster to search, but drops spaces and duplicate keys. |
-| `lock_timeout` | 300 | Seconds a statement may wait until others release the target. |
+| `lock_timeout` | 300 | Seconds a statement may wait until others release the target, from 1 to 86400. |
 
 A stream is a table or view. Without a schema, `public` is meant, whatever the `search_path`. Server settings such as time zone, date style and `search_path` make no difference.
 

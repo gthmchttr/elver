@@ -32,12 +32,16 @@ pub struct Setting {
     pub secret: bool,
     pub default: Option<Value>,
     pub help: String,
+    /// The lowest and highest number allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<(i64, i64)>,
 }
 
 impl Setting {
     pub fn required(name: &str, kind: SettingKind, help: &str) -> Self {
         let (name, help) = (name.into(), help.into());
-        Self { name, kind, required: true, shared: false, secret: false, default: None, help }
+        let (default, range) = (None, None);
+        Self { name, kind, required: true, shared: false, secret: false, default, help, range }
     }
     pub fn optional(name: &str, kind: SettingKind, help: &str) -> Self {
         Self { required: false, ..Self::required(name, kind, help) }
@@ -56,6 +60,15 @@ impl Setting {
         self
     }
 
+    /// For numbers. Anything else is refused before the connector sees it.
+    pub fn between(mut self, lowest: i64, highest: i64) -> Self {
+        self.range = Some((lowest, highest));
+        self
+    }
+    pub fn at_least(self, lowest: i64) -> Self {
+        self.between(lowest, i64::MAX)
+    }
+
     /// Environment variables are always text, so numbers and booleans may arrive that way.
     fn parse_text(&self, v: &Value) -> Option<Value> {
         let text = v.as_str()?;
@@ -69,7 +82,9 @@ impl Setting {
     fn accepts(&self, v: &Value) -> bool {
         match &self.kind {
             SettingKind::Text => v.is_string(),
-            SettingKind::Int => v.is_i64(),
+            SettingKind::Int => v
+                .as_i64()
+                .is_some_and(|n| self.range.is_none_or(|(low, high)| (low..=high).contains(&n))),
             SettingKind::Bool => v.is_boolean(),
             SettingKind::Choice { options } => {
                 v.as_str().is_some_and(|s| options.iter().any(|o| o == s))
@@ -81,7 +96,11 @@ impl Setting {
     fn expected(&self) -> String {
         match &self.kind {
             SettingKind::Text => "text".into(),
-            SettingKind::Int => "a whole number".into(),
+            SettingKind::Int => match self.range {
+                None => "a whole number".into(),
+                Some((low, i64::MAX)) => format!("a whole number, {low} or more"),
+                Some((low, high)) => format!("a whole number from {low} to {high}"),
+            },
             SettingKind::Bool => "true or false".into(),
             SettingKind::Choice { options } => format!("one of: {}", options.join(", ")),
             SettingKind::List => "a list".into(),
@@ -175,6 +194,16 @@ mod tests {
         assert_eq!(got.unwrap(), json!({"host": "h", "password": "0123", "port": 99}));
         let e = validate(&settings(), json!({"host": "h", "password": 123})).unwrap_err();
         assert_eq!(e.message, r#"setting "password" must be text, so put it in quotes"#);
+    }
+
+    #[test]
+    fn numbers_stay_in_their_range() {
+        let int = |name| Setting::optional(name, SettingKind::Int, "");
+        let settings = [int("port").between(1, 65_535), int("rows").at_least(0)];
+        validate(&settings, json!({"port": 65_535, "rows": "0"})).unwrap();
+        let e = validate(&settings, json!({"port": "0", "rows": -1})).unwrap_err().message;
+        assert!(e.contains("\"port\" must be a whole number from 1 to 65535"), "{e}");
+        assert!(e.contains("\"rows\" must be a whole number, 0 or more"), "{e}");
     }
 
     #[test]

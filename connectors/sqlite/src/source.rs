@@ -11,7 +11,7 @@ use elver_sdk::protocol::{
 };
 use elver_sdk::reject::json_object;
 use elver_sdk::rows::{is_json, Column as Builder};
-use elver_sdk::sql::{condition, not_own, quote};
+use elver_sdk::sql::{condition, not_own, quote, Cursor};
 use elver_sdk::{
     ByStream, Cancel, Config, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source,
 };
@@ -373,32 +373,8 @@ impl Source for SqliteSource {
 
 // Cursors.
 
-/// What a column can be compared as, if it can be a cursor.
-#[derive(Clone, Copy, PartialEq)]
-enum Cursor {
-    Int,
-    Decimal,
-    Date,
-    Timestamp { utc: bool },
-    Text,
-}
-
 fn cursor_kind(column: &Column) -> Result<Cursor> {
-    Ok(match column.ty {
-        T::Int16 | T::Int32 | T::Int64 => Cursor::Int,
-        T::Decimal { .. } | T::NumericText => Cursor::Decimal,
-        T::Date => Cursor::Date,
-        T::Timestamp { utc } => Cursor::Timestamp { utc },
-        T::Text => Cursor::Text,
-        _ => {
-            let why = format!(
-                "column {:?} of type {:?} cannot be a cursor; use a number, date, timestamp or \
-                 text column",
-                column.name, column.declared
-            );
-            return Err(Error::config(why));
-        }
-    })
+    Cursor::of(&column.ty).ok_or_else(|| Cursor::refused(&column.name, &column.declared))
 }
 
 fn one(connection: &Connection, sql: &str) -> Result<Sql> {

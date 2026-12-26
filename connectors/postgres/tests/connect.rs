@@ -32,7 +32,8 @@ fn settings_that_mean_nothing_are_named() {
         (url("sslmod=require"), "\"sslmod\", which is not known"),
         (url("sslcert=/a.pem"), "sslcert and sslkey must be given together"),
         (json!({"host": "h", "sslkey": "/a.key"}), "sslcert and sslkey must be given together"),
-        (json!({"host": "h", "port": 70000}), "between 1 and 65535"),
+        (json!({"host": "h", "port": 70000}), "from 1 to 65535"),
+        (json!({"host": "h", "connect_timeout": 0}), "from 1 to 3600"),
     ] {
         let e = refused(config);
         assert_eq!(e.class, ErrorClass::Config, "{e}");

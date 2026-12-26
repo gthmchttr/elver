@@ -56,7 +56,7 @@ A real is the number SQLite stored. `DECIMAL(10,2)` accepts the real 0.1, but no
 
 Dates kept as numbers are not guessed. Say what they are with `types`:
 
-`bool`, `int16`, `int32`, `int64`, `float32`, `float64`, `decimal(p,s)`, `numeric`, `text`, `binary`, `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `json`, `unix_seconds`, `unix_millis`, `unix_micros`, `julian_day`.
+`text`, `bool`, `smallint`, `int` (32 bits), `bigint`, `real` (32 bits), `double`, `decimal(12,2)`, `numeric`, `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `json`, `binary`, and for times stored as numbers `unix_seconds`, `unix_millis`, `unix_micros`, `julian_day`.
 
 The last four are read as timestamps in UTC. A Julian day is rounded to milliseconds, which is what SQLite's own functions keep.
 

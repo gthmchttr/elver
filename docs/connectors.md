@@ -5,7 +5,7 @@ Written for AI agents, and useful to people. Read `core/sdk/src/traits.rs` first
 ## Rules
 1. **One project per system** in `connectors/<name>/`, with its own `Cargo.lock`, building one program, `elver-connector-<name>`, that is both source and sink.
 2. **Support every `Feature`.** If the system makes one impossible, declare it with `Capabilities::limit` and a reason a user would understand. Being hard, slow or unfinished is not a reason.
-3. **Describe every setting** with a type, a default where a sensible one exists, and one line of help. Mark passwords, tokens and URLs containing them `secret()`. Users can set each of them for single streams, unless it is marked `shared()`: do that only for what belongs to the connection or the whole database. Read shared settings with `config.all()` and all others with `config.each(…)`, which gives the right ones for a stream with `of(stream)`. File connectors get this from `elver-files`.
+3. **Describe every setting** with a type, a default where a sensible one exists, and one line of help. Mark passwords, tokens and URLs containing them `secret()`. Give numbers their limits with `between` or `at_least`, so that wrong ones are refused the same way everywhere. Users can set each of them for single streams, unless it is marked `shared()`: do that only for what belongs to the connection or the whole database. Read shared settings with `config.all()` and all others with `config.each(…)`, which gives the right ones for a stream with `of(stream)`. File connectors get this from `elver-files`.
 4. **Never write to stdout.** It carries the protocol. Log to stderr, without secrets or row contents.
 
 ## What is already there
@@ -13,11 +13,13 @@ Look here before writing any of it again. What two connectors need belongs in on
 
 | For | Use |
 |---|---|
-| Any connector | `LaneWriter::rows` for typed rows, `convert` for types, `reject` for bad rows and their content |
-| A SQL source | `sql::condition` for the rows of a cursor window, `sql::quote` |
-| A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks. Implement `sql::Dialect` |
+| Any connector | `LaneWriter::rows` for typed rows, `convert` for types, `ColumnType::parse` for types that users write, `reject` for bad rows and their content |
+| A database in one file | `file` for the setting `path` and `Sink::check` |
+| A SQL source | `sql::Cursor` for what can be a cursor, `sql::condition` for the rows of a window, `sql::not_own` to leave out Elver's own tables, `sql::quote` and `literal` |
+| A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks, columns that stay nullable. Implement `sql::Dialect`, with `sql::definitions` and `alteration` where its SQL differs, `sql::swap` to replace a table in `append`, and `sql::hash` for names that must not change |
 | A source of files | `elver_files::open` for finding, resuming, keys and plans, `cursor` for windows. For text also `source::Format`, which does all the rest |
-| A sink of files | `sink::Format`: folders for values, splitting, commits and recovery are done |
+| A sink of files | `sink::Format`: folders for values, splitting, commits and recovery are done. `settings::Writing` builds the sink |
+| Any connector for files | `elver_files::capabilities` with the limits all of them have |
 
 What stays in the connector: how to talk to its system, its types, and its fastest way to read and write.
 

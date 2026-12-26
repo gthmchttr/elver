@@ -18,12 +18,11 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(config: &Value) -> Result<Self> {
-        let text = |name: &str| config[name].as_str().map(String::from);
-        let threads = config["threads"].as_i64();
-        if threads.is_some_and(|t| t < 1) {
-            return Err(Error::config("threads must be at least 1"));
-        }
-        Ok(Self { path: file::path(config, &[":"])?, memory_limit: text("memory_limit"), threads })
+        Ok(Self {
+            path: file::path(config, &[":"])?,
+            memory_limit: config["memory_limit"].as_str().map(String::from),
+            threads: config["threads"].as_i64(),
+        })
     }
 
     fn config(&self, mode: AccessMode) -> Result<Config> {
