@@ -292,6 +292,7 @@ fn changes_of_the_table_are_followed_or_reported() {
          ALTER PUBLICATION $p ADD TABLE t",
         "ALTER PUBLICATION $p SET (publish = 'insert'); UPDATE t SET n = 9; \
          ALTER PUBLICATION $p SET (publish = 'insert, update, delete, truncate')",
+        "ALTER TABLE t RENAME id TO k; INSERT INTO t VALUES (50, 1, 'x')",
     ];
     let followed = [
         "ALTER TABLE t ADD COLUMN c int; INSERT INTO t VALUES (50, 1, 'x', 5)",
@@ -303,6 +304,10 @@ fn changes_of_the_table_are_followed_or_reported() {
          INSERT INTO t (id) VALUES (53)",
         "ALTER TABLE t ADD CHECK (n > -5); CREATE INDEX ON t (v); UPDATE t SET n = n + 1",
         "VACUUM FULL t; ",
+        // Types that only became longer hold the same values.
+        "ALTER TABLE t ADD c varchar(5); UPDATE t SET c = 'x'; ALTER TABLE t ALTER c TYPE varchar(9)",
+        "ALTER TABLE t ADD c numeric(5, 2); UPDATE t SET c = 1.5; \
+         ALTER TABLE t ALTER c TYPE numeric(9, 2)",
         "ALTER TABLE t RENAME TO u; ALTER TABLE u RENAME TO t; DELETE FROM t WHERE id = 2",
         "ALTER TABLE t REPLICA IDENTITY FULL; UPDATE t SET n = 5 WHERE id = 3; \
          UPDATE t SET id = 90 WHERE id = 4",
@@ -474,6 +479,18 @@ fn tables_that_cannot_be_followed_are_refused_before_anything_is_made() {
          CREATE TABLE full_no_key (id int); ALTER TABLE full_no_key REPLICA IDENTITY FULL; \
          CREATE TABLE g (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2) STORED); \
          INSERT INTO g VALUES (1, 1); CREATE TABLE ok (id int PRIMARY KEY); \
+         CREATE FOREIGN DATA WRAPPER away; CREATE SERVER away FOREIGN DATA WRAPPER away; \
+         CREATE FOREIGN TABLE far (id int NOT NULL) SERVER away; \
+         CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child () INHERITS (parent); \
+         CREATE TABLE halves (id int NOT NULL, n int NOT NULL) PARTITION BY RANGE (id); \
+         CREATE TABLE half PARTITION OF halves FOR VALUES FROM (0) TO (9); \
+         CREATE UNIQUE INDEX by_id ON halves (id); CREATE UNIQUE INDEX by_n ON half (n); \
+         ALTER TABLE halves REPLICA IDENTITY USING INDEX by_id; \
+         ALTER TABLE half REPLICA IDENTITY USING INDEX by_n; \
+         CREATE TABLE mixed (id int NOT NULL) PARTITION BY RANGE (id); \
+         CREATE FOREIGN TABLE mixed_far PARTITION OF mixed FOR VALUES FROM (0) TO (9) SERVER away; \
+         CREATE TABLE parts (id int PRIMARY KEY) PARTITION BY RANGE (id); \
+         CREATE PUBLICATION rooted FOR TABLE parts WITH (publish_via_partition_root); \
          CREATE PUBLICATION partial FOR TABLE ok WITH (publish = 'insert'); \
          CREATE PUBLICATION filtered FOR TABLE ok WHERE (id > 5); \
          CREATE PUBLICATION other FOR TABLE none; CREATE PUBLICATION everything FOR ALL TABLES",
@@ -486,6 +503,10 @@ fn tables_that_cannot_be_followed_are_refused_before_anything_is_made() {
         ("late", "add a primary key"),
         ("full_no_key", "add a primary key"),
         ("missing", "no table"),
+        ("far", "live in another system"),
+        ("mixed", "add a primary key"),
+        ("parent", "add a primary key"),
+        ("halves", "the replica identity of public.half differs"),
     ] {
         let e = Follower::new(&db, table).read(None).unwrap_err();
         assert_eq!(e.class, ErrorClass::Config, "{e}");
@@ -503,7 +524,11 @@ fn tables_that_cannot_be_followed_are_refused_before_anything_is_made() {
         assert_eq!(e.class, ErrorClass::Config, "{e}");
         assert!(e.message.contains(words), "{publication}: {e}");
     }
-    assert_eq!(db.value("SELECT count(*)::text FROM pg_publication").unwrap(), "4");
+    let mut config = db.settings();
+    config["publication"] = json!("rooted");
+    let e = Follower::with(config, "parts").read(None).unwrap_err();
+    assert!(e.message.contains("publish_via_partition_root = false"), "{e}");
+    assert_eq!(db.value("SELECT count(*)::text FROM pg_publication").unwrap(), "5");
     assert!(slots(&db).is_empty());
     let mut config = db.settings();
     config["publication"] = json!("everything");
@@ -823,4 +848,74 @@ fn rejected_changes_are_kept_with_the_new_row() {
     assert_eq!(kept[0].source.as_deref(), Some("public.t"));
     let raw = r#"{"id":1,"d":"infinity","ok":true,"s":"new"}"#;
     assert_eq!(kept[0].raw.as_deref(), Some(raw));
+}
+
+/// The log has only a mark in place of a large value that an update did not touch.
+#[test]
+fn a_rejected_change_is_kept_with_its_large_values() {
+    let db = Database::new();
+    db.run(
+        "CREATE TABLE t (id int PRIMARY KEY, d date, s text); \
+         ALTER TABLE t ALTER s SET STORAGE EXTERNAL; \
+         INSERT INTO t SELECT i, NULL, repeat('x', 9000) FROM generate_series(1, 2) i",
+    );
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    db.run("UPDATE t SET d = 'infinity' WHERE id = 1; UPDATE t SET d = '2024-02-29' WHERE id = 2");
+    let source = connector(Role::Source, &copy.config);
+    let mode = ReadMode::Resume { position: copy.position.clone(), max_rows: None };
+    open(&source, &["t"], None, mode).unwrap();
+    let spec = ReadSpec { max_rejected: 9, keep_rejected: true, ..spec(1) };
+    let plan = plan(&source, 0, spec).unwrap();
+    let (rows, rejected) = read(&source, 0, &plan).unwrap();
+    assert_eq!((rows.len(), rejected.count), (1, 1));
+    let large = "x".repeat(9000);
+    assert_eq!(rows[0][..3], [Cell::Int(2), Cell::Int(19782), Cell::text(&large)]);
+    let kept = kept(&source, Lanes::new().path()).unwrap();
+    assert_eq!(kept[0].column.as_deref(), Some("d"));
+    let raw: Value = serde_json::from_str(kept[0].raw.as_deref().unwrap()).unwrap();
+    assert_eq!(raw, json!({"id": 1, "d": "infinity", "s": large}));
+}
+
+/// What a pipeline file may ask for, but changes cannot give.
+#[test]
+fn changes_need_their_key_and_have_no_window() {
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY, n int); INSERT INTO t VALUES (1, 1)");
+    let source = connector(Role::Source, &db.settings());
+    open(&source, &["t"], None, ReadMode::Resume { position: None, max_rows: None }).unwrap();
+    let window = Window { cursor: "n".into(), lower: None, upper: None, include_nulls: true };
+    for (spec, words) in [
+        (ReadSpec { window: Some(window), ..spec(1) }, "window of a cursor"),
+        (ReadSpec { columns: Some(vec!["n".into()]), ..spec(1) }, "key column \"id\" is needed"),
+    ] {
+        let e = plan(&source, 0, spec).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{e}");
+        assert!(e.message.contains(words), "{e}");
+    }
+}
+
+/// A position belongs to one server and one connector. Anything else would skip changes.
+#[test]
+fn positions_of_others_are_lost() {
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1)");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    let mine = copy.position.clone().unwrap();
+    let with = |name: &str, value: Value| {
+        assert!(mine.get(name).is_some(), "{mine}");
+        let mut other = mine.clone();
+        other[name] = value;
+        other
+    };
+    for (position, words) in [
+        (json!({"files": ["a.csv"]}), "not written by this connector"),
+        (with("system", json!("1")), "another Postgres server"),
+    ] {
+        copy.position = Some(position);
+        let e = copy.read(None).unwrap_err();
+        assert_eq!(e.class, ErrorClass::PositionLost, "{e}");
+        assert!(e.message.contains(words), "{e}");
+    }
 }
