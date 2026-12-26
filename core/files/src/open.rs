@@ -286,4 +286,22 @@ mod tests {
             assert!(e.message.contains("there is no stream \"t\"; there are u"), "{e}");
         }
     }
+
+    #[test]
+    fn paths_that_cannot_work_are_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = |path: &Path| look(path, ReadMode::Table, || ()).unwrap_err();
+        let e = refused(&dir.path().join("[a-.csv"));
+        assert_eq!(e.class, ErrorClass::Config);
+        assert!(e.message.contains("path is not a valid pattern"), "{e}");
+
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"\xff.csv");
+        // Some file systems have no such names.
+        if fs::write(dir.path().join(name), "a\n1\n").is_ok() {
+            let e = refused(dir.path());
+            assert_eq!(e.class, ErrorClass::Config);
+            assert!(e.message.contains("the file name is not valid UTF-8"), "{e}");
+        }
+    }
 }
