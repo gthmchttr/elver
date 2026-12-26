@@ -16,7 +16,7 @@ Look here before writing any of it again. What two connectors need belongs in on
 |---|---|
 | Any connector | `LaneWriter::rows` for typed rows, `convert` for types, `ColumnType::parse` for types that users write, `reject` for bad rows and their content |
 | A database in one file | `file` for the setting `path` and `Sink::check` |
-| A SQL source | `sql::Cursor` for what can be a cursor, `sql::condition` for the rows of a window, `sql::not_own` to leave out Elver's own tables, `sql::quote` and `literal` |
+| A SQL source | `sql::Where` for the setting `where`, `sql::Cursor` for what can be a cursor, `sql::condition` for the rows of a window, `sql::not_own` to leave out Elver's own tables, `sql::quote` and `literal` |
 | A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks, columns that stay nullable. Implement `sql::Dialect`, with `sql::definitions` and `alteration` where its SQL differs, `sql::swap` to replace a table in `append`, and `sql::hash` for names that must not change |
 | A source of files | `elver_files::open` for finding, resuming, keys and plans, `cursor` for windows. For text also `source::Format`, which does all the rest |
 | A sink of files | `sink::Format`: folders for values, splitting, commits and recovery are done. `settings::Writing` builds the sink |
@@ -28,6 +28,7 @@ What stays in the connector: how to talk to its system, its types, and its faste
 - `open` fixes one consistent view of all requested streams. Every partition reads from it.
 - Partitions are disjoint, cover everything requested, and are safe to read at the same time.
 - Return `Ok` from `read` only if every row was sent or rejected. Never skip a row silently. Say where a rejected row is, and add its content if `keeps_rejected()`; messages never contain values.
+- A SQL source has the setting `where`: add `Where::setting()`, read it with `config.each(Where::read)`, and put `Where::and` into every statement about the rows: partitions, their ranges and the bounds of the cursor. Call `Where::check` in `open`, before any other use, and in `discover`, which returns `Where::told`; an estimate of all rows is then wrong. Checking must run nothing: see whether the library executes a statement when it prepares several. If reading changes cannot respect it, set `no_resume` and refuse it in `open`.
 - For changes: complete rows only, one sequence per stream, higher means later. A changed key is a delete plus an upsert.
 - If a position is no longer available, fail with `PositionLost`. Never continue from the nearest one.
 - `acknowledge` may be repeated or late, and may carry an older position.
