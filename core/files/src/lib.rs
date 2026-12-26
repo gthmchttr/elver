@@ -10,6 +10,9 @@
 //! - [`text`]: writing formats made of rows.
 //! - [`sink`]: loads that become visible in one step, and survive a crash at any moment.
 //! - [`value`]: every type from text and to text, exactly.
+//!
+//! [`capabilities`], [`Find::each`](settings::Find::each) and [`Writing`](settings::Writing) with its
+//! `sink` and `errors` are what a [`Connector`](elver_sdk::Connector) returns.
 
 pub mod cursor;
 pub mod input;
@@ -23,3 +26,16 @@ pub mod text;
 mod tree;
 pub mod value;
 pub mod write;
+
+use elver_sdk::protocol::{Capabilities, Feature, Setting};
+
+/// What every connector for files can do, and why not the rest.
+pub fn capabilities(source_settings: Vec<Setting>, sink_settings: Vec<Setting>) -> Capabilities {
+    Capabilities { source_settings, sink_settings, ..Capabilities::default() }
+        .limit(Feature::Merge, "files have no keys, so a row cannot be found and changed")
+        .limit(Feature::Deletes, "files have no keys, so a row cannot be found and removed")
+        .limit(
+            Feature::CommitTogether,
+            "every stream has its own files, and a file system changes one name at a time",
+        )
+}

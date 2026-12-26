@@ -106,6 +106,47 @@ pub enum SchemaChange {
 }
 
 impl ColumnType {
+    /// The type a user means by `name`, in any setting of any connector.
+    pub fn parse(name: &str) -> Result<Self> {
+        use ColumnType::*;
+        let lower = name.trim().to_ascii_lowercase();
+        if let Some(args) = lower.strip_prefix("decimal(").and_then(|a| a.strip_suffix(')')) {
+            let (p, s) = args.split_once(',').unwrap_or((args, "0"));
+            return match (p.trim().parse(), s.trim().parse()) {
+                (Ok(precision @ 1..=38), Ok(scale @ -38..=38)) if scale <= precision as i8 => {
+                    Ok(Decimal { precision, scale })
+                }
+                _ => Err(Error::config(
+                    "write decimal(12,2): up to 38 digits, 2 of them after the point",
+                )),
+            };
+        }
+        Ok(match lower.as_str() {
+            "bool" | "boolean" => Bool,
+            "int16" | "smallint" => Int16,
+            "int32" | "int" | "integer" => Int32,
+            "int64" | "bigint" => Int64,
+            "float32" | "real" => Float32,
+            "float64" | "double" | "float" => Float64,
+            "numeric" | "decimal" => NumericText,
+            "text" | "string" | "varchar" => Text,
+            "binary" => Binary,
+            "date" => Date,
+            "time" => Time,
+            "timestamp" => Timestamp { utc: false },
+            "timestamptz" => Timestamp { utc: true },
+            "uuid" => Uuid,
+            "json" => Json,
+            _ => {
+                return Err(Error::config(
+                    "the types are text, bool, smallint, int, bigint, real, double, \
+                     decimal(12,2), numeric, date, time, timestamp, timestamptz, uuid, json and \
+                     binary",
+                ))
+            }
+        })
+    }
+
     /// Can every value of `other` be stored as `self` exactly?
     pub fn holds(&self, other: &Self) -> bool {
         use ColumnType::*;
@@ -185,6 +226,24 @@ mod tests {
         assert!(d(12, 4).holds(&d(10, 2)));
         assert!(!d(10, 4).holds(&d(10, 2)), "loses two whole digits");
         assert!(!d(12, 1).holds(&d(10, 2)), "loses a decimal place");
+    }
+
+    #[test]
+    fn types_have_the_names_people_know() {
+        let ty = |name| ColumnType::parse(name).unwrap();
+        for (names, expected) in [
+            (["bigint", " INT64 "], Int64),
+            (["varchar", "text"], Text),
+            (["Decimal( 12 , 2 )", "decimal(12,2)"], Decimal { precision: 12, scale: 2 }),
+            (["decimal(5)", "decimal(5,0)"], Decimal { precision: 5, scale: 0 }),
+            (["decimal(5,-2)", "decimal(5, -2)"], Decimal { precision: 5, scale: -2 }),
+            (["numeric", "decimal"], NumericText),
+        ] {
+            assert_eq!(names.map(ty), [expected.clone(), expected]);
+        }
+        for wrong in ["decimal(39,2)", "decimal(2,3)", "decimal(4)x", "number", ""] {
+            assert_eq!(ColumnType::parse(wrong).unwrap_err().class, ErrorClass::Config, "{wrong}");
+        }
     }
 
     #[test]

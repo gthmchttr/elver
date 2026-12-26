@@ -6,8 +6,8 @@ mod nested;
 mod sink;
 mod source;
 
-use elver_files::settings::{Find, Place};
-use elver_sdk::protocol::{Capabilities, Feature};
+use elver_files::settings::{Find, Place, Writing};
+use elver_sdk::protocol::Capabilities;
 use elver_sdk::{serve, Config, Connector, Error, Result, Sink, Source};
 use parquet::errors::ParquetError;
 use std::process::ExitCode;
@@ -26,27 +26,16 @@ impl Connector for Parquet {
         env!("CARGO_PKG_VERSION")
     }
     fn capabilities(&self) -> Capabilities {
-        let caps = Capabilities {
-            source_settings: config::source_settings(),
-            sink_settings: config::sink_settings(),
-            ..Capabilities::default()
-        };
-        caps.limit(Feature::Merge, "files have no keys, so a row cannot be found and changed")
-            .limit(Feature::Deletes, "files have no keys, so a row cannot be found and removed")
-            .limit(
-                Feature::CommitTogether,
-                "every stream has its own files, and a file system changes one name at a time",
-            )
+        elver_files::capabilities(config::source_settings(), config::sink_settings())
     }
     fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
         Ok(Box::new(source::Parquet(Find::each(config, config::nanoseconds)?)))
     }
     fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
-        Ok(Box::new(elver_files::sink::Files(config.each(config::sink)?)))
+        Writing::sink(config, config::sink)
     }
     fn errors(&self, config: &Config) -> Result<Box<dyn Sink>> {
-        let writes = config.each(|c| Ok(config::sink(c)?.for_errors()))?;
-        Ok(Box::new(elver_files::sink::Files(writes)))
+        Writing::errors(config, config::sink)
     }
     fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
         self.source(&Place::saved(config, &config::ENDINGS)?)

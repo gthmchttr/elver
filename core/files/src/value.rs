@@ -5,50 +5,10 @@ use elver_sdk::arrow::compute::take;
 use elver_sdk::arrow::datatypes::DataType;
 use elver_sdk::protocol::ColumnType;
 use elver_sdk::rows::Column;
-use elver_sdk::{Error, Result};
+use elver_sdk::Result;
 use std::cmp::Ordering;
 
 pub const DAY: i64 = 86_400_000_000;
-
-/// Type names people know from SQL.
-pub fn parse_type(name: &str) -> Result<ColumnType> {
-    use ColumnType::*;
-    let lower = name.trim().to_ascii_lowercase();
-    if let Some(args) = lower.strip_prefix("decimal(").and_then(|a| a.strip_suffix(')')) {
-        let (p, s) = args.split_once(',').unwrap_or((args, "0"));
-        if let (Ok(precision @ 1..=38), Ok(scale @ 0..=38)) = (p.trim().parse(), s.trim().parse()) {
-            if scale <= precision as i8 {
-                return Ok(Decimal { precision, scale });
-            }
-        }
-        return Err(Error::config(
-            "write decimal(12,2): up to 38 digits, 2 of them after the point",
-        ));
-    }
-    Ok(match lower.as_str() {
-        "bool" | "boolean" => Bool,
-        "int16" | "smallint" => Int16,
-        "int32" | "int" | "integer" => Int32,
-        "int64" | "bigint" => Int64,
-        "float32" | "real" => Float32,
-        "float64" | "double" | "float" => Float64,
-        "numeric" | "decimal" => NumericText,
-        "text" | "string" | "varchar" => Text,
-        "binary" => Binary,
-        "date" => Date,
-        "time" => Time,
-        "timestamp" => Timestamp { utc: false },
-        "timestamptz" => Timestamp { utc: true },
-        "uuid" => Uuid,
-        "json" => Json,
-        _ => {
-            return Err(Error::config(
-                "the types are text, bool, smallint, int, bigint, real, double, decimal(12,2), \
-                 numeric, date, time, timestamp, timestamptz, uuid, json and binary",
-            ))
-        }
-    })
-}
 
 /// Why a field was refused. Never contains the value.
 pub type Bad = &'static str;

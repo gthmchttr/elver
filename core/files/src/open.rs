@@ -119,11 +119,9 @@ impl<F: Looked> Stream<F> {
         let partitions = (0..).zip(descriptors);
         let partitions = partitions.map(|(index, descriptor)| Partition { index, descriptor });
         let fields: Vec<_> = columns.iter().map(|c| self.schema.fields[*c].clone()).collect();
-        // A key only identifies rows if all of it is there.
-        let whole = self.key.iter().all(|k| fields.iter().any(|f| f.name == *k));
         StreamPlan {
             partitions: partitions.collect(),
-            key: if whole { self.key.clone() } else { vec![] },
+            key: self.key.clone(),
             schema: Schema { fields },
             changes: false,
         }

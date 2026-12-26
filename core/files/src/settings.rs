@@ -1,9 +1,9 @@
 //! The settings all file connectors share, checked and in the form they are used in.
 
 use crate::layout::{self, By, Template};
-use crate::value::parse_type;
+use crate::sink::{Files, Format};
 use elver_sdk::protocol::{ColumnType, Setting, SettingKind, StreamId};
-use elver_sdk::{ByStream, Config, Error, Result};
+use elver_sdk::{ByStream, Config, Error, Result, Sink};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
@@ -177,7 +177,7 @@ pub fn names(value: &Value) -> Option<Vec<String>> {
 fn types(value: &Value) -> Result<PerStream<ColumnType>> {
     let shape = || Error::config("types must look like {price: \"decimal(12,2)\"}");
     let ty = |column: &str, name: &Value| {
-        let ty = parse_type(name.as_str().ok_or_else(shape)?);
+        let ty = ColumnType::parse(name.as_str().ok_or_else(shape)?);
         ty.map(|t| (column.to_string(), t)).map_err(|e| e.context(format!("type of {column:?}")))
     };
     let mut out = PerStream::default();
@@ -262,10 +262,18 @@ fn size(value: &Value) -> Result<u64> {
     n.filter(|n| *n > 0).ok_or_else(wrong)
 }
 
-impl<F> Writing<F> {
-    /// For bad rows.
-    pub fn for_errors(self) -> Self {
-        Self { place: self.place.for_errors(), ..self }
+impl<F: Format> Writing<F> {
+    /// The sink of a connector. `read` takes the settings of one stream.
+    pub fn sink(config: &Config, read: impl Fn(&Value) -> Result<Self>) -> Result<Box<dyn Sink>> {
+        Ok(Box::new(Files(config.each(read)?)))
+    }
+
+    /// The same for bad rows.
+    pub fn errors(config: &Config, read: impl Fn(&Value) -> Result<Self>) -> Result<Box<dyn Sink>> {
+        Self::sink(config, |config| {
+            let Self { place, format } = read(config)?;
+            Ok(Self { place: place.for_errors(), format })
+        })
     }
 }
 
@@ -365,7 +373,7 @@ impl Place {
 
     /// For bad rows. A path that is just one file belongs to the data, so they go into a file of
     /// their own beside it. They do not have the columns the data is divided by.
-    pub fn for_errors(mut self) -> Self {
+    fn for_errors(mut self) -> Self {
         self.partition_by.clear();
         if self.one_file && !self.path.has_names() {
             self.path = self.path.beside();
