@@ -246,6 +246,12 @@ pub struct Capabilities {
     /// `None` means no limit.
     pub max_readers: Option<u32>,
     pub max_writers: Option<u32>,
+    /// The namespace that is meant where none is given, as `public` in Postgres.
+    #[serde(default)]
+    pub default_namespace: Option<String>,
+    /// As a sink it has no namespaces, so they become a part of the name.
+    #[serde(default)]
+    pub flat: bool,
     pub limits: Vec<Limit>,
 }
 
@@ -308,13 +314,16 @@ pub struct StreamSettings {
 
 impl StreamId {
     /// Which of `patterns` says most about this stream: its full name, its name in any namespace,
-    /// everything in its namespace, or everything.
+    /// everything in its namespace, or everything. Without namespaces, `sales_*` is all of `sales`.
     pub fn best<'a>(patterns: impl Iterator<Item = &'a Self>, stream: &Self) -> Option<usize> {
         let rank = |p: &Self| match (&p.namespace, &*p.name) {
             _ if p == stream => Some(0),
             (None, "*") => Some(3),
             (None, name) if name == stream.name => Some(1),
             (Some(_), "*") if p.namespace == stream.namespace => Some(2),
+            (None, name) if name.strip_suffix('*').is_some_and(|n| stream.name.starts_with(n)) => {
+                Some(2)
+            }
             _ => None,
         };
         let ranked = patterns.enumerate().filter_map(|(i, p)| Some((rank(p)?, i)));

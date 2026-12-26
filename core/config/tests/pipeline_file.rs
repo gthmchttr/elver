@@ -44,6 +44,7 @@ fn plain(source: &str) -> Stream {
     Stream {
         source: id(source),
         target: id(source),
+        renamed: false,
         read: None,
         write: None,
         key: None,

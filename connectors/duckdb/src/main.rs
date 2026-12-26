@@ -41,6 +41,7 @@ impl Connector for DuckDb {
         let capabilities = Capabilities {
             source_settings: settings(),
             sink_settings: settings(),
+            default_namespace: Some("main".into()),
             ..Capabilities::default()
         };
         capabilities.limit(

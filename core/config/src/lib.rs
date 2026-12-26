@@ -7,7 +7,7 @@ mod error;
 mod parse;
 mod yaml;
 
-use elver_protocol::{Request, Role, StreamId, StreamSettings, WriteMode};
+use elver_protocol::{Capabilities, Request, Role, StreamId, StreamSettings, WriteMode};
 use serde_json::Value;
 
 pub use error::{Error, Problem};
@@ -41,8 +41,10 @@ impl std::fmt::Debug for Endpoint {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stream {
     pub source: StreamId,
-    /// Same as `source` unless the user renamed it.
+    /// Same as `source` unless `renamed`. What it is called in the destination, [`Names`] knows.
     pub target: StreamId,
+    /// The user wrote the target.
+    pub renamed: bool,
     pub read: Option<Read>,
     pub write: Option<WriteMode>,
     /// Overrides the key the source reports.
@@ -79,12 +81,13 @@ impl Pipeline {
     }
 
     /// Tells the connector for this role all of its settings.
-    pub fn configure(&self, role: Role) -> Request {
-        let targets = self.streams.iter().map(|s| (s.target.clone(), &s.own.to));
-        let errors = self.streams.iter().filter_map(|s| {
+    pub fn configure(&self, role: Role, names: &Names) -> Request {
+        let streams: Vec<_> = self.streams.iter().map(|s| names.settle(s)).collect();
+        let targets = streams.iter().map(|s| (s.target.clone(), &s.own.to));
+        let errors = streams.iter().filter_map(|s| {
             let mut stream = s.errors_target()?;
-            if s.target.name == "*" {
-                stream.name = "*".into();
+            if s.source.name == "*" {
+                stream.name.clone_from(&s.target.name);
             }
             Some((stream, &s.own.to))
         });
@@ -111,6 +114,49 @@ impl Pipeline {
     pub fn all_settings(&self) -> impl Iterator<Item = &Value> {
         let own = self.streams.iter().flat_map(|s| [&s.own.from, &s.own.to]);
         [&self.source.settings, &self.sink.settings].into_iter().chain(own)
+    }
+}
+
+/// What streams are called in the destination if the user did not say.
+///
+/// The default namespace of the source becomes that of the destination: `public.orders` of Postgres
+/// is `main.orders` in DuckDB. A destination without namespaces gets `orders`, and `sales_orders` for
+/// `sales.orders`. One that knows no default, such as a folder, keeps every name.
+#[derive(Debug, Clone, Default)]
+pub struct Names {
+    source: Option<String>,
+    sink: Option<String>,
+    flat: bool,
+}
+
+impl Names {
+    pub fn new(source: &Capabilities, sink: &Capabilities) -> Self {
+        Self {
+            source: source.default_namespace.clone(),
+            sink: sink.default_namespace.clone(),
+            flat: sink.flat,
+        }
+    }
+
+    pub fn target(&self, source: &StreamId) -> StreamId {
+        let StreamId { namespace: Some(namespace), name } = source else { return source.clone() };
+        let default = self.source.as_ref() == Some(namespace);
+        let (namespace, name) = match (&self.sink, self.flat) {
+            (_, true) if default => (None, name.clone()),
+            (_, true) => (None, format!("{namespace}_{name}")),
+            (Some(sink), _) if default => (Some(sink.clone()), name.clone()),
+            _ => return source.clone(),
+        };
+        StreamId { namespace, name }
+    }
+
+    /// The stream with the target it gets.
+    pub fn settle(&self, stream: &Stream) -> Stream {
+        let mut stream = stream.clone();
+        if !stream.renamed {
+            stream.target = self.target(&stream.target);
+        }
+        stream
     }
 }
 
@@ -187,4 +233,33 @@ pub enum Profile {
     Small,
     /// Several commits; a failure continues after the last one.
     Large,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn settings_reach_a_stream_under_the_name_it_gets() {
+        let text = "from: postgres\nto: sqlite\nsettings: { errors: true }\nstreams:\n\
+                    - all: { to: { x: 1 } }\n- billing.*: { to: { x: 2 } }\n\
+                    - public.orders: { to: { x: 3 } }\n- billing.paid: { as: paid, to: { x: 4 } }\n";
+        let pipeline = Pipeline::parse(text, "p", |_| None).unwrap();
+        let names = Names { source: Some("public".into()), sink: None, flat: true };
+        let id = |name: &str| StreamId { namespace: None, name: name.into() };
+        let found = |role, name: &str| {
+            let Request::Configure { streams, .. } = pipeline.configure(role, &names) else {
+                panic!("another request")
+            };
+            let best = StreamId::best(streams.iter().map(|s| &s.stream), &id(name)).unwrap();
+            streams[best].settings.clone()
+        };
+        for (name, x) in [("users", 1), ("billing_open", 2), ("orders", 3), ("paid", 4)] {
+            assert_eq!(found(Role::Sink, name), json!({ "x": x }), "{name}");
+            let errors = pipeline.streams[0].errors.clone().unwrap().name;
+            let errors = errors.replace(STREAM_NAME, name);
+            assert_eq!(found(Role::Errors, &errors), json!({ "x": x }), "{errors}");
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! Finds connector programs, and talks to one directly where the runner has no use for that.
 
 use crate::ui::{clean, Ui};
-use elver_config::Pipeline;
+use elver_config::{Names, Pipeline};
 use elver_protocol::*;
 use elver_runner::{Cancel, Changed, Failure, Patience};
 use std::io::{BufRead, BufReader};
@@ -269,7 +269,7 @@ impl Connector {
     ) -> Result<Self> {
         let side = if role == Role::Source { "source" } else { "destination" };
         let connector = Self::start(connectors, side, &pipeline.end(role).connector, cancel)?;
-        connector.call(pipeline.configure(role))?;
+        connector.call(pipeline.configure(role, &Names::default()))?;
         Ok(connector)
     }
 

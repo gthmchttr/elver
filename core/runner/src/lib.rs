@@ -19,7 +19,7 @@ pub use plan::{Choice, Plan, StreamPlan, Unit, ALL};
 pub use process::{Cancel, Connector, Patience};
 pub use store::{CommitRecord, RunRecord, Store, StreamRecord};
 
-use elver_config::{Pipeline, Read};
+use elver_config::{Names, Pipeline, Read};
 use elver_protocol::*;
 use load::{Run, Tally};
 use plan::{choice, label};
@@ -276,15 +276,26 @@ impl Runner {
         cancel: &Cancel,
     ) -> Result<(Plan, Pair), Vec<Failure>> {
         let patience = Patience::UntilCancelled(cancel.clone());
-        let start = |role| {
-            let connector = Connector::configured(self, role, pipeline, &patience)?;
+        let ready = |connector: Connector, role, names: &Names| {
+            connector.call(pipeline.configure(role, names), &patience)?;
             connector.call(Request::Check, &patience)?;
             Ok(connector)
         };
+        // The names in the destination depend on both.
+        let (tell, told) = std::sync::mpsc::channel::<Capabilities>();
         // Side by side, so problems of both are known at once and nobody waits twice.
         let (source, sink) = std::thread::scope(|s| {
-            let source = s.spawn(|| start(Role::Source));
-            let sink = start(Role::Sink);
+            let source = s.spawn(|| {
+                // Dropped if it does not start.
+                let tell = tell;
+                let source = Connector::of(self, Role::Source, pipeline, &patience)?;
+                let _ = tell.send(source.capabilities().clone());
+                ready(source, Role::Source, &Names::default())
+            });
+            let sink = Connector::of(self, Role::Sink, pipeline, &patience).and_then(|sink| {
+                let names = told.recv().map(|source| Names::new(&source, sink.capabilities()));
+                ready(sink, Role::Sink, &names.unwrap_or_default())
+            });
             (source.join().expect("does not panic"), sink)
         });
         let pair = match (source, sink) {
