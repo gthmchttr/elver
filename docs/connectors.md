@@ -66,4 +66,4 @@ fn conformance() {
 - The suite tests what all systems share. Add your own tests for what only yours has: its types, its odd file formats, its locks.
 
 ## Done means
-Every feature not declared as a limit passes the conformance suite, including crashes at every step, and CI is green.
+Every feature not declared as a limit passes the conformance suite, including crashes at every step, the tests run at least 90% of the connector's lines (`python3 tools/coverage.py`), and CI is green.

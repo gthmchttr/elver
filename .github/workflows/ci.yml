@@ -60,13 +60,71 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with: { manifest-path: core/Cargo.toml }
 
+  # Which projects to measure: core and every connector, whatever changed, as they count together.
+  coverage-plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults: { run: { working-directory: . } }
+    outputs:
+      jobs: ${{ steps.jobs.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: jobs
+        run: echo "jobs=$(python3 tools/coverage.py jobs)" >> "$GITHUB_OUTPUT"
+
+  measure:
+    needs: coverage-plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.coverage-plan.outputs.jobs) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults: { run: { working-directory: . } }
+    env:
+      PROJECT: ${{ matrix.project }}
+      VERSION: ${{ matrix.version }}
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.project == 'core' && 'core' || format('connectors/{0}', matrix.project) }}
+      - run: tools/get-cargo-llvm-cov.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Start the server its tests need
+        if: matrix.version != ''
+        run: python3 tools/service.py start "$PROJECT" "$VERSION"
+      - run: python3 tools/coverage.py measure "$PROJECT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.project }}
+          path: target/coverage/${{ matrix.project }}.lcov
+          if-no-files-found: error
+          retention-days: 7
+
+  # At least 90% of the lines of core and of each connector. It fails too if one was not measured.
+  coverage:
+    needs: measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults: { run: { working-directory: . } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: coverage-*, path: target/coverage, merge-multiple: true }
+      - run: python3 tools/coverage.py report
+
   # The one check branch protection needs to require.
   ci-ok:
     if: always()
-    needs: [lint, test, dependencies]
+    needs: [lint, test, dependencies, coverage-plan, measure, coverage]
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: . } }
     steps:
       # Asks for success rather than looking for failure: a job that never got a machine is neither.
-      - run: jq -en 'env.RESULTS | fromjson | length == 3 and all(. == "success")'
+      - run: jq -en 'env.RESULTS | fromjson | length == 6 and all(. == "success")'
         env: { RESULTS: "${{ toJSON(needs.*.result) }}" }

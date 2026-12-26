@@ -50,6 +50,21 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 cd core && cargo test
 ```
 
+### Test coverage
+
+CI fails if the tests run less than 90% of the lines of `core` or of any connector. To measure it yourself:
+
+```sh
+rustup component add llvm-tools
+tools/get-cargo-llvm-cov.sh ~/.cargo/bin
+python3 tools/coverage.py                          # everything; needs ELVER_TEST_POSTGRES, see connectors/index.toml
+python3 tools/coverage.py measure csv              # or only what you changed
+python3 tools/coverage.py report
+python3 tools/coverage.py missing core/files/src/sink.rs   # the lines no test ran
+```
+
+Code in the programs that tests start counts, tests themselves do not, and `core` counts what the tests of the connectors run too. Test what a user or a caller relies on, and leave a line uncovered rather than write a test that checks nothing.
+
 ## Licence
 
 Either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you prefer. Contributions are accepted under the same terms.
