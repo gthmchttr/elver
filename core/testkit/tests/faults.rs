@@ -172,3 +172,49 @@ fn cancel_frees_a_hung_source_and_its_waiting_sink() {
     });
     assert_eq!(contents(dir.path()), (0, 0));
 }
+
+/// A program that answers its first request with this line, whatever it was.
+fn program(answer: &str) -> Command {
+    let mut command = Command::new("sh");
+    command.args(["-c", "read request; echo \"$0\"; read more", answer]);
+    command
+}
+
+/// Not everything that can be started is a connector.
+#[test]
+fn programs_that_are_no_connectors_are_refused_at_once() {
+    let hello = |major: u32| {
+        let version = Version { major, minor: 0 };
+        let info = json!({
+            "name": "x", "version": "1", "protocol": version, "capabilities": Capabilities::default(),
+        });
+        let mut info: ConnectorInfo = serde_json::from_value(info).unwrap();
+        info.protocol = version;
+        let result = Ok(Response::Hello(info));
+        serde_json::to_string(&ResponseEnvelope { id: 1, result }).unwrap()
+    };
+    let other = serde_json::to_string(&ResponseEnvelope { id: 1, result: Ok(Response::Ok) });
+    for (command, class, words) in [
+        (Command::new("/nowhere/elver-connector-x"), ErrorClass::Config, "cannot start /nowhere"),
+        (Command::new("true"), ErrorClass::Disconnected, "exited"),
+        (
+            program("Usage: sh [-c]"),
+            ErrorClass::Disconnected,
+            "non-protocol output to stdout: Usage",
+        ),
+        (program(&hello(999)), ErrorClass::Config, "speaks an incompatible protocol"),
+        (program(&other.unwrap()), ErrorClass::Fatal, "unexpected hello reply"),
+    ] {
+        let Err(e) = Client::spawn(command, LIMIT) else { panic!("{words}: accepted") };
+        assert_eq!(e.class, class, "{e}");
+        assert!(e.message.contains(words), "{e}");
+    }
+}
+
+#[test]
+fn a_connector_that_is_asked_to_exit_does() {
+    let client = source(None);
+    let process = client.process();
+    client.shutdown(LIMIT);
+    assert_eq!(process.lock().unwrap().try_wait().unwrap().unwrap().code(), Some(0));
+}

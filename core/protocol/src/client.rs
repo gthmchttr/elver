@@ -63,8 +63,10 @@ impl Client {
         let for_reader = pending.clone();
         std::thread::spawn(move || {
             let why = read_replies(BufReader::new(stdout), &for_reader);
-            // Replacing the map drops every waiting sender, which wakes its caller.
-            *for_reader.lock().unwrap() = Err(why);
+            let waiting = std::mem::replace(&mut *for_reader.lock().unwrap(), Err(why.clone()));
+            for caller in waiting.into_iter().flat_map(HashMap::into_values) {
+                let _ = caller.send(Err(why.clone()));
+            }
         });
 
         Ok(Self {
