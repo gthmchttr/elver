@@ -141,7 +141,9 @@ fn the_ledger_conforms() {
     let report = judge(None);
     report.assert();
     let skipped = report.checks.iter().filter(|c| c.outcome != conformance::Outcome::Passed);
-    assert_eq!(skipped.count(), 0, "everything applies to the ledger:\n{report}");
+    let skipped: Vec<_> = skipped.map(|c| c.name).collect();
+    let no_sql = ["only the rows that a filter leaves are read"];
+    assert_eq!(skipped, no_sql, "everything else applies to the ledger:\n{report}");
 }
 
 /// The broken variant must be failed, and by the check that is there for its mistake.

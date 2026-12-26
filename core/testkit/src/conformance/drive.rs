@@ -38,9 +38,14 @@ impl Conn {
     }
 
     pub fn source(ctx: &Ctx) -> Result<Self> {
+        Self::source_with(ctx, vec![])
+    }
+
+    /// With settings of single streams.
+    pub fn source_with(ctx: &Ctx, streams: Vec<StreamSettings>) -> Result<Self> {
         let conn = Self::spawn(ctx)?;
         let config = ctx.sandbox.source_settings();
-        conn.call(Request::Configure { role: Role::Source, config, streams: vec![] })?;
+        conn.call(Request::Configure { role: Role::Source, config, streams })?;
         Ok(conn)
     }
 
