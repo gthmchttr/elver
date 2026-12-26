@@ -9,6 +9,8 @@ use elver_testkit::data::Row;
 use elver_testkit::peer::Capture;
 use postgres::NoTls;
 use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
@@ -214,4 +216,48 @@ pub fn address() -> String {
     let url = server();
     let rest = url.rsplit('@').next().unwrap();
     rest.split("//").last().unwrap().split(['/', '?']).next().unwrap().to_string()
+}
+
+// Playing the server, for what the test server never says.
+
+/// One message, as either side sends it.
+pub fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+    [&[tag][..], &(body.len() as u32 + 4).to_be_bytes(), body].concat()
+}
+
+/// Asks for a proof of some kind, or accepts what was sent.
+pub fn authentication(kind: u32, more: &[u8]) -> Vec<u8> {
+    message(b'R', &[&kind.to_be_bytes()[..], more].concat())
+}
+
+pub fn read_message(from: &mut impl Read) -> (u8, Vec<u8>) {
+    let mut tag = [0];
+    from.read_exact(&mut tag).unwrap();
+    (tag[0], read_untagged(from))
+}
+
+/// The first message of a connection has no tag.
+pub fn read_untagged(from: &mut impl Read) -> Vec<u8> {
+    let mut length = [0; 4];
+    from.read_exact(&mut length).unwrap();
+    let mut body = vec![0; u32::from_be_bytes(length) as usize - 4];
+    from.read_exact(&mut body).unwrap();
+    body
+}
+
+/// Passes on everything between two connections, both ways.
+pub fn connect_both(
+    (client, answers): (impl Read + Send + 'static, impl Write + Send + 'static),
+    server: TcpStream,
+) {
+    let pass = |mut from: Box<dyn Read + Send>, mut to: Box<dyn Write + Send>, end: TcpStream| {
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = end.shutdown(Shutdown::Both);
+        })
+    };
+    let (from, to, end) =
+        (server.try_clone().unwrap(), server.try_clone().unwrap(), server.try_clone().unwrap());
+    pass(Box::new(client), Box::new(to), end);
+    pass(Box::new(from), Box::new(answers), server);
 }
