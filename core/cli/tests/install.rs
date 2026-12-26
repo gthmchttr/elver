@@ -9,13 +9,21 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const OWN: &str = env!("CARGO_PKG_VERSION");
 /// The protocol of this elver.
 const NOW: u32 = elver_protocol::PROTOCOL.minor;
 const NEXT: u32 = NOW + 1;
+
+/// Held while a program is written, and while one is started. A process that another test starts just
+/// then would hold the file open for writing for a moment, and such a file cannot be run.
+static PROGRAMS: Mutex<()> = Mutex::new(());
+
+fn programs() -> MutexGuard<'static, ()> {
+    PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
@@ -133,6 +141,7 @@ impl Place {
         let url = serve(files.clone(), Arc::clone(&asked));
         let place = Self { dir, url, files, asked, list: json!({"format": 1, "programs": {}}) };
         std::fs::create_dir(place.bin()).unwrap();
+        let _alone = programs();
         std::fs::copy(env!("CARGO_BIN_EXE_elver"), place.bin().join("elver")).unwrap();
         place.publish();
         place
@@ -165,6 +174,7 @@ impl Place {
     fn put(&self, dir: &Path, name: &str, version: &str, protocol: u32) {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(program(name));
+        let _alone = programs();
         std::fs::write(&path, script(name, version, protocol)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -195,7 +205,12 @@ impl Place {
 }
 
 fn output(command: &mut Command) -> Output {
-    let said = command.output().unwrap();
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let started = {
+        let _alone = programs();
+        command.spawn().unwrap()
+    };
+    let said = started.wait_with_output().unwrap();
     Output {
         code: said.status.code(),
         out: String::from_utf8(said.stdout).unwrap(),
