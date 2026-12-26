@@ -17,8 +17,9 @@ use elver_sdk::protocol::{
     ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
 };
 use elver_sdk::reject::{json_object, json_value};
-use elver_sdk::sql::{quote, Table};
-use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source};
+use elver_sdk::rows::is_json;
+use elver_sdk::sql::{condition, quote, Table};
+use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -288,7 +289,7 @@ fn cursor_bounds(
 }
 
 /// The rows a window selects, as a condition.
-fn condition(relation: &Relation, window: &Window) -> Result<String> {
+fn inside(relation: &Relation, window: &Window) -> Result<String> {
     let column = relation.column(&window.cursor)?;
     let kind = cursor_kind(column)?;
     let c = quote(&column.name);
@@ -297,9 +298,9 @@ fn condition(relation: &Relation, window: &Window) -> Result<String> {
         "TIMESTAMP_S" | "TIMESTAMP_MS" => format!("CAST({c} AS TIMESTAMP)"),
         _ => c.clone(),
     };
-    let value = |bound: &Bound| -> Result<String> {
+    let value = |bound: &Bound| -> Result<Option<String>> {
         let duck = &column.duck;
-        Ok(match (&kind, &bound.value) {
+        Ok(Some(match (&kind, &bound.value) {
             (Cursor::Int, CursorValue::Int(v)) => format!("CAST('{v}' AS BIGINT)"),
             (Cursor::Decimal, CursorValue::Decimal(v)) => {
                 format!("CAST({} AS {duck})", db::literal(v))
@@ -312,27 +313,10 @@ fn condition(relation: &Relation, window: &Window) -> Result<String> {
                 format!("make_timestamptz(CAST('{micros}' AS BIGINT))")
             }
             (Cursor::Text, CursorValue::Text(v)) => db::literal(v),
-            (_, other) => {
-                let why = format!("cursor {:?} cannot be compared with {other:?}", window.cursor);
-                return Err(Error::config(why));
-            }
-        })
+            _ => return Ok(None),
+        }))
     };
-    let mut range = vec![];
-    if let Some(bound) = &window.lower {
-        let op = if bound.inclusive { ">=" } else { ">" };
-        range.push(format!("{compared} {op} {}", value(bound)?));
-    }
-    if let Some(bound) = &window.upper {
-        let op = if bound.inclusive { "<=" } else { "<" };
-        range.push(format!("{compared} {op} {}", value(bound)?));
-    }
-    Ok(match (range.is_empty(), window.include_nulls) {
-        (true, true) => "true".into(),
-        (true, false) => format!("{c} IS NOT NULL"),
-        (false, false) => format!("({})", range.join(" AND ")),
-        (false, true) => format!("(({}) OR {c} IS NULL)", range.join(" AND ")),
-    })
+    condition(window, &c, &compared, value)
 }
 
 /// One open read of one or more streams.
@@ -404,7 +388,7 @@ impl Snapshot for View {
                 (_, None) => name,
             });
         }
-        let window = spec.window.as_ref().map(|w| condition(relation, w)).transpose()?;
+        let window = spec.window.as_ref().map(|w| inside(relation, w)).transpose()?;
         let select = format!("SELECT {} FROM {}", selected.join(", "), relation.table.sql());
         let filter = window.as_deref().unwrap_or("true");
         let partition = |(index, range): (usize, String)| {
@@ -547,7 +531,7 @@ fn drop_bad(
             }
             DataType::Utf8 if nested => {
                 let values = column.as_string::<i32>().iter().enumerate();
-                let rows = values.filter(|(_, v)| v.is_some_and(|v| !is_json(v)));
+                let rows = values.filter(|(_, v)| v.is_some_and(|v| !only_json(v)));
                 rows.for_each(|(row, _)| add(row, Some("NaN or infinity, which JSON lacks")));
             }
             _ => {}
@@ -563,27 +547,20 @@ fn drop_bad(
     let mut keep = vec![true; batch.num_rows()];
     for (row, (column, why)) in bad {
         keep[row] = false;
-        let name = schema.field(column).name();
-        let mut reject = match why {
-            Some(why) => Reject::new(why).column(name),
-            None => Reject::missing(name),
-        };
-        if out.keeps_rejected() {
+        let reject = Reject::value(out, schema.field(column).name(), why, || {
             let value = |column: &ArrayRef| {
                 endless(column, row).map_or_else(|| json_value(column, row), Value::from)
             };
             let names = schema.fields().iter().map(|f| f.name().as_str());
-            let bytes = json_object(names.zip(batch.columns().iter().map(value))).into();
-            reject = reject.raw(Raw { format: "json", bytes, header: None });
-        }
+            json_object(names.zip(batch.columns().iter().map(value)))
+        });
         out.reject(reject.of(relation.table.label()))?;
     }
     filter_record_batch(&batch, &BooleanArray::from(keep)).map_err(arrow_failed)
 }
 
-fn is_json(text: &str) -> bool {
+fn only_json(text: &str) -> bool {
     // Only these two can come from DuckDB and are not JSON, so most values need no parsing.
     let suspicious = |w: &[u8]| w.eq_ignore_ascii_case(b"nan") || w.eq_ignore_ascii_case(b"inf");
-    !text.as_bytes().windows(3).any(suspicious)
-        || serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+    !text.as_bytes().windows(3).any(suspicious) || is_json(text)
 }

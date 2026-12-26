@@ -272,6 +272,11 @@ impl<W: Write> Drop for Rows<'_, W> {
     }
 }
 
+/// Whether a text is one JSON value, for sources that do not check it.
+pub fn is_json(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

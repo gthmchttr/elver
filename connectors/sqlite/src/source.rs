@@ -10,8 +10,8 @@ use elver_sdk::protocol::{
     ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
 };
 use elver_sdk::reject::json_object;
-use elver_sdk::rows::Column as Builder;
-use elver_sdk::sql::quote;
+use elver_sdk::rows::{is_json, Column as Builder};
+use elver_sdk::sql::{condition, quote};
 use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source};
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::Connection;
@@ -530,7 +530,7 @@ fn param(value: &Value) -> Result<Sql> {
 }
 
 /// The rows a window selects, as a condition with `?` for each of `params`.
-fn condition(
+fn inside(
     connection: &Connection,
     relation: &Relation,
     window: &Window,
@@ -545,23 +545,21 @@ fn condition(
         Cursor::Timestamp { .. } => format!("elver_micros({c}, {})", column.form.code()),
         _ => c.clone(),
     };
-    let value = |bound: &Bound| -> Result<Value> {
-        let bad = || {
-            let why =
-                format!("cursor {:?} cannot be compared with {:?}", window.cursor, bound.value);
-            Error::config(why)
-        };
-        Ok(match (kind, &bound.value) {
+    let value = |bound: &Bound| {
+        let value = match (kind, &bound.value) {
             (Cursor::Int, CursorValue::Int(v)) => json!(v),
             (Cursor::Decimal, CursorValue::Decimal(v)) if text => json!(v),
             (Cursor::Decimal, CursorValue::Decimal(v)) => match v.parse::<i64>() {
                 Ok(v) => json!(v),
-                Err(_) => json!({ "real": v.parse::<f64>().map_err(|_| bad())?.to_bits() }),
+                Err(_) => match v.parse::<f64>() {
+                    Ok(v) => json!({ "real": v.to_bits() }),
+                    Err(_) => return Ok(None),
+                },
             },
             (Cursor::Date, CursorValue::Date(days)) => {
                 let mut out = String::new();
                 if !types::write_date(&mut out, (*days).into()) {
-                    return Err(bad());
+                    return Ok(None);
                 }
                 json!(out)
             }
@@ -571,24 +569,12 @@ fn condition(
                 json!(micros)
             }
             (Cursor::Text, CursorValue::Text(v)) => json!(v),
-            _ => return Err(bad()),
-        })
+            _ => return Ok(None),
+        };
+        params.push(value);
+        Ok(Some("?".into()))
     };
-    let mut range = vec![];
-    if let Some(bound) = &window.lower {
-        range.push(format!("{compared} {} ?", if bound.inclusive { ">=" } else { ">" }));
-        params.push(value(bound)?);
-    }
-    if let Some(bound) = &window.upper {
-        range.push(format!("{compared} {} ?", if bound.inclusive { "<=" } else { "<" }));
-        params.push(value(bound)?);
-    }
-    Ok(match (range.is_empty(), window.include_nulls) {
-        (true, true) => "1".into(),
-        (true, false) => format!("{c} IS NOT NULL"),
-        (false, false) => format!("({})", range.join(" AND ")),
-        (false, true) => format!("(({}) OR {c} IS NULL)", range.join(" AND ")),
-    })
+    condition(window, &c, &compared, value)
 }
 
 // Reading.
@@ -692,7 +678,7 @@ impl Snapshot for View {
         let guard = guard.as_ref().ok_or_else(|| Error::fatal("the read is finished"))?;
         let mut bound = vec![];
         let window = spec.window.as_ref();
-        let window = window.map(|w| condition(guard, relation, w, &mut bound)).transpose()?;
+        let window = window.map(|w| inside(guard, relation, w, &mut bound)).transpose()?;
         let select = format!("SELECT {} FROM {}", selected.join(", "), quote(&relation.name));
         let ranges = self.ranges(guard, relation, spec.target_partitions)?;
         let partition = |(index, (range, mut params)): (usize, (String, Vec<Value>))| {
@@ -931,10 +917,6 @@ fn append(
             bytes.is_some_and(|v| b.append_value(v).is_ok())
         }
     }
-}
-
-fn is_json(text: &str) -> bool {
-    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
 }
 
 /// `8-4-4-4-12` hex digits, or 32 of them.

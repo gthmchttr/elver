@@ -14,7 +14,7 @@ use elver_sdk::protocol::{
     ReadMode, ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
 };
 use elver_sdk::rows;
-use elver_sdk::sql::{quote, Table};
+use elver_sdk::sql::{condition, quote, Table};
 use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source};
 use serde_json::{json, Value};
 use std::sync::{Mutex, MutexGuard};
@@ -206,18 +206,18 @@ fn cursor_bounds(db: &mut Connection, relation: &Relation, cursor: &str) -> Resu
 }
 
 /// The rows a window selects, as a condition.
-fn condition(relation: &Relation, window: &Window) -> Result<String> {
+fn inside(relation: &Relation, window: &Window) -> Result<String> {
     let column = relation.column(&window.cursor)?;
     let kind = cursor_kind(column)?;
     let c = quote(&column.name);
-    let value = |bound: &Bound| -> Result<String> {
+    let value = |bound: &Bound| -> Result<Option<String>> {
         let micros = |micros: i64| {
             // Adding an interval keeps every digit, which a number of seconds would not.
             let days = micros.div_euclid(86_400_000_000);
             let rest = micros.rem_euclid(86_400_000_000);
             format!("TIMESTAMP '1970-01-01' + INTERVAL '{days} days {rest} microseconds'")
         };
-        Ok(match (kind, &bound.value) {
+        Ok(Some(match (kind, &bound.value) {
             (Cursor::Int, CursorValue::Int(v)) => format!("('{v}'::int8)"),
             (Cursor::Decimal, CursorValue::Decimal(v)) => format!("({}::numeric)", literal(v)),
             (Cursor::Date, CursorValue::Date(v)) => format!("(DATE '1970-01-01' + ({v}))"),
@@ -232,27 +232,10 @@ fn condition(relation: &Relation, window: &Window) -> Result<String> {
                 _ => format!("({}::text)", literal(v)),
             },
             (Cursor::Uuid, CursorValue::Text(v)) => format!("({}::uuid)", literal(v)),
-            (_, other) => {
-                let why = format!("cursor {:?} cannot be compared with {other:?}", window.cursor);
-                return Err(Error::config(why));
-            }
-        })
+            _ => return Ok(None),
+        }))
     };
-    let mut range = vec![];
-    if let Some(bound) = &window.lower {
-        let op = if bound.inclusive { ">=" } else { ">" };
-        range.push(format!("{c} {op} {}", value(bound)?));
-    }
-    if let Some(bound) = &window.upper {
-        let op = if bound.inclusive { "<=" } else { "<" };
-        range.push(format!("{c} {op} {}", value(bound)?));
-    }
-    Ok(match (range.is_empty(), window.include_nulls) {
-        (true, true) => "true".into(),
-        (true, false) => format!("{c} IS NOT NULL"),
-        (false, false) => format!("({})", range.join(" AND ")),
-        (false, true) => format!("(({}) OR {c} IS NULL)", range.join(" AND ")),
-    })
+    condition(window, &c, &c, value)
 }
 
 /// Conditions on `ctid`, the place of a row in its table, that divide a relation. For a partitioned
@@ -348,7 +331,7 @@ impl View {
     pub fn partitions(&self, relation: &Relation, spec: &ReadSpec) -> Result<Vec<Partition>> {
         let columns = chosen(relation, &spec.columns)?;
         let selected: Vec<_> = columns.iter().map(|c| c.ty.select(&quote(&c.name))).collect();
-        let window = spec.window.as_ref().map(|w| condition(relation, w)).transpose()?;
+        let window = spec.window.as_ref().map(|w| inside(relation, w)).transpose()?;
         let window = window.map(|w| format!(" AND {w}")).unwrap_or_default();
         let (selected, table) = (selected.join(", "), relation.table.sql());
         let ranges = ranges(&mut *self.db()?, relation, spec.target_partitions)?;

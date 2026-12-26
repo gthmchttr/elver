@@ -1,7 +1,7 @@
 //! The values of a cursor column: finding the highest, and filtering by a window.
 
 use crate::value::{date, decimal, integer, timestamp, Bad, Number, Reader};
-use elver_sdk::protocol::{Bound, ColumnType, CursorValue, Window};
+use elver_sdk::protocol::{Bound, ColumnType, CursorBounds, CursorValue, Window};
 use elver_sdk::{Error, Result};
 use std::cmp::Ordering;
 
@@ -88,6 +88,27 @@ impl<'a> Key<'a> {
             *max = Some(self.to_value(ty));
         }
     }
+}
+
+/// The highest value and whether there are nulls, found by one thread for each part.
+pub fn highest<P: Sync>(
+    parts: &[P],
+    ty: &ColumnType,
+    find: impl Fn(&P) -> Result<(Option<CursorValue>, bool)> + Sync,
+) -> Result<CursorBounds> {
+    let found: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = parts.iter().map(|p| scope.spawn(|| find(p))).collect();
+        running.into_iter().map(|t| t.join().expect("finding the highest cursor")).collect()
+    });
+    let mut out = CursorBounds { max: None, unique: false, has_nulls: false };
+    for part in found {
+        let (max, nulls) = part?;
+        out.has_nulls |= nulls;
+        if let Some(key) = max.as_ref().and_then(Key::from_value) {
+            key.raise(&mut out.max, ty);
+        }
+    }
+    Ok(out)
 }
 
 /// Decides which rows are inside a window.

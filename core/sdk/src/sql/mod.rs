@@ -1,4 +1,4 @@
-//! The part every SQL sink shares: receipts, staging, and what happens inside the one transaction
+//! What SQL connectors share. Sources have [`condition`]. Sinks share receipts, staging, and what happens inside the one transaction
 //! that makes a load visible.
 //!
 //! A connector implements [`Dialect`] for one connection to its database and returns
@@ -30,10 +30,12 @@
 mod apply;
 mod dialect;
 mod target;
+mod window;
 
 pub use apply::{Apply, Assign};
 pub use dialect::{Dialect, Stage};
 pub use target::SqlTarget;
+pub use window::condition;
 
 use crate::protocol::StreamId;
 

@@ -1,12 +1,18 @@
 //! One consistent view of many files, and which of them a resumed read still has to load.
 
+use crate::cursor::Filter;
 use crate::list::{list, Entry, Streams};
 use crate::settings::Find;
+use crate::value::Reader;
+use elver_sdk::arrow::datatypes::SchemaRef;
+use elver_sdk::convert::to_arrow;
 use elver_sdk::protocol::*;
 use elver_sdk::Cancel;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Files kept open for a view. The rest are opened when their turn comes, and must not have
@@ -34,13 +40,148 @@ pub struct Wanted<'a> {
     pub first: bool,
 }
 
+/// A file that was looked at and opened, and has columns.
+pub trait Looked {
+    fn entry(&self) -> &Entry;
+    /// It may be an estimate.
+    fn rows(&self) -> u64;
+    /// If it is kept open.
+    fn held(&self) -> Option<&Arc<File>>;
+    fn open(&self) -> Result<Arc<File>> {
+        match self.held() {
+            Some(file) => Ok(file.clone()),
+            None => Ok(Arc::new(self.entry().open()?)),
+        }
+    }
+}
+
 /// A stream whose files were looked at and opened.
-pub trait Opening {
-    fn fields(&self) -> &[Field];
-    /// Those that have columns, with the number of their rows, which may be an estimate.
-    fn files(&self) -> impl Iterator<Item = (&Entry, u64)>;
-    /// Keeps only the first files.
-    fn truncate(&mut self, files: usize);
+pub struct Stream<F> {
+    pub id: StreamId,
+    pub files: Vec<F>,
+    pub schema: Schema,
+    /// What the lanes carry of each column.
+    pub lane: SchemaRef,
+    pub readers: Vec<Reader>,
+    pub key: Vec<String>,
+    pub bounds: Option<CursorBounds>,
+}
+
+impl<F: Looked> Stream<F> {
+    pub fn new(
+        name: &str,
+        files: Vec<F>,
+        columns: Vec<(String, Reader)>,
+        key: Vec<String>,
+    ) -> Self {
+        let field = |(n, r): &(String, Reader)| Field::new(n, r.ty.clone(), r.nullable);
+        let schema = Schema { fields: columns.iter().map(field).collect() };
+        Self {
+            id: StreamId { namespace: None, name: name.into() },
+            files,
+            lane: to_arrow(&schema),
+            schema,
+            readers: columns.into_iter().map(|(_, reader)| reader).collect(),
+            key,
+            bounds: None,
+        }
+    }
+
+    pub fn column(&self, name: &str) -> Result<usize> {
+        let at = self.schema.fields.iter().position(|f| f.name == name);
+        at.ok_or_else(|| Error::new(ErrorClass::Schema, format!("there is no column {name:?}")))
+    }
+
+    pub fn filter<'a>(&'a self, window: Option<&'a Window>) -> Result<Option<Filter<'a>>> {
+        let Some(window) = window else { return Ok(None) };
+        let column = self.column(&window.cursor)?;
+        Filter::new(window, column, &self.readers[column]).map(Some)
+    }
+
+    /// The columns a read asks for.
+    pub fn chosen(&self, spec: &ReadSpec) -> Result<Vec<usize>> {
+        match &spec.columns {
+            Some(names) => names.iter().map(|n| self.column(n)).collect(),
+            None => Ok((0..self.schema.fields.len()).collect()),
+        }
+    }
+
+    /// A plan with one partition for each of `descriptors`.
+    pub fn plan(
+        &self,
+        columns: &[usize],
+        descriptors: impl IntoIterator<Item = Value>,
+    ) -> StreamPlan {
+        let partitions = (0..).zip(descriptors);
+        let partitions = partitions.map(|(index, descriptor)| Partition { index, descriptor });
+        let fields: Vec<_> = columns.iter().map(|c| self.schema.fields[*c].clone()).collect();
+        // A key only identifies rows if all of it is there.
+        let whole = self.key.iter().all(|k| fields.iter().any(|f| f.name == *k));
+        StreamPlan {
+            partitions: partitions.collect(),
+            key: if whole { self.key.clone() } else { vec![] },
+            schema: Schema { fields },
+            changes: false,
+        }
+    }
+}
+
+/// The columns that the settings name for a stream: its key, and whether any other is missing.
+/// `types` are those with a type set for this stream.
+pub fn key<'a>(
+    find: &'a Find,
+    stream: &Wanted<'_>,
+    types: impl Iterator<Item = &'a String>,
+    columns: &[&str],
+) -> Result<Vec<String>> {
+    let name = stream.name;
+    let own = find.key.one.get(name);
+    let key: Vec<_> = own.unwrap_or(&find.key.all).iter().map(|(k, ())| k).collect();
+    let missing = |c: &&String| !columns.contains(&c.as_str());
+    // Settings for all streams may name columns that only some have.
+    let must = key.iter().copied().filter(|_| stream.only || own.is_some());
+    if let Some(c) = types.chain(must).find(missing) {
+        let names = columns[..columns.len().min(20)].join(", ");
+        return Err(Error::config(format!("stream {name:?} has no column {c:?}; it has {names}")));
+    }
+    let whole = !key.iter().any(missing);
+    Ok(if whole { key.into_iter().cloned().collect() } else { vec![] })
+}
+
+/// Looks at every stream.
+pub fn discover<F: Looked>(
+    find: &Find,
+    format: &str,
+    endings: &[&str],
+    mut view: impl FnMut(Wanted<'_>) -> Result<Stream<F>>,
+) -> Result<Vec<StreamInfo>> {
+    let streams = streams(find, format, endings)?;
+    let only = streams.len() == 1;
+    let mut out: Vec<StreamInfo> = vec![];
+    // An empty folder has no columns, so there is nothing to say about it.
+    for (name, entries) in streams.into_iter().filter(|(_, files)| !files.is_empty()) {
+        let est_bytes = Some(entries.iter().map(|f| f.size).sum());
+        // As if it was the first each time, since nothing is kept.
+        let view = view(Wanted { name: &name, entries, known: &[], only, first: true })?;
+        out.push(StreamInfo {
+            id: view.id,
+            schema: view.schema,
+            primary_key: view.key,
+            est_rows: Some(view.files.iter().map(Looked::rows).sum()),
+            est_bytes,
+        });
+    }
+    if out.is_empty() {
+        return Err(nothing(find, format));
+    }
+    let known: HashSet<_> =
+        out.iter().flat_map(|s| &s.schema.fields).map(|f| f.name.as_str()).collect();
+    let set = find.types.all.iter().map(|(c, _)| ("types", c));
+    let mut set = set.chain(find.key.all.iter().map(|(c, ())| ("key", c)));
+    if let Some((setting, c)) = set.find(|(_, c)| !known.contains(c.as_str())) {
+        return Err(Error::config(format!("{setting} names {c:?}, which no stream has")));
+    }
+    Ok(out)
 }
 
 pub fn nothing(find: &Find, format: &str) -> Error {
@@ -64,14 +205,14 @@ pub fn streams(find: &Find, format: &str, endings: &[&str]) -> Result<Streams> {
 }
 
 /// Calls `view` for each stream asked for, with the files it has to read.
-pub fn open<V: Opening>(
+pub fn open<F: Looked>(
     find: &Find,
     format: &str,
     endings: &[&str],
     spec: &OpenSpec,
     cancel: &Cancel,
-    mut view: impl FnMut(Wanted<'_>) -> Result<V>,
-) -> Result<(Vec<V>, ReadEnd)> {
+    mut view: impl FnMut(Wanted<'_>) -> Result<Stream<F>>,
+) -> Result<(Vec<Stream<F>>, ReadEnd)> {
     for _ in 0..10 {
         if let Some(found) = attempt(find, format, endings, spec, &mut view)? {
             return Ok(found);
@@ -85,13 +226,13 @@ pub fn open<V: Opening>(
 
 /// One attempt at a view. Listing twice, with everything opened in between, proves that all files
 /// were in this state at one moment.
-fn attempt<V: Opening>(
+fn attempt<F: Looked>(
     find: &Find,
     format: &str,
     endings: &[&str],
     spec: &OpenSpec,
-    view: &mut impl FnMut(Wanted<'_>) -> Result<V>,
-) -> Result<Option<(Vec<V>, ReadEnd)>> {
+    view: &mut impl FnMut(Wanted<'_>) -> Result<Stream<F>>,
+) -> Result<Option<(Vec<Stream<F>>, ReadEnd)>> {
     let (position, max_rows) = match &spec.mode {
         ReadMode::Table => (None, None),
         ReadMode::Resume { position, max_rows } => {
@@ -141,18 +282,19 @@ fn attempt<V: Opening>(
         for (open, stream) in spec.streams.iter().zip(&mut views) {
             // Whole files only, and always at least one, or it would never get further.
             let (mut take, mut all) = (0, 0);
-            for (_, rows) in stream.files() {
+            for file in &stream.files {
                 if left > 0 {
-                    left = left.saturating_sub(rows.max(1));
+                    left = left.saturating_sub(file.rows().max(1));
                     take += 1;
                 }
                 all += 1;
             }
             end.more |= take < all;
-            stream.truncate(take);
+            stream.files.truncate(take);
             let done = position.entry(open.stream.name.clone()).or_default();
-            done.columns = stream.fields().to_vec();
-            done.files.extend(stream.files().map(|(e, _)| (e.name.clone(), e.size, e.modified)));
+            done.columns = stream.schema.fields.clone();
+            let files = stream.files.iter().map(Looked::entry);
+            done.files.extend(files.map(|e| (e.name.clone(), e.size, e.modified)));
         }
         end.position = Some(json!(position));
     }
@@ -202,17 +344,15 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    struct Looked(Vec<Entry>);
-
-    impl Opening for Looked {
-        fn fields(&self) -> &[Field] {
-            &[]
+    impl Looked for Entry {
+        fn entry(&self) -> &Entry {
+            self
         }
-        fn files(&self) -> impl Iterator<Item = (&Entry, u64)> {
-            self.0.iter().map(|e| (e, 1))
+        fn rows(&self) -> u64 {
+            1
         }
-        fn truncate(&mut self, files: usize) {
-            self.0.truncate(files);
+        fn held(&self) -> Option<&Arc<File>> {
+            None
         }
     }
 
@@ -227,9 +367,9 @@ mod tests {
         let spec = OpenSpec { streams: vec![StreamOpen { stream, cursor: None }], mode };
         let (views, end) = open(&find, "CSV", &[".csv"], &spec, &Cancel::default(), |wanted| {
             meanwhile();
-            Ok(Looked(wanted.entries))
+            Ok(Stream::new("t", wanted.entries, vec![], vec![]))
         })?;
-        let names = views[0].0.iter().map(|e| e.name.clone()).collect();
+        let names = views[0].files.iter().map(|e| e.name.clone()).collect();
         Ok((names, end))
     }
 

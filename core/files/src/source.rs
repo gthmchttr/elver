@@ -1,9 +1,9 @@
 //! Reading: which columns there are, one consistent view of the files, and their rows.
 
-use crate::cursor::{self, Filter, Key};
+use crate::cursor::{self, Key};
 use crate::input::{Compression, Head, Part};
 use crate::list::{given_columns, Entry};
-use crate::open::{self, Opening, HELD};
+use crate::open::{self, Looked as _, HELD};
 use crate::settings::Find;
 use crate::value::{Bad, Reader, NULL_KEY, REQUIRED, UTF8};
 use elver_sdk::arrow::datatypes::SchemaRef;
@@ -176,14 +176,7 @@ struct ViewFile {
     rows: u64,
 }
 
-struct ViewStream {
-    id: StreamId,
-    files: Vec<ViewFile>,
-    schema: Schema,
-    readers: Vec<Reader>,
-    key: Vec<String>,
-    bounds: Option<CursorBounds>,
-}
+type ViewStream = open::Stream<ViewFile>;
 
 struct View<F> {
     format: F,
@@ -201,13 +194,12 @@ impl<F: Format> Files<F> {
     /// reads, which come first and keep their types.
     fn view(
         &self,
-        name: &str,
-        entries: Vec<Entry>,
-        known: &[Field],
-        only_stream: bool,
+        mut stream: open::Wanted<'_>,
         held: &mut usize,
         cancel: &Cancel,
     ) -> Result<ViewStream> {
+        let entries = std::mem::take(&mut stream.entries);
+        let (name, known) = (stream.name, stream.known);
         let config = &self.find;
         let sample = (config.sample_rows / entries.len().max(1) as u64)
             .max(MIN_SAMPLE.min(config.sample_rows));
@@ -255,7 +247,7 @@ impl<F: Format> Files<F> {
             });
         }
         let own_types = config.types.one.get(name).into_iter().flatten();
-        let own_types = own_types.chain(config.types.all.iter().filter(|_| only_stream));
+        let own_types = own_types.chain(config.types.all.iter().filter(|_| stream.only));
         if !F::HEADER {
             for (name, _) in own_types.clone() {
                 at.entry(name.clone()).or_insert_with(|| {
@@ -270,24 +262,8 @@ impl<F: Format> Files<F> {
             return Err(schema_error(why));
         }
 
-        let key: Vec<&String> = match config.key.one.get(name) {
-            Some(key) => key.iter().map(|(k, ())| k).collect(),
-            None => config.key.all.iter().map(|(k, ())| k).collect(),
-        };
-        // Settings for all streams may name columns that only some have.
-        let own_key = only_stream || config.key.one.contains_key(name);
-        let missing = |c: &String| !at.contains_key(c);
-        let mine = own_types.map(|(c, _)| c);
-        if let Some(c) = mine.chain(key.iter().copied().filter(|_| own_key)).find(|c| missing(c)) {
-            let names: Vec<_> = columns.iter().take(20).map(|(n, _)| n.as_str()).collect();
-            let why = format!("stream {name:?} has no column {c:?}; it has {}", names.join(", "));
-            return Err(Error::config(why));
-        }
-        let key: Vec<String> = if key.iter().any(|c| missing(c)) {
-            vec![]
-        } else {
-            key.into_iter().cloned().collect()
-        };
+        let names: Vec<_> = columns.iter().map(|(n, _)| n.as_str()).collect();
+        let key = open::key(config, &stream, own_types.map(|(c, _)| c), &names)?;
 
         for (file, names) in files.iter_mut().zip(&found) {
             file.given = columns.iter().map(|(n, _)| file.entry.given(n)).collect();
@@ -319,28 +295,20 @@ impl<F: Format> Files<F> {
             };
             readers.push(Reader { ty, strict: set.is_none(), nullable: !key.contains(column) });
         }
-        let fields = columns.into_iter().zip(&readers);
-        let fields = fields.map(|((n, _), r)| Field::new(n, r.ty.clone(), r.nullable)).collect();
-        Ok(ViewStream {
-            id: StreamId { namespace: None, name: name.into() },
-            files,
-            schema: Schema { fields },
-            readers,
-            key,
-            bounds: None,
-        })
+        let columns = columns.into_iter().map(|(name, _)| name).zip(readers).collect();
+        Ok(open::Stream::new(name, files, columns, key))
     }
 }
 
-impl Opening for ViewStream {
-    fn fields(&self) -> &[Field] {
-        &self.schema.fields
+impl open::Looked for ViewFile {
+    fn entry(&self) -> &Entry {
+        &self.entry
     }
-    fn files(&self) -> impl Iterator<Item = (&Entry, u64)> {
-        self.files.iter().map(|f| (&f.entry, f.rows))
+    fn rows(&self) -> u64 {
+        self.rows
     }
-    fn truncate(&mut self, files: usize) {
-        self.files.truncate(files);
+    fn held(&self) -> Option<&Arc<File>> {
+        self.held.as_ref()
     }
 }
 
@@ -351,33 +319,9 @@ impl<F: Format> Source for Files<F> {
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
-        let streams = open::streams(&self.find, F::NAME, F::ENDINGS)?;
-        let only = streams.len() == 1;
-        let mut out: Vec<StreamInfo> = vec![];
-        // An empty folder has no columns, so there is nothing to say about it.
-        for (name, entries) in streams.into_iter().filter(|(_, files)| !files.is_empty()) {
-            let est_bytes = Some(entries.iter().map(|f| f.size).sum());
-            // Nothing is kept open here.
-            let view = self.view(&name, entries, &[], only, &mut HELD.clone(), cancel)?;
-            out.push(StreamInfo {
-                id: view.id,
-                schema: view.schema,
-                primary_key: view.key,
-                est_rows: Some(view.files.iter().map(|f| f.rows).sum()),
-                est_bytes,
-            });
-        }
-        if out.is_empty() {
-            return Err(open::nothing(&self.find, F::NAME));
-        }
-        let set = self.find.types.all.iter().map(|(c, _)| c);
-        let mut set = set.chain(self.find.key.all.iter().map(|(c, ())| c));
-        let known: HashSet<_> =
-            out.iter().flat_map(|s| &s.schema.fields).map(|f| f.name.as_str()).collect();
-        if let Some(c) = set.find(|c| !known.contains(c.as_str())) {
-            return Err(Error::config(format!("types or key names {c:?}, which no stream has")));
-        }
-        Ok(out)
+        open::discover(&self.find, F::NAME, F::ENDINGS, |stream| {
+            self.view(stream, &mut HELD.clone(), cancel)
+        })
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
@@ -386,7 +330,7 @@ impl<F: Format> Source for Files<F> {
             if stream.first {
                 held = 0;
             }
-            self.view(stream.name, stream.entries, stream.known, stream.only, &mut held, cancel)
+            self.view(stream, &mut held, cancel)
         })?;
         let mut view = View { format: self.format.clone(), cancel: cancel.clone(), streams, end };
         for (i, open) in spec.streams.iter().enumerate() {
@@ -499,15 +443,6 @@ impl Headers {
     }
 }
 
-impl ViewFile {
-    fn open(&self) -> Result<Arc<File>> {
-        match &self.held {
-            Some(file) => Ok(file.clone()),
-            None => Ok(Arc::new(self.entry.open()?)),
-        }
-    }
-}
-
 impl<F: Format> View<F> {
     fn work(&self, stream: usize) -> Work<'_, F> {
         Work { stream: &self.streams[stream], format: &self.format, cancel: &self.cancel }
@@ -540,15 +475,9 @@ impl<F: Format> View<F> {
         Ok(open::share(pieces, lanes as usize))
     }
 
-    fn column(&self, stream: usize, name: &str) -> Result<usize> {
-        let fields = &self.streams[stream].schema.fields;
-        let at = fields.iter().position(|f| f.name == name);
-        at.ok_or_else(|| schema_error(format!("there is no column {name:?}")))
-    }
-
     /// Files keep no statistics, so this reads all of the cursor column.
     fn find_bounds(&self, stream: usize, cursor: &str) -> Result<CursorBounds> {
-        let column = self.column(stream, cursor)?;
+        let column = self.streams[stream].column(cursor)?;
         let threads = std::thread::available_parallelism().map_or(2, usize::from);
         let parts = self.pieces(stream, threads as u32)?;
         let work = self.work(stream);
@@ -569,19 +498,7 @@ impl<F: Format> View<F> {
             })?;
             Ok((max, nulls))
         };
-        let found: Vec<_> = std::thread::scope(|scope| {
-            let running: Vec<_> = parts.iter().map(|p| scope.spawn(|| find(p))).collect();
-            running.into_iter().map(|t| t.join().expect("finding the highest cursor")).collect()
-        });
-        let mut out = CursorBounds { max: None, unique: false, has_nulls: false };
-        for part in found {
-            let (max, nulls) = part?;
-            out.has_nulls |= nulls;
-            if let Some(key) = max.as_ref().and_then(Key::from_value) {
-                key.raise(&mut out.max, &reader.ty);
-            }
-        }
-        Ok(out)
+        cursor::highest(&parts, &reader.ty, |p| find(p))
     }
 }
 
@@ -606,31 +523,17 @@ impl<F: Format> Snapshot for View<F> {
 
     fn plan(&self, stream: usize, spec: &ReadSpec) -> Result<StreamPlan> {
         let s = &self.streams[stream];
-        let columns: Vec<usize> = match &spec.columns {
-            Some(names) => names.iter().map(|n| self.column(stream, n)).collect::<Result<_>>()?,
-            None => (0..s.schema.fields.len()).collect(),
-        };
-        if let Some(window) = &spec.window {
-            let column = self.column(stream, &window.cursor)?;
-            Filter::new(window, column, &s.readers[column])?;
-        }
+        let columns = s.chosen(spec)?;
+        s.filter(spec.window.as_ref())?;
         let all = spec.columns.is_none();
-        let partitions =
-            (0..).zip(self.pieces(stream, spec.target_partitions)?).map(|(index, p)| {
-                let window = spec.window.clone();
-                let descriptor =
-                    json!(Descriptor { pieces: p, columns: columns.clone(), all, window });
-                Partition { index, descriptor }
-            });
-        let fields: Vec<_> = columns.iter().map(|c| s.schema.fields[*c].clone()).collect();
-        // A key only identifies rows if all of it is there.
-        let whole = s.key.iter().all(|k| fields.iter().any(|f| f.name == *k));
-        Ok(StreamPlan {
-            partitions: partitions.collect(),
-            key: if whole { s.key.clone() } else { vec![] },
-            schema: Schema { fields },
-            changes: false,
-        })
+        let descriptor = |pieces| {
+            let (columns, window) = (columns.clone(), spec.window.clone());
+            json!(Descriptor { pieces, columns, all, window })
+        };
+        Ok(s.plan(
+            &columns,
+            self.pieces(stream, spec.target_partitions)?.into_iter().map(descriptor),
+        ))
     }
 
     fn read(
@@ -646,13 +549,7 @@ impl<F: Format> Snapshot for View<F> {
                 .map_err(|_| Error::fatal("not a partition of this connector"))?;
         let work = Work { cancel, ..self.work(stream) };
         let readers = &work.stream.readers;
-        let filter = match &window {
-            Some(window) => {
-                let column = self.column(stream, &window.cursor)?;
-                Some(Filter::new(window, column, &readers[column])?)
-            }
-            None => None,
-        };
+        let filter = work.stream.filter(window.as_ref())?;
         let (mut scratch, mut headers) = (vec![], Headers::default());
         let mut built = out.rows();
         let keeps = built.keeps_rejected();

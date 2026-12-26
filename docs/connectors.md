@@ -8,6 +8,19 @@ Written for AI agents, and useful to people. Read `core/sdk/src/traits.rs` first
 3. **Describe every setting** with a type, a default where a sensible one exists, and one line of help. Mark passwords, tokens and URLs containing them `secret()`.
 4. **Never write to stdout.** It carries the protocol. Log to stderr, without secrets or row contents.
 
+## What is already there
+Look here before writing any of it again. What two connectors need belongs in one of these places.
+
+| For | Use |
+|---|---|
+| Any connector | `LaneWriter::rows` for typed rows, `convert` for types, `reject` for bad rows and their content |
+| A SQL source | `sql::condition` for the rows of a cursor window, `sql::quote` |
+| A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks. Implement `sql::Dialect` |
+| A source of files | `elver_files::open` for finding, resuming, keys and plans, `cursor` for windows. For text also `source::Format`, which does all the rest |
+| A sink of files | `sink::Format`: folders for values, splitting, commits and recovery are done |
+
+What stays in the connector: how to talk to its system, its types, and its fastest way to read and write.
+
 ## Source
 - `open` fixes one consistent view of all requested streams. Every partition reads from it.
 - Partitions are disjoint, cover everything requested, and are safe to read at the same time.

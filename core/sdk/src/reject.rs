@@ -51,6 +51,23 @@ impl<'a> Reject<'a> {
     pub fn missing(column: impl Into<String>) -> Self {
         Self::new("null, but this column needs a value").column(column)
     }
+    /// For rows that are read as columns. `why` is `None` for a null where a value is needed, and
+    /// `row` is the row as a JSON object, which is only made if `out` keeps it.
+    pub fn value<W: Write>(
+        out: &LaneWriter<W>,
+        column: &str,
+        why: Option<&str>,
+        row: impl FnOnce() -> Vec<u8>,
+    ) -> Self {
+        let reject = match why {
+            Some(why) => Self::new(why).column(column),
+            None => Self::missing(column),
+        };
+        match out.keeps_rejected() {
+            true => reject.raw(Raw { format: "json", bytes: row().into(), header: None }),
+            false => reject,
+        }
+    }
     /// The file or table it comes from.
     pub fn of(mut self, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
