@@ -70,7 +70,12 @@ impl Capture {
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false)?;
-                    stream.set_read_timeout(Some(PATIENCE))?;
+                    // macOS refuses if the source has closed its end already. Reading then ends
+                    // by itself.
+                    match stream.set_read_timeout(Some(PATIENCE)) {
+                        Err(e) if e.kind() != ErrorKind::InvalidInput => return Err(e.into()),
+                        _ => {}
+                    }
                     return Ok(stream);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
