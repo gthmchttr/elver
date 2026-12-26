@@ -71,9 +71,7 @@ fn unexpected<T>(r: Response) -> Result<T> {
     Err(Error::fatal(format!("unexpected response: {r:?}")))
 }
 
-pub fn stream_id(name: &str) -> StreamId {
-    StreamId { namespace: None, name: name.into() }
-}
+pub use crate::driver::{spec as read_spec, stream as stream_id};
 
 /// What to load into one target.
 pub struct Put {
@@ -264,17 +262,6 @@ pub fn discover(source: &Conn) -> Result<Vec<StreamInfo>> {
     match source.call(Request::Discover)? {
         Response::Streams { streams } => Ok(streams),
         other => unexpected(other),
-    }
-}
-
-pub fn read_spec(partitions: u32) -> ReadSpec {
-    ReadSpec {
-        columns: None,
-        window: None,
-        target_partitions: partitions,
-        max_rejected: 0,
-        required: vec![],
-        keep_rejected: false,
     }
 }
 
