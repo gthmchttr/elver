@@ -54,6 +54,31 @@ streams:
 - Settings of the connection, such as an address or a database file, are the same for all streams.
   `elver connectors <name>` shows which those are.
 
+**`where` in `from`** loads only the rows for which a condition is true:
+```yaml
+from: { postgres: { url: ${PG_URL} } }
+to: { duckdb: { path: warehouse.db } }
+streams:
+  - public.customers
+  - public.orders:
+      from: { where: "status = 'paid' AND total > 100" }
+```
+- It is written in the SQL of the source, which must be a database: `postgres`, `sqlite` or `duckdb`.
+  The database itself applies it. A row for which it gives null is left out, as in any SQL.
+- At the top it applies to every stream, and each of them needs the columns it names. A stream takes
+  its own in place of that, or `where: null` to load all rows.
+- `elver check` and `elver plan` have the database check it, and say what is wrong before anything
+  moves. `plan` shows it, and also the one of the last load if that was another.
+- **If you change it**, rows that were left out so far may lie behind the cursor. So `write: merge`
+  reads everything again, and `write: append` refuses until you set the old condition back or drop
+  the target. A `replace` needs nothing.
+- **A row that stops matching stays in the destination** with `write: merge` or `append`, as it is
+  not read any more. Only `replace` removes it. For the same reason, a condition that depends on the
+  current time or on other tables needs a full read: a row that starts to match later has a cursor
+  value that was passed already.
+- It cannot be used for reading changes from Postgres (`read: resume`). Use a cursor, or read in full.
+- Do not put secrets in it: `plan` shows it, and it is stored in the destination with the position.
+
 A cursor is a column that only grows, such as an increasing id or the time of the last change. Each
 run reads the rows above the highest value loaded so far.
 - **Append waits before the newest value.** Unless the source keeps the column unique, more rows with

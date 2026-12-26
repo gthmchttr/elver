@@ -25,7 +25,7 @@ elver status orders.yaml    # past runs, and how far each stream is loaded
 | `connectors [name]` | Lists the installed connectors and the ways each can read and write, or one in detail, with its limits and settings | `--json` |
 | `install <connector>...` | Installs connectors, or other versions of them | `--dir` |
 | `upgrade [connector]...` | Brings Elver and all installed connectors up to date, or only the ones you name | |
-| `check <file>` | Reads the file, finds the connectors, reaches both ends | `--json` |
+| `check <file>` | Reads the file, finds the connectors, reaches both ends, and has the source check every `where` | `--json` |
 | `plan <file>` | Says how each stream would be loaded, and why | `--state`, `--json` |
 | `preview <file> [stream]` | Shows rows of any source stream; without a name, the file's first one | `-n`, `--rows` (10) |
 | `run <file>` | Loads. A stream that fails does not keep the others from loading | `--state`, `--json` |
@@ -67,6 +67,9 @@ instead. Failures of single streams are in `streams[].failure`.
 Rows that wait are in `streams[].waiting` of `run`, with `column`, `value` and `certain`: `false` if
 only the source can tell whether there are any. `plan` has `newest_may_wait`, and `status` has
 `up_to`, where `inclusive` tells if rows with that very value are loaded.
+
+Of each stream, `plan` has the condition for its rows as `where`. `where_changed` tells if the last
+load had another one, and `last_where` is that one, or null if it read all rows.
 
 `connectors` has a list of `connectors`. Each has `read` and `write` with every mode as `supported`
 and, if it is not, `why`, and its `source_settings` and `sink_settings`.
