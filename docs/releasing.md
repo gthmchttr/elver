@@ -2,15 +2,15 @@
 
 ## Making a release
 1. Every `Cargo.toml` must already have the version. Only the project owner changes versions.
-2. Wait until **CI** and **Connectors** have passed on `main` for the commit to release.
-3. `git tag v0.1.0 <commit> && git push origin v0.1.0`
-4. The **Release** workflow tests every connector, builds, and creates a **draft** release.
-5. Read the draft, then publish it. Until then nobody can download it, and `install.sh` still sees
-   the previous release.
+2. Wait until **CI** and **Connectors** have passed on `main`.
+3. On GitHub, open **Actions**, **Release**, **Run workflow**, and start it on `main`.
+4. It tests every connector, builds, and creates a **draft** release.
+5. Read the draft, then publish it. That makes the tag, such as `v0.1.0`, and starts the Docker image.
+   Until then nobody can download it, and `install.sh` still sees the previous release.
 
-It refuses a tag that is not `v` plus the version of every crate, and a commit whose checks on `main`
-did not pass. If a check was still running, re-run the failed job when it is done. To redo a release,
-delete the draft and re-run the workflow.
+It refuses a version that has a tag already, and a commit whose checks on `main` did not pass. If a
+check was still running, re-run the failed job when it is done. To redo a release, delete the draft
+and start again. Pushing a tag does nothing.
 
 A pull request that changes the workflow, `install.sh` or `tools/` runs the build and the installer too,
 but creates no release.

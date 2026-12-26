@@ -1,10 +1,10 @@
 name: Release
-# A version tag ends in a draft release that a person publishes. A pull request that changes how
-# releases are built tries the build and the installer, and stops there.
+# Started by hand: Actions, Release, Run workflow. It ends in a draft release that a person
+# publishes, which also makes the tag. A pull request that changes how releases are built tries the
+# build and the installer, and stops there.
 # No job restores a cache, so nothing a pull request ran can reach a released program.
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
   pull_request:
     paths: [.github/workflows/release.yml, install.sh, docker/**, tools/**]
 
@@ -23,27 +23,41 @@ defaults:
     shell: bash # with pipefail
 
 jobs:
-  # Refuses a tag that is not the version of the code, or a commit that has not passed CI.
+  # Refuses a version that was released before, and a commit that has not passed CI.
   gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       actions: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: python3 tools/check_index.py
-      - if: github.event_name == 'push'
-        run: python3 tools/release.py check-version "$GITHUB_REF_NAME"
-      - if: github.event_name == 'push'
+      - id: version
+        run: |
+          tag="v$(python3 tools/release.py version)"
+          python3 tools/release.py check-version "$tag"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+      - if: github.event_name == 'workflow_dispatch'
+        run: |
+          found="$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG")"
+          if [ -n "$found" ]; then
+            echo "$TAG is released already. Raise the version first." >&2
+            exit 1
+          fi
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+      - if: github.event_name == 'workflow_dispatch'
         run: python3 tools/release.py check-ci "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
         env:
           GH_TOKEN: ${{ github.token }}
 
   # CI on main tests only the connectors a change touched, so test them all here.
   connectors:
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch'
     needs: gate
     uses: ./.github/workflows/connectors.yml
     with: { all: true }
@@ -124,8 +138,8 @@ jobs:
 
   # The only job that may write. It runs no program that was built or downloaded here.
   release:
-    if: github.event_name == 'push'
-    needs: [build, connectors, install, image]
+    if: github.event_name == 'workflow_dispatch'
+    needs: [gate, build, connectors, install, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -146,6 +160,11 @@ jobs:
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.tag }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "$GITHUB_REF_NAME" --generate-notes dist/* install.sh
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "There is a draft of $TAG already. Delete it, then run this job again." >&2
+            exit 1
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "$TAG" --generate-notes dist/* install.sh

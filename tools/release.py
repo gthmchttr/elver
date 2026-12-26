@@ -80,7 +80,7 @@ def check_ci(repo, sha, runs=gh_runs):
         found = [r for r in runs(repo, workflow, sha) if r["head_sha"] == sha]
         if not found:
             raise Refused(
-                f"{workflow} has not run for {sha} on main. Tag a commit that is on main, after "
+                f"{workflow} has not run for {sha} on main. Release a commit that is on main, after "
                 "its checks have passed."
             )
         newest = max(found, key=lambda r: r["run_number"])
