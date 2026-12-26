@@ -44,6 +44,43 @@ pub fn kept(source: &Client, lanes: &Path) -> Result<Vec<Kept>> {
     Ok(rows?.into_iter().map(kept).collect())
 }
 
+/// Saves one bad row in the way of a run whose data goes elsewhere, and returns it. Its contents
+/// look like numbers and dates, but are texts.
+pub fn keep(sink: &Client, lanes: &Path, stream: &str) -> Result<Row> {
+    lock(sink, &[StreamId { namespace: None, name: stream.into() }], "r")?;
+    let load = StreamLoad {
+        schema: errors_schema(),
+        mode: WriteMode::Replace,
+        key: vec![],
+        changes: false,
+        dedup_cursor: None,
+        alter: vec![],
+        errors: true,
+    };
+    sink.call(Request::Prepare { streams: vec![load] })?;
+    let cell = |field: &Field| match (&field.name[..], &field.ty) {
+        (_, ColumnType::Int64) => Cell::Int(3),
+        (_, ColumnType::Timestamp { .. }) => Cell::Int(1_700_000_000_000_000),
+        ("column_name", _) => Cell::Null,
+        ("raw", _) => Cell::text("007"),
+        ("header", _) => Cell::text("2024-01-01\n"),
+        _ => Cell::text("0123"),
+    };
+    let row: Row = errors_schema().fields.iter().map(cell).collect();
+    let lane = LaneSpec::new(lanes, "keep")?;
+    sink.call(Request::BindLane { lane: lane.clone() })?;
+    let slot = Slot { chunk: 0, stream: 0, partition: 0 };
+    let waiting = sink.send(Request::WriteLane { lane: lane.clone(), slot })?;
+    let mut feed = Feed::connect(&lane, &errors_schema())?;
+    feed.send(std::slice::from_ref(&row))?;
+    feed.finish()?;
+    waiting.wait()?;
+    let _ = std::fs::remove_file(&lane.path);
+    let streams = vec![StreamCommit { staged_rows: 1, state: json!({}) }];
+    sink.call(Request::Commit(CommitSpec { chunk: 0, last: true, streams }))?;
+    Ok(row)
+}
+
 /// Rows for one table, with bad rows for another that commit in the same step.
 pub struct Both<'a> {
     pub table: &'a TableDef,

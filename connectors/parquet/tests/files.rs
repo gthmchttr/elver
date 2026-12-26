@@ -9,13 +9,19 @@ use elver_sdk::arrow::datatypes as arrow;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{client::Client, *};
 use elver_testkit::data::{Cell, Row, TableDef};
-use elver_testkit::errors::{kept, Kept};
+use elver_testkit::errors::{keep, kept, Kept};
 use elver_testkit::lock;
 use elver_testkit::lookup;
 use elver_testkit::peer::{Capture, Feed};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
+use parquet::data_type::{Int96, Int96Type};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
@@ -96,7 +102,9 @@ fn t(v: &str) -> Cell {
 fn read_columns(columns: Vec<(&str, ArrayRef)>, settings: Value, rejected: u64) -> Result<Got> {
     let dir = tempdir()?;
     let path = dir.path().join("t.parquet");
-    put(&path, &encode(&[RecordBatch::try_from_iter(columns).unwrap()], 1000)?)?;
+    let columns = columns.into_iter().map(|(name, array)| (name, array, true));
+    let batch = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+    put(&path, &encode(&[batch], 1000)?)?;
     let mut config = json!({"path": path});
     config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
     read_with(config, "t", 1, rejected)
@@ -241,6 +249,391 @@ fn windows_use_statistics() {
     }
 }
 
+/// A column of texts that the file says are something else.
+fn labelled(name: &str, label: &str, values: &[&str]) -> RecordBatch {
+    let metadata: HashMap<_, _> = [("ARROW:extension:name".to_string(), label.to_string())].into();
+    let field = arrow::Field::new(name, arrow::DataType::Utf8, true).with_metadata(metadata);
+    let schema = Arc::new(arrow::Schema::new(vec![field]));
+    RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(values.to_vec()))]).unwrap()
+}
+
+/// Types that Elver has no name for, but other programs write.
+#[test]
+fn types_of_other_programs() {
+    let wide = arrow::i256::from_i128(-12_345_678);
+    let decimals = Decimal256Array::from(vec![wide]).with_precision_and_scale(50, 3).unwrap();
+    let shared: DictionaryArray<arrow::Int32Type> = vec!["again"].into_iter().collect();
+    let shown = TimestampMillisecondArray::from(vec![-1]).with_timezone("+05:30");
+    let kinds: Vec<(ArrayRef, T, Cell)> = vec![
+        (Arc::new(Int8Array::from(vec![-128])), T::Int16, int(-128)),
+        (Arc::new(UInt8Array::from(vec![255])), T::Int16, int(255)),
+        (Arc::new(UInt16Array::from(vec![65_535])), T::Int32, int(65_535)),
+        (Arc::new(UInt32Array::from(vec![u32::MAX])), T::Int64, int(u32::MAX.into())),
+        (
+            Arc::new(UInt64Array::from(vec![u64::MAX])),
+            T::Decimal { precision: 20, scale: 0 },
+            Cell::decimal(u64::MAX.into()),
+        ),
+        (Arc::new(decimals), T::NumericText, t("-12345.678")),
+        (Arc::new(LargeStringArray::from(vec!["large"])), T::Text, t("large")),
+        (Arc::new(StringViewArray::from(vec!["view"])), T::Text, t("view")),
+        (Arc::new(shared), T::Text, t("again")),
+        (
+            Arc::new(LargeBinaryArray::from(vec![&b"\0\xff"[..]])),
+            T::Binary,
+            Cell::Bytes(vec![0, 255]),
+        ),
+        (Arc::new(Time32SecondArray::from(vec![61])), T::Time, int(61_000_000)),
+        (Arc::new(Time32MillisecondArray::from(vec![61])), T::Time, int(61_000)),
+        (
+            Arc::new(TimestampSecondArray::from(vec![-1])),
+            T::Timestamp { utc: false },
+            int(-1_000_000),
+        ),
+        (Arc::new(shown), T::Timestamp { utc: true }, int(-1000)),
+        (Arc::new(NullArray::new(1)), T::Text, Cell::Null),
+    ];
+    for (array, ty, cell) in kinds {
+        let what = array.data_type().clone();
+        let got = read_columns(vec![("c", array)], json!({}), 0);
+        let got = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((&got.schema.fields[0].ty, &got.rows[0][0]), (&ty, &cell), "{what}");
+    }
+}
+
+/// Values outside of what a lane can carry are bad rows, not other values.
+#[test]
+fn times_that_are_too_large() {
+    let times = TimestampMillisecondArray::from(vec![0, i64::MAX, i64::MIN]);
+    let got = read_columns(vec![("at", Arc::new(times))], json!({}), 2).unwrap();
+    assert_eq!((got.rows, got.rejected.count), (vec![vec![int(0)]], 2));
+    let sample = &got.rejected.samples[0];
+    assert!(sample.contains("row 2, column \"at\": a value that is too large"), "{sample}");
+}
+
+#[test]
+fn times_of_day_finer_than_microseconds() {
+    let read = |how: &str, rejected| {
+        let times = Time64NanosecondArray::from(vec![1000, 1999]);
+        read_columns(vec![("at", Arc::new(times))], json!({"nanoseconds": how}), rejected).unwrap()
+    };
+    let some = read("error", 1);
+    assert_eq!((some.rows, some.rejected.count), (vec![vec![int(1)]], 1));
+    assert_eq!(read("cut", 0).rows, [[int(1)], [int(1)]]);
+    let text = read("text", 0).rows;
+    assert_eq!(text, [[t("00:00:00.000001")], [t("00:00:00.000001999")]]);
+}
+
+/// The zone a file prefers says how to show a time, not when it was.
+#[test]
+fn fine_times_with_a_zone_are_shown_in_utc() {
+    let times = TimestampNanosecondArray::from(vec![1]).with_timezone("+05:30");
+    let settings = json!({"nanoseconds": "text"});
+    let got = read_columns(vec![("at", Arc::new(times))], settings, 0).unwrap();
+    assert_eq!(got.rows, [[t("1970-01-01T00:00:00.000000001Z")]]);
+}
+
+fn json_of(got: &Got) -> Vec<Value> {
+    let parse = |row: &Row| match &row[0] {
+        Cell::Text(text) => serde_json::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}")),
+        Cell::Null => Value::String("no value".into()),
+        other => panic!("{other:?}"),
+    };
+    got.rows.iter().map(parse).collect()
+}
+
+#[test]
+fn structs_are_json_objects() {
+    let field =
+        |name: &str, a: &ArrayRef| Arc::new(arrow::Field::new(name, a.data_type().clone(), true));
+    let amount = Decimal128Array::from(vec![Some(-105), None, Some(0)]);
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("say \"hi\"", Arc::new(StringArray::from(vec![Some("a\n\"b\""), None, Some("")]))),
+        ("flag", Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)]))),
+        ("amount", Arc::new(amount.with_precision_and_scale(5, 2).unwrap())),
+        ("day", Arc::new(Date32Array::from(vec![Some(0), None, Some(1)]))),
+        ("at", Arc::new(TimestampMicrosecondArray::from(vec![Some(1), None, Some(0)]))),
+        ("small", Arc::new(Float32Array::from(vec![Some(0.5), None, Some(-1.0)]))),
+    ];
+    let fields = columns.iter().map(|(n, a)| field(n, a)).collect::<Vec<_>>();
+    let arrays = columns.into_iter().map(|(_, a)| a).collect();
+    let inner = StructArray::new(fields.into(), arrays, Some(vec![true, true, false].into()));
+    let inner: ArrayRef = Arc::new(inner);
+    let outer = StructArray::from(vec![(field("in", &inner), inner)]);
+    let got = read_columns(vec![("s", Arc::new(outer))], json!({}), 0).unwrap();
+    assert_eq!(got.schema.fields[0].ty, T::Json);
+    let nothing = json!({
+        "say \"hi\"": null, "flag": null, "amount": null, "day": null, "at": null, "small": null,
+    });
+    let first = json!({
+        "say \"hi\"": "a\n\"b\"",
+        "flag": true,
+        "amount": -1.05,
+        "day": "1970-01-01",
+        "at": "1970-01-01T00:00:00.000001",
+        "small": 0.5,
+    });
+    assert_eq!(json_of(&got), [json!({"in": first}), json!({"in": nothing}), json!({"in": null})]);
+    // Not a double on the way: the digits are those of the file.
+    assert!(matches!(&got.rows[0][0], Cell::Text(text) if text.contains(":-1.05,")));
+}
+
+#[test]
+fn maps_are_json_objects() {
+    let mut map = MapBuilder::new(None, Int32Builder::new(), Float32Builder::new());
+    for entries in [&[(1, 0.5), (-2, 1.0)][..], &[], &[(3, f32::INFINITY)]] {
+        for (key, value) in entries {
+            map.keys().append_value(*key);
+            map.values().append_value(*value);
+        }
+        map.append(true).unwrap();
+    }
+    map.append(false).unwrap();
+    let got = read_columns(vec![("m", Arc::new(map.finish()))], json!({}), 1).unwrap();
+    assert_eq!(json_of(&got), [json!({"1": 0.5, "-2": 1.0}), json!({}), json!("no value")]);
+    assert!(got.rejected.samples[0].contains("row 3, column \"m\""), "{:?}", got.rejected);
+
+    let mut map =
+        MapBuilder::new(None, StringBuilder::new(), ListBuilder::new(Int64Builder::new()));
+    map.keys().append_value("a\"b");
+    map.values().append_value([Some(1), None]);
+    map.keys().append_value("none");
+    map.values().append_null();
+    map.append(true).unwrap();
+    let got = read_columns(vec![("m", Arc::new(map.finish()))], json!({}), 0).unwrap();
+    assert_eq!(json_of(&got), [json!({"a\"b": [1, null], "none": null})]);
+}
+
+/// Times too fine for Elver do not get past the check by being inside a list.
+#[test]
+fn fine_times_inside_a_list() {
+    let read = |how: &str| {
+        let times = TimestampNanosecondArray::from(vec![1000, 1]);
+        let item = arrow::Field::new("item", times.data_type().clone(), true);
+        let offsets = OffsetBuffer::from_lengths([1, 1]);
+        let list = ListArray::new(Arc::new(item), offsets, Arc::new(times), None);
+        read_columns(vec![("l", Arc::new(list))], json!({"nanoseconds": how}), 1).unwrap()
+    };
+    let got = read("error");
+    assert_eq!(json_of(&got), [json!(["1970-01-01T00:00:00.000001"])]);
+    assert!(got.rejected.samples[0].contains("row 2, column \"l\""), "{:?}", got.rejected);
+    assert_eq!(json_of(&read("text"))[1], json!(["1970-01-01T00:00:00.000000001"]));
+}
+
+/// A file made without Arrow, from the description of its columns.
+fn plain_file(message: &str, days: &[u32]) -> Vec<u8> {
+    let schema = Arc::new(parse_message_type(message).unwrap());
+    let mut out = vec![];
+    let mut writer = SerializedFileWriter::new(&mut out, schema, Default::default()).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    while let Some(mut column) = group.next_column().unwrap() {
+        let time = |day: &u32| {
+            let mut time = Int96::new();
+            time.set_data(1999, 0, *day);
+            time
+        };
+        let times: Vec<_> = days.iter().map(time).collect();
+        column.typed::<Int96Type>().write_batch(&times, None, None).unwrap();
+        column.close().unwrap();
+    }
+    group.close().unwrap();
+    writer.close().unwrap();
+    out
+}
+
+/// Old programs write times that a count of nanoseconds cannot hold.
+#[test]
+fn old_times() {
+    // Julian days: the first of the year 1, 1970 and 9999.
+    let days = [1_721_426, 2_440_588, 5_373_120];
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    put(&path, &plain_file("message m { required int96 at; }", &days)).unwrap();
+    let source = start(Role::Source, json!({"path": path})).unwrap();
+    let day = 86_400_000_000i64;
+    let micros = days.map(|d| (i64::from(d) - 2_440_588) * day + 1);
+    let bounds = open_at(&source, "at").unwrap();
+    // Nothing in the file is a reliable statement about them, so they are read.
+    let max = CursorValue::TimestampMicros { micros: micros[2], utc: false };
+    assert_eq!((bounds.max, bounds.has_nulls), (Some(max), false));
+    let got = read(&source, plan(&source, 1, 0).unwrap()).unwrap();
+    assert_eq!(got.rows, micros.map(|m| [int(m)]));
+}
+
+fn open_at(source: &Client, cursor: &str) -> Result<CursorBounds> {
+    let streams = vec![StreamOpen { stream: id("t"), cursor: Some(cursor.into()) }];
+    match source.call(Request::OpenRead(OpenSpec { streams, mode: ReadMode::Table }))? {
+        Response::ReadOpened(opened) => Ok(opened.cursors[0].clone().unwrap()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn columns_that_cannot_be_told_apart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    let message = "message m { required int96 a; required int96 a; }";
+    put(&path, &plain_file(message, &[2_440_588])).unwrap();
+    let refused = read_with(json!({"path": path}), "t", 1, 0).err().unwrap();
+    assert_eq!(refused.class, ErrorClass::Schema);
+    assert!(refused.message.contains("t.parquet: two columns are named \"a\""), "{refused}");
+}
+
+/// Only some files have finer times, but the column has one type.
+#[test]
+fn times_and_text_of_times_are_text() {
+    let dir = tempdir().unwrap();
+    let add = |name: &str, array: ArrayRef| {
+        let batch = RecordBatch::try_from_iter([("at", array)]).unwrap();
+        put(&dir.path().join("t").join(name), &encode(&[batch], 10).unwrap()).unwrap();
+    };
+    add("1.parquet", Arc::new(TimestampNanosecondArray::from(vec![1])));
+    add("2.parquet", Arc::new(TimestampMicrosecondArray::from(vec![1])));
+    let config = |how: &str| json!({"path": dir.path(), "nanoseconds": how});
+    let mut got = read_with(config("text"), "t", 1, 0).unwrap();
+    got.rows.sort();
+    assert_eq!(got.schema.fields[0].ty, T::Text);
+    let times = ["1970-01-01T00:00:00.000000001", "1970-01-01T00:00:00.000001"];
+    assert_eq!(got.rows, times.map(|v| [t(v)]));
+    assert_eq!(read_with(config("cut"), "t", 1, 0).unwrap().rows, [[int(0)], [int(1)]]);
+}
+
+/// A stream may have more files than a process may have open.
+#[test]
+fn more_files_than_are_kept_open() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("t");
+    fs::create_dir(&folder).unwrap();
+    for i in 0..elver_files::open::HELD as i64 + 20 {
+        let file = encode_rows(&pairs(), &[pair(i, "v")], 10).unwrap();
+        fs::write(folder.join(format!("{i}.parquet")), file).unwrap();
+    }
+    let mut got = read_with(json!({"path": dir.path()}), "t", 3, 0).unwrap().rows;
+    got.sort();
+    let all: Vec<_> = (0..elver_files::open::HELD as i64 + 20).map(|i| pair(i, "v")).collect();
+    assert_eq!(got, all);
+}
+
+#[test]
+fn keys_must_be_columns() {
+    let dir = tempdir().unwrap();
+    let add = |name: &str, columns: &[(&str, T)], row: Row| {
+        let file = encode_rows(&table(columns), &[row], 10).unwrap();
+        put(&dir.path().join(name), &file).unwrap();
+    };
+    let discover = |settings: Value| {
+        let mut config = json!({"path": dir.path()});
+        config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+        match start(Role::Source, config)?.call(Request::Discover)? {
+            Response::Streams { streams } => Ok(streams),
+            other => panic!("{other:?}"),
+        }
+    };
+    let refused = |settings: Value| -> Error { discover(settings).err().expect("refused") };
+    fs::create_dir(dir.path().join("empty")).unwrap();
+    let nothing = refused(json!({}));
+    assert!(nothing.message.starts_with("no Parquet files found at"), "{nothing}");
+
+    add("a/1.parquet", &[("id", T::Int64), ("v", T::Text)], vec![int(1), t("x")]);
+    add("b/1.parquet", &[("w", T::Text)], vec![t("y")]);
+    let keys: Vec<_> =
+        discover(json!({"key": "id"})).unwrap().into_iter().map(|s| s.primary_key).collect();
+    assert_eq!(keys, [vec!["id".to_string()], vec![]]);
+    for (key, why) in [
+        (json!("ID"), "key names \"ID\", which no stream has"),
+        (json!({"b": "id"}), "stream \"b\" has no column \"id\"; it has w"),
+        (json!({"c": "id"}), "the streams are a, b"),
+    ] {
+        let refused = refused(json!({"key": key}));
+        assert_eq!(refused.class, ErrorClass::Config);
+        assert!(refused.message.contains(why), "{refused}");
+    }
+    // Each file must have the key, or its rows would have none.
+    add("a/2.parquet", &[("v", T::Text)], vec![t("z")]);
+    let missing = refused(json!({"key": {"a": "id"}}));
+    assert_eq!(missing.class, ErrorClass::Schema);
+    assert!(missing.message.contains("a/2.parquet: no key column \"id\""), "{missing}");
+}
+
+/// Statistics are optional. Without them, the same rows are found by reading.
+#[test]
+fn windows_without_statistics() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    let batch = |at: Vec<Option<i64>>| {
+        let ids = Int64Array::from_iter_values(0..at.len() as i64);
+        let columns: Vec<(&str, ArrayRef)> =
+            vec![("id", Arc::new(ids)), ("at", Arc::new(Int64Array::from(at)))];
+        RecordBatch::try_from_iter(columns).unwrap()
+    };
+    let batch = batch(vec![Some(3), None, Some(9), Some(5), Some(7)]);
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(2))
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let mut file = vec![];
+    let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    put(&path, &file).unwrap();
+    let source = start(Role::Source, json!({"path": path})).unwrap();
+    let bounds = open_at(&source, "at").unwrap();
+    assert_eq!((bounds.max, bounds.has_nulls), (Some(CursorValue::Int(9)), true));
+    let spec = |cursor: &str, value, include_nulls| ReadSpec {
+        // The cursor itself is not asked for.
+        columns: Some(vec!["id".into()]),
+        window: Some(Window {
+            cursor: cursor.into(),
+            lower: Some(Bound { value, inclusive: false }),
+            upper: Some(Bound { value: CursorValue::Int(8), inclusive: true }),
+            include_nulls,
+        }),
+        target_partitions: 1,
+        max_rejected: 0,
+        required: vec![],
+        keep_rejected: false,
+    };
+    let rows = |include_nulls| {
+        let spec = spec("at", CursorValue::Int(3), include_nulls);
+        let response = source.call(Request::PlanRead { stream: 0, spec }).unwrap();
+        let Response::ReadPlan(plan) = response else { panic!() };
+        let mut rows = read(&source, plan).unwrap().rows;
+        rows.sort();
+        rows
+    };
+    assert_eq!(rows(true), [[int(1)], [int(3)], [int(4)]]);
+    let source = start(Role::Source, json!({"path": path})).unwrap();
+    open_at(&source, "at").unwrap();
+    for (spec, why) in [
+        (spec("at", CursorValue::Text("3".into()), false), "the saved cursor does not match"),
+        (spec("gone", CursorValue::Int(3), false), "there is no column \"gone\""),
+    ] {
+        let refused = source.call(Request::PlanRead { stream: 0, spec }).unwrap_err();
+        assert!(refused.message.contains(why), "{refused}");
+    }
+}
+
+#[test]
+fn columns_that_cannot_be_a_cursor() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    let open = |batch: RecordBatch| {
+        put(&path, &encode(&[batch], 10).unwrap()).unwrap();
+        open_at(&start(Role::Source, json!({"path": path})).unwrap(), "c")
+    };
+    let column = |array: ArrayRef| open(RecordBatch::try_from_iter([("c", array)]).unwrap());
+    let double = column(Arc::new(Float64Array::from(vec![1.0]))).unwrap_err();
+    assert!(double.message.contains("column \"c\": a double cannot be a cursor"), "{double}");
+    let flag = column(Arc::new(BooleanArray::from(vec![true]))).unwrap_err();
+    assert!(flag.message.contains("a cursor must be a whole number"), "{flag}");
+    // By its value, not by its text.
+    let numbers = open(labelled("c", "elver.numeric", &["9", "10.50", "1"])).unwrap();
+    assert_eq!(numbers.max, Some(CursorValue::Decimal("10.5".into())));
+    let words = open(labelled("c", "elver.numeric", &["9", "ten"])).unwrap_err();
+    assert_eq!(words.class, ErrorClass::BadData);
+    assert!(words.message.contains("a value is not a number"), "{words}");
+}
+
 #[test]
 fn files_that_are_no_parquet() {
     let good = encode_rows(&pairs(), &[pair(1, "one"), pair(2, "two")], 10).unwrap();
@@ -346,6 +739,7 @@ fn layout(path: &std::path::Path) -> (Vec<Compression>, Vec<i64>) {
 fn row_groups_and_compression() {
     for (name, codec) in [
         ("snappy", Compression::SNAPPY),
+        ("gzip", Compression::GZIP(Default::default())),
         ("lz4", Compression::LZ4_RAW),
         ("none", Compression::UNCOMPRESSED),
     ] {
@@ -450,6 +844,28 @@ fn a_replace_in_chunks_goes_on_after_a_crash() {
         assert_eq!(status.last_commit.unwrap().run_id, "long");
         assert!(chunk(&l, 1, true).is_err());
         assert_eq!(rows().len(), 3);
+    }
+}
+
+/// Bad rows have a place of their own, wherever the data goes, and can be read from there.
+#[test]
+fn saved_rows_are_found_again() {
+    let dir = tempdir().unwrap();
+    for (path, file) in [
+        ("out", "out/t_errors/t_errors-000001.parquet"),
+        ("{stream}.parquet", "t_errors.parquet"),
+        ("one.parquet", "t_errors.parquet"),
+    ] {
+        let dir = dir.path().join(path.replace(['{', '}'], ""));
+        fs::create_dir(&dir).unwrap();
+        let config = json!({"path": dir.join(path), "compression": "gzip"});
+        let row = keep(&start(Role::Errors, config.clone()).unwrap(), &dir, "t_errors").unwrap();
+        assert!(dir.join(file).exists(), "{file}");
+
+        let saved = start(Role::Saved, config).unwrap();
+        open(&saved, "t_errors", ReadMode::Table).unwrap();
+        let got = read(&saved, plan(&saved, 1, 0).unwrap()).unwrap();
+        assert_eq!((got.schema, got.rows), (errors_schema(), vec![row]), "{file}");
     }
 }
 

@@ -5,6 +5,7 @@ mod common;
 use common::{content, put, read_files, visible};
 use elver_sdk::protocol::{client::Client, *};
 use elver_testkit::data::{Cell, Row, TableDef};
+use elver_testkit::errors::keep;
 use elver_testkit::lock;
 use elver_testkit::lookup;
 use elver_testkit::peer::{Capture, Feed};
@@ -732,6 +733,28 @@ fn a_replace_in_chunks_goes_on_after_a_crash() {
         assert_eq!(status.last_commit.unwrap().run_id, "long");
         assert!(chunk(&l, 1, true).is_err());
         assert_eq!(rows().len(), 3);
+    }
+}
+
+/// Bad rows have a place of their own, wherever the data goes, and can be read from there.
+#[test]
+fn saved_rows_are_found_again() {
+    let dir = tempdir().unwrap();
+    for (path, file) in [
+        ("out", "out/t_errors/t_errors-000001.ndjson"),
+        ("{stream}.json", "t_errors.json"),
+        ("one.jsonl.gz", "t_errors.jsonl.gz"),
+    ] {
+        let dir = dir.path().join(path.replace(['{', '}'], ""));
+        fs::create_dir(&dir).unwrap();
+        let config = json!({"path": dir.join(path)});
+        let row = keep(&start(Role::Errors, config.clone()).unwrap(), &dir, "t_errors").unwrap();
+        assert!(dir.join(file).exists(), "{file}");
+
+        let saved = start(Role::Saved, config).unwrap();
+        open(&saved, "t_errors", ReadMode::Table).unwrap();
+        let got = read(&saved, plan(&saved, 1, 0).unwrap()).unwrap();
+        assert_eq!((names(&got.schema), got.rows), (names(&errors_schema()), vec![row]), "{file}");
     }
 }
 
