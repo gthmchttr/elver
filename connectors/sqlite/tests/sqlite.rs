@@ -1009,7 +1009,7 @@ fn wrong_settings_and_names_are_explained() {
     };
     for (more, words) in [
         (json!({ "path": "" }), "path must name a database file"),
-        (json!({ "busy_timeout": -1 }), "busy_timeout must not be negative"),
+        (json!({ "busy_timeout": -1 }), "\"busy_timeout\" must be a whole number, 0 or more"),
         (json!({ "types": { "t.d": "datum" } }), "\"t.d\" has an unknown type; the types are"),
         (json!({ "types": { "t.d": "decimal(4)x" } }), "\"t.d\" has an unknown type"),
         (json!({ "types": { "t.d": 5 } }), "\"t.d\" has an unknown type"),

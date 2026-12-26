@@ -18,7 +18,7 @@ use elver_sdk::protocol::{
 };
 use elver_sdk::reject::{json_object, json_value};
 use elver_sdk::rows::is_json;
-use elver_sdk::sql::{condition, literal, not_own, quote, Table};
+use elver_sdk::sql::{condition, literal, not_own, quote, Cursor, Table};
 use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -209,34 +209,17 @@ impl Relation {
     }
 }
 
-/// What a column can be compared as, if it can be a cursor.
-enum Cursor {
-    Int,
-    Decimal,
-    Date,
-    Timestamp { utc: bool },
-    Text,
-}
-
 fn cursor_kind(column: &Column) -> Result<Cursor> {
-    let kind = match (column.duck.as_str(), column.read.as_ref().map(|r| &r.ty)) {
-        (_, Some(T::Int16 | T::Int32 | T::Int64)) => Cursor::Int,
-        ("UBIGINT" | "HUGEINT" | "UHUGEINT" | "BIGNUM", _) | (_, Some(T::Decimal { .. })) => {
-            Cursor::Decimal
-        }
-        (_, Some(T::Date)) => Cursor::Date,
-        (_, Some(T::Timestamp { utc })) => Cursor::Timestamp { utc: *utc },
-        ("VARCHAR", Some(T::Text)) => Cursor::Text,
-        _ => {
-            let why = format!(
-                "column {:?} of type {} cannot be a cursor; use a number, date, timestamp or \
-                 text column",
-                column.name, column.duck
-            );
-            return Err(Error::config(why));
-        }
+    let ty = column.read.as_ref().map(|r| &r.ty);
+    let kind = match (column.duck.as_str(), ty) {
+        // They are numbers here, whatever they are read as.
+        ("UBIGINT" | "HUGEINT" | "UHUGEINT" | "BIGNUM", _) => Some(Cursor::Decimal),
+        ("VARCHAR", Some(T::Text)) => Some(Cursor::Text),
+        // Other types do not sort as the text they are read as.
+        (_, Some(T::Text | T::NumericText)) => None,
+        (_, ty) => ty.and_then(Cursor::of),
     };
-    Ok(kind)
+    kind.ok_or_else(|| Cursor::refused(&column.name, &column.duck))
 }
 
 fn cursor_bounds(
@@ -271,19 +254,9 @@ fn cursor_bounds(
         let why = format!("cursor column {cursor:?} holds infinity, which no window can end at");
         return Err(Error::new(ErrorClass::BadData, why));
     }
-    let number = |v: &str| v.parse().map_err(|_| Error::fatal(format!("unreadable cursor {v}")));
-    let max = max.map(|v| -> Result<CursorValue> {
-        Ok(match kind {
-            Cursor::Int => CursorValue::Int(number(&v)?),
-            Cursor::Decimal => CursorValue::Decimal(v),
-            Cursor::Date => CursorValue::Date(number(&v)? as i32),
-            Cursor::Timestamp { utc } => CursorValue::TimestampMicros { micros: number(&v)?, utc },
-            Cursor::Text => CursorValue::Text(v),
-        })
-    });
     let unique = keys(db, connection, &relation.table, "IN ('PRIMARY KEY', 'UNIQUE')")?;
     Ok(CursorBounds {
-        max: max.transpose()?,
+        max: max.map(|v| kind.value(v)).transpose()?,
         unique: unique.iter().any(|k| k.len() == 1 && k[0] == column.name),
         has_nulls: nulls.as_deref() != Some("0"),
     })

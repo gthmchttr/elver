@@ -1,6 +1,53 @@
 //! The rows a source has to read, as SQL.
 
-use crate::protocol::{Bound, Error, Result, Window};
+use crate::protocol::{Bound, ColumnType, CursorValue, Error, Result, Window};
+
+/// What the values of a cursor column are compared as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Cursor {
+    Int,
+    Decimal,
+    Date,
+    Timestamp { utc: bool },
+    Text,
+}
+
+impl Cursor {
+    /// `None` if a column of this type cannot be a cursor.
+    pub fn of(ty: &ColumnType) -> Option<Self> {
+        Some(match ty {
+            ColumnType::Int16 | ColumnType::Int32 | ColumnType::Int64 => Self::Int,
+            ColumnType::Decimal { .. } | ColumnType::NumericText => Self::Decimal,
+            ColumnType::Date => Self::Date,
+            ColumnType::Timestamp { utc } => Self::Timestamp { utc: *utc },
+            ColumnType::Text => Self::Text,
+            _ => return None,
+        })
+    }
+
+    /// The error for a column that cannot be one. `ty` is its type in the database.
+    pub fn refused(column: &str, ty: &str) -> Error {
+        Error::config(format!(
+            "column {column:?} of type {ty} cannot be a cursor; use a whole number, decimal, date, \
+             timestamp or text column"
+        ))
+    }
+
+    /// A value the database gave as text: a date as days since 1970, a timestamp as microseconds.
+    pub fn value(self, text: String) -> Result<CursorValue> {
+        let number = || {
+            let bad = |_| Error::fatal("the database did not answer with a number for a cursor");
+            text.parse::<i64>().map_err(bad)
+        };
+        Ok(match self {
+            Self::Int => CursorValue::Int(number()?),
+            Self::Date => CursorValue::Date(number()? as i32),
+            Self::Timestamp { utc } => CursorValue::TimestampMicros { micros: number()?, utc },
+            Self::Decimal => CursorValue::Decimal(text),
+            Self::Text => CursorValue::Text(text),
+        })
+    }
+}
 
 /// The condition for the rows inside a window. `column` is the quoted cursor column, `compared` how
 /// it is compared, usually the same. `value` is a bound as SQL, or `None` if it is of another type
@@ -34,7 +81,21 @@ pub fn condition(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::CursorValue;
+
+    #[test]
+    fn values_are_read_as_their_column_is_compared() {
+        let value = |ty, text: &str| Cursor::of(&ty).unwrap().value(text.into());
+        let utc = ColumnType::Timestamp { utc: true };
+        assert_eq!(value(ColumnType::Int16, "7").unwrap(), CursorValue::Int(7));
+        assert_eq!(value(ColumnType::Date, "-1").unwrap(), CursorValue::Date(-1));
+        let micros = CursorValue::TimestampMicros { micros: 5, utc: true };
+        assert_eq!(value(utc.clone(), "5").unwrap(), micros);
+        let exact = CursorValue::Decimal("1.50".into());
+        assert_eq!(value(ColumnType::NumericText, "1.50").unwrap(), exact);
+        assert_eq!(value(ColumnType::Text, "x").unwrap(), CursorValue::Text("x".into()));
+        value(utc, "infinity").unwrap_err();
+        assert_eq!(Cursor::of(&ColumnType::Float64), None);
+    }
 
     #[test]
     fn windows_become_conditions() {

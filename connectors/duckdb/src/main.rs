@@ -34,6 +34,7 @@ impl Connector for DuckDb {
                 )
                 .shared(),
                 Setting::optional("threads", Int, "threads DuckDB uses; by default one per core")
+                    .at_least(1)
                     .shared(),
             ]
         };

@@ -43,7 +43,8 @@ pub fn sink_settings() -> Vec<Setting> {
         )
         .default("zstd"),
         Setting::optional("row_group_rows", SettingKind::Int, "most rows in one row group")
-            .default(500_000),
+            .default(500_000)
+            .at_least(1),
     ];
     [own, Place::layout()].concat()
 }
@@ -79,10 +80,9 @@ pub fn sink(config: &Value) -> Result<Writing<Format>> {
     #[derive(Deserialize)]
     struct Raw {
         compression: Codec,
-        row_group_rows: i64,
+        row_group_rows: usize,
     }
     let raw: Raw = parse(config)?;
-    let rows = usize::try_from(raw.row_group_rows).ok().filter(|n| *n > 0);
     let format = Format {
         compression: match raw.compression {
             Codec::Zstd => Compression::ZSTD(ZstdLevel::default()),
@@ -91,8 +91,7 @@ pub fn sink(config: &Value) -> Result<Writing<Format>> {
             Codec::Lz4 => Compression::LZ4_RAW,
             Codec::None => Compression::UNCOMPRESSED,
         },
-        row_group_rows: rows
-            .ok_or_else(|| Error::config("row_group_rows must be a whole number, 1 or more"))?,
+        row_group_rows: raw.row_group_rows,
     };
     // Files are never compressed as a whole.
     let mut config = config.clone();

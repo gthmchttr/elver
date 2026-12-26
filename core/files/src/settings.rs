@@ -56,7 +56,7 @@ struct RawFind {
     #[serde(default = "yes")]
     infer_types: bool,
     #[serde(default)]
-    sample_rows: i64,
+    sample_rows: u64,
     key: Option<Value>,
 }
 
@@ -95,7 +95,8 @@ impl Find {
             on("infer_types", Bool, "work out the other types; if false they are text")
                 .default(true),
             on("sample_rows", Int, "rows of each stream looked at for that; 0 for all")
-                .default(10_000),
+                .default(10_000)
+                .at_least(0),
             on("key", Json, "columns that identify a row, or the same for each stream"),
         ];
         out.retain(|s| optional || s.name != "infer_types");
@@ -130,7 +131,7 @@ impl Find {
             partitions: raw.partitions,
             types: raw.types.as_ref().map(types).transpose()?.unwrap_or_default(),
             infer_types: raw.infer_types,
-            sample_rows: match count("sample_rows", raw.sample_rows)? {
+            sample_rows: match raw.sample_rows {
                 0 => u64::MAX,
                 n => n,
             },
@@ -139,10 +140,6 @@ impl Find {
             own_key: false,
         })
     }
-}
-
-pub fn count(name: &str, n: i64) -> Result<u64> {
-    u64::try_from(n).map_err(|_| Error::config(format!("{name} cannot be negative")))
 }
 
 /// Something said about columns, for every stream or for one of them.
@@ -231,7 +228,7 @@ struct RawPlace {
     path: String,
     compression: Option<Compress>,
     partition_by: Option<Value>,
-    max_file_rows: Option<i64>,
+    max_file_rows: Option<u64>,
     max_file_size: Option<Value>,
 }
 
@@ -303,7 +300,8 @@ impl Place {
                 "columns that get folders like country=IN; year(c), month(c), day(c) and hour(c) \
                  divide by time",
             ),
-            Setting::optional("max_file_rows", Int, "begin a new file after this many rows"),
+            Setting::optional("max_file_rows", Int, "begin a new file after this many rows")
+                .at_least(1),
             Setting::optional(
                 "max_file_size",
                 Json,
@@ -349,11 +347,7 @@ impl Place {
             }
             partition_by.push(by);
         }
-        let max_rows = match raw.max_file_rows {
-            None => u64::MAX,
-            Some(n) if n > 0 => n.unsigned_abs(),
-            Some(_) => return Err(Error::config("max_file_rows must be more than 0")),
-        };
+        let max_rows = raw.max_file_rows.unwrap_or(u64::MAX);
         let max_bytes = raw.max_file_size.as_ref().map(size).transpose()?.unwrap_or(u64::MAX);
         let place =
             Self { path: template, one_file, compression, partition_by, max_rows, max_bytes };

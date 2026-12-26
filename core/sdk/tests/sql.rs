@@ -882,7 +882,8 @@ fn a_reported_count_must_match_and_never_stands_for_the_keys_of_a_merge() {
 fn a_column_that_allowed_null_still_does_after_a_replace() {
     for swap in [false, true] {
         let db = Db::with(Switches { swap, ..Switches::default() });
-        let load = |v_nullable| load(Replace, &[("id", Int64, false), ("v", Text, v_nullable)], &[]);
+        let load =
+            |v_nullable| load(Replace, &[("id", Int64, false), ("v", Text, v_nullable)], &[]);
         db.load("r1", &load(true), &[json!([1, "old"])]).unwrap();
         db.load("r2", &load(false), &[json!([2, "new"])]).unwrap();
         assert_eq!(db.table("t"), ["2 new"]);

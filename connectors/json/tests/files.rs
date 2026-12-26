@@ -766,7 +766,7 @@ fn settings_are_checked() {
     for (role, settings, part) in [
         (Role::Source, json!({"records": "a..b"}), "data.items"),
         (Role::Source, json!({"types": {"a": "strng"}}), "type of \"a\""),
-        (Role::Source, json!({"sample_rows": -1}), "negative"),
+        (Role::Source, json!({"sample_rows": -1}), "0 or more"),
         (Role::Sink, json!({"path": "x-{stream}.dat"}), "must end in .ndjson, .jsonl or .json"),
         (Role::Sink, json!({"path": "x.json", "compression": "gzip"}), "file name"),
     ] {

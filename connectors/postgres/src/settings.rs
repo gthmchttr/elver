@@ -67,7 +67,7 @@ pub fn connection() -> Vec<Setting> {
             Text,
             "server name, address or socket directory; default localhost",
         ),
-        Setting::optional("port", Int, "default 5432"),
+        Setting::optional("port", Int, "default 5432").between(1, 65_535),
         Setting::optional("database", Text, "default: the name of the user"),
         Setting::optional("user", Text, "default postgres"),
         Setting::optional("password", Text, "password of the user").secret(),
@@ -83,7 +83,8 @@ pub fn connection() -> Vec<Setting> {
         ),
         Setting::optional("sslcert", Text, "PEM file with a client certificate; needs sslkey"),
         Setting::optional("sslkey", Text, "PEM file with the key of the client certificate"),
-        Setting::optional("connect_timeout", Int, "seconds to wait for one server; default 10"),
+        Setting::optional("connect_timeout", Int, "seconds to wait for one server; default 10")
+            .between(1, 3600),
     ];
     all.into_iter().map(Setting::shared).collect()
 }
@@ -148,16 +149,15 @@ impl Settings {
                 s.set(name, value)?;
             }
         }
-        if let Some(port) = config["port"].as_i64() {
-            let bad = |_| Error::config("setting \"port\" must be between 1 and 65535");
-            let port = u16::try_from(port).map_err(bad)?;
+        if let Some(port) = config["port"].as_u64() {
+            let port = port as u16;
             if s.hosts.is_empty() {
                 s.hosts.push((String::new(), port));
             }
             s.hosts.iter_mut().for_each(|h| h.1 = port);
         }
-        if let Some(seconds) = config["connect_timeout"].as_i64() {
-            s.connect_timeout = Duration::from_secs(seconds.clamp(1, 3600) as u64);
+        if let Some(seconds) = config["connect_timeout"].as_u64() {
+            s.connect_timeout = Duration::from_secs(seconds);
         }
         cert = config["sslcert"].as_str().map(String::from).or(cert);
         key = config["sslkey"].as_str().map(String::from).or(key);

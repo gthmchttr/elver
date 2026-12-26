@@ -23,9 +23,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(config: &Value) -> Result<Self> {
         let path = file::path(config, &[":", "file:"])?;
-        let seconds = config["busy_timeout"].as_i64().unwrap_or(10);
-        let seconds = u64::try_from(seconds)
-            .map_err(|_| Error::config("busy_timeout must not be negative"))?;
+        let seconds = config["busy_timeout"].as_u64().unwrap_or(10);
         Ok(Self { path, busy_timeout: Duration::from_secs(seconds) })
     }
 
