@@ -40,6 +40,8 @@ fn store(path: &Path, v: &impl Serialize) -> Result<()> {
 struct Dir {
     #[serde(skip)]
     refuse: Option<ByStream<Option<String>>>,
+    #[serde(skip)]
+    filters: Option<ByStream<Option<String>>>,
     dir: PathBuf,
     /// Milliseconds to sleep per batch.
     slow: u64,
@@ -50,7 +52,15 @@ impl Dir {
         let dir = serde_json::from_value(config.all()?.clone());
         let mut dir: Self = dir.map_err(|e| Error::config(e.to_string()))?;
         dir.refuse = Some(config.each(|c| Ok(c["refuse"].as_str().map(String::from)))?);
+        dir.filters = Some(config.each(|c| Ok(c["where"].as_str().map(String::from)))?);
         Ok(dir)
+    }
+
+    /// The only condition it knows is `id < n`.
+    fn filter(&self, stream: &StreamId) -> Result<Option<(String, Option<i64>)>> {
+        let filter = self.filters.as_ref().map(|f| f.of(stream)).transpose()?.cloned().flatten();
+        let below = |f: &String| f.strip_prefix("id < ").and_then(|n| n.parse().ok());
+        Ok(filter.map(|f| (f.clone(), below(&f))))
     }
 
     /// Fails for a stream that has its own reason to.
@@ -163,8 +173,10 @@ impl Connector for Table {
                 .shared(),
             Setting::optional("refuse", SettingKind::Text, "Why a stream cannot be used"),
         ];
+        let mut source_settings = settings.clone();
+        source_settings.push(elver_sdk::sql::Where::setting());
         let caps = Capabilities {
-            source_settings: settings.clone(),
+            source_settings,
             sink_settings: settings,
             max_readers: Some(3),
             ..Capabilities::default()
@@ -200,14 +212,23 @@ impl Source for Dir {
     }
     fn discover(&self, _: &Cancel) -> Result<Vec<StreamInfo>> {
         let tables: Tables = load(&self.dir.join("source.json"))?;
-        let info = |(name, t): (String, SourceTable)| StreamInfo {
-            id: StreamId { namespace: None, name },
-            schema: t.schema(),
-            primary_key: t.key(),
-            est_rows: Some(t.rows.len() as u64),
-            est_bytes: None,
+        let info = |(name, t): (String, SourceTable)| -> Result<StreamInfo> {
+            let id = StreamId { namespace: None, name };
+            let filter = self.filter(&id)?.map(|(condition, below)| Filter {
+                condition,
+                refused: below.is_none().then(|| "no such condition".into()),
+                no_resume: None,
+            });
+            Ok(StreamInfo {
+                id,
+                schema: t.schema(),
+                primary_key: t.key(),
+                est_rows: Some(t.rows.len() as u64),
+                est_bytes: None,
+                filter,
+            })
         };
-        Ok(tables.into_iter().map(info).collect())
+        tables.into_iter().map(info).collect()
     }
     fn open(&self, spec: &OpenSpec, _: &Cancel) -> Result<Box<dyn Snapshot>> {
         self.transient("open")?;
@@ -215,7 +236,12 @@ impl Source for Dir {
         let mut all: Tables = load(&self.dir.join("source.json"))?;
         let mut take = |s: &StreamOpen| {
             self.refused(&s.stream)?;
-            all.remove(&s.stream.name).ok_or_else(|| Error::config("no such table"))
+            let table = all.remove(&s.stream.name);
+            let mut table = table.ok_or_else(|| Error::config("no such table"))?;
+            if let Some((_, below)) = self.filter(&s.stream)? {
+                table.rows.retain(|r| below.is_none_or(|n| r.0 < n));
+            }
+            Ok(table)
         };
         Ok(Box::new(View {
             dir: self.clone(),
