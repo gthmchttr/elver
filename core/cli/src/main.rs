@@ -280,7 +280,6 @@ fn main() -> ExitCode {
     code.into()
 }
 
-/// The first signal cancels, which leaves everything in order. The second one does not wait.
 /// Files a connector may need to have open. macOS allows a program 256 unless it asks for more.
 const OPEN_FILES: u64 = 4096;
 
@@ -296,6 +295,7 @@ fn allow_files() {
     }
 }
 
+/// The first signal cancels, which leaves everything in order. The second one does not wait.
 fn listen(ui: &Arc<Ui>, cancel: &Cancel) -> std::io::Result<()> {
     let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
     let (ui, cancel) = (ui.clone(), cancel.clone());
