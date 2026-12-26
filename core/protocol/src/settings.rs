@@ -131,6 +131,11 @@ pub fn validate(settings: &[Setting], config: Value) -> Result<Value> {
         }
     }
     for name in config.keys().filter(|n| settings.iter().all(|s| s.name != **n)) {
+        if name == "where" {
+            let why = "\"where\" is only for a source that is a database; files are read whole";
+            problems.push(why.into());
+            continue;
+        }
         let near = settings.iter().map(|s| (distance(name, &s.name), &s.name)).min();
         problems.push(match near.filter(|(d, _)| *d <= 2) {
             Some((_, near)) => format!("unknown setting {name:?}, did you mean {near:?}?"),
@@ -220,5 +225,8 @@ mod tests {
             assert!(e.contains(part), "{part} not in {e}");
         }
         assert!(!e.contains("hunter"), "{e}");
+        let e = validate(&settings(), json!({"host": "h", "password": "p", "where": "a > 1"}));
+        let e = e.unwrap_err().message;
+        assert_eq!(e, "\"where\" is only for a source that is a database; files are read whole");
     }
 }

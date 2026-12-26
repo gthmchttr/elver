@@ -102,6 +102,7 @@ impl Source for SourceConfig {
             primary_key: vec!["id".into()],
             est_rows: Some(self.rows as u64),
             est_bytes: None,
+            filter: None,
         }])
     }
     fn open(&self, _: &OpenSpec, _: &Cancel) -> Result<Box<dyn Snapshot>> {

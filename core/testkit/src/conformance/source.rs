@@ -31,6 +31,11 @@ pub(super) const CASES: &[Case] = &[
         needs: &[Cursor, ReadTable, Source],
         run: windows,
     },
+    Case {
+        name: "only the rows that a filter leaves are read",
+        needs: &[ReadTable, Cursor, Source],
+        run: filters,
+    },
     Case { name: "resume delivers every later change", needs: &[Resume, Source], run: resume },
     Case { name: "resume in bounded steps", needs: &[Resume, Source], run: bounded },
     Case { name: "no change falls between two reads", needs: &[Resume, Source], run: between },
@@ -532,6 +537,129 @@ fn windows(ctx: &Ctx) -> CheckResult {
             drive::finish(&source)?;
             same(&expected, &got.rows, &table.schema, &format!("{ty:?} {window:?}"))?;
         }
+    }
+    Ok(Done::Checked)
+}
+
+/// Conditions that mean the same in every SQL, and the rows for which they are true.
+type Condition = (&'static str, fn(Option<i64>, &str) -> bool);
+
+const CONDITIONS: [Condition; 6] = [
+    ("n = 3 OR v = 'it''s (-- not'", |n, v| n == Some(3) || v == "it's (-- not"),
+    ("n > 10 -- AND n < 20", |n, _| n.is_some_and(|n| n > 10)),
+    ("NOT (n > 10)", |n, _| n.is_some_and(|n| n <= 10)),
+    ("n IS NULL OR n < 2 /* (few */", |n, _| n.is_none_or(|n| n < 2)),
+    ("NULL IS NOT NULL", |_, _| false),
+    ("n IN (SELECT 2 UNION SELECT 5)", |n, _| matches!(n, Some(2 | 5))),
+];
+
+/// What no database takes, or would change the statement around it.
+const NO_CONDITIONS: [&str; 10] = [
+    "no_such_column = 1",
+    "id =",
+    "id > 1) OR (id < 5",
+    "id > 1; SELECT 1",
+    "id > 1 /*",
+    "id > 1) /*",
+    "id > 1) --",
+    "id > 1 ORDER BY id",
+    "v = 'open",
+    "count(*) > 1",
+];
+
+fn filters(ctx: &Ctx) -> CheckResult {
+    if !ctx.caps().source_settings.iter().any(|s| s.name == "where") {
+        return Ok(Done::NotTested("the source has no setting `where`".into()));
+    }
+    let columns = [("id", T::Int64), ("n", T::Int64), ("v", T::Text)];
+    let table = TableDef::new("filtered", &columns, &["id"]);
+    let row = |id: i64| {
+        let n = if id % 7 == 0 { Cell::Null } else { Cell::Int(id % 40) };
+        vec![Cell::Int(id), n, Cell::text(if id % 9 == 0 { "it's (-- not" } else { "v" })]
+    };
+    let (table, rows) = seed(ctx, &table, &(0..2000).map(row).collect::<Vec<_>>())?;
+    let own = |stream: &str, filter: Option<&str>| StreamSettings {
+        stream: drive::stream_id(stream),
+        settings: serde_json::json!({ "where": filter }),
+    };
+    let number = |cell: &Cell| if let Cell::Int(v) = cell { Some(*v) } else { None };
+    for (condition, holds) in CONDITIONS {
+        let source = Conn::source_with(ctx, vec![own("filtered", Some(condition))])?;
+        let found = drive::discover(&source)?.into_iter().find(|s| s.id.name == "filtered");
+        let filter = found.and_then(|s| s.filter);
+        let right = filter.as_ref().is_some_and(|f| f.condition == condition);
+        ensure!(right, "discover says {filter:?} about the filter {condition:?}");
+        let refused = filter.and_then(|f| f.refused);
+        ensure!(refused.is_none(), "{condition:?} is refused: {refused:?}");
+        let kept = |r: &&Row| holds(number(&r[1]), if let Cell::Text(v) = &r[2] { v } else { "" });
+        let kept: Vec<Row> = rows.iter().filter(kept).cloned().collect();
+        for (cursor, column) in [("id", 0), ("n", 1)] {
+            let bound = |v| Some(Bound { value: CursorValue::Int(v), inclusive: false });
+            let part = |include_nulls| Window {
+                cursor: cursor.into(),
+                lower: bound(1),
+                upper: bound(30),
+                include_nulls,
+            };
+            for window in [None, Some(part(false)), Some(part(true))] {
+                let inside = |r: &&Row| match (&window, number(&r[column])) {
+                    (None, _) => true,
+                    (Some(w), None) => w.include_nulls,
+                    (Some(_), Some(v)) => 1 < v && v < 30,
+                };
+                let expected: Vec<Row> = kept.iter().filter(inside).cloned().collect();
+                for partitions in [1, 4] {
+                    let bounds =
+                        drive::open(&source, &[&table], Some(cursor), ReadMode::Table)?.remove(0);
+                    let values = || kept.iter().map(|r| number(&r[column]));
+                    let max = bounds.as_ref().and_then(|b| b.max.clone());
+                    let highest = values().flatten().max().map(CursorValue::Int);
+                    ensure!(max == highest, "{condition:?}: the highest {cursor} is {max:?}");
+                    let nulls = values().any(|v| v.is_none());
+                    let same_nulls = bounds.is_some_and(|b| b.has_nulls == nulls);
+                    ensure!(same_nulls, "{condition:?}: wrong about nulls in {cursor}");
+                    let spec = ReadSpec { window: window.clone(), ..read_spec(partitions) };
+                    let plan = drive::plan(&source, 0, spec)?;
+                    let (parts, _) = drive::read_partitions(&source, 0, &plan)?;
+                    let got = arrange(&table, &plan, parts)?;
+                    drive::finish(&source)?;
+                    let what = format!("{condition:?}, {partitions} partitions, {window:?}");
+                    same(&expected, &got.rows, &table.schema, &what)?;
+                }
+            }
+        }
+    }
+
+    for condition in NO_CONDITIONS {
+        let source = Conn::source_with(ctx, vec![own("filtered", Some(condition))])?;
+        let found = drive::discover(&source)?.into_iter().find(|s| s.id.name == "filtered");
+        let refused = found.and_then(|s| s.filter).and_then(|f| f.refused);
+        let named = refused.is_some_and(|why| why.contains("filtered"));
+        ensure!(named, "discover does not say that {condition:?} is wrong for the table");
+        match drive::open(&source, &[&table], None, ReadMode::Table) {
+            Ok(_) => ensure!(false, "a read with the filter {condition:?} was opened"),
+            Err(e) => ensure!(e.class == ErrorClass::Config, "not a config error: {e:?}"),
+        }
+    }
+
+    // One for all, except where a stream says otherwise.
+    let (other, others) = seed(ctx, &pairs("unfiltered"), &many(0..9, "u"))?;
+    let all = vec![own("*", Some("n = 3")), own("unfiltered", None)];
+    let source = Conn::source_with(ctx, all)?;
+    let found = drive::discover(&source)?;
+    let filter = |name: &str| found.iter().find(|s| s.id.name == name).map(|s| s.filter.clone());
+    ensure!(filter("unfiltered") == Some(None), "null does not take the filter away");
+    let (got, _) = read(&source, &other, &[], ReadMode::Table, 2)?;
+    same(&others, &got, &other.schema, "a stream without the filter of the others")?;
+    let kept: Vec<Row> = rows.iter().filter(|r| r[1] == Cell::Int(3)).cloned().collect();
+    let (got, _) = read(&source, &table, &[], ReadMode::Table, 2)?;
+    same(&kept, &got, &table.schema, "a filter for all streams")?;
+
+    if filter("filtered").flatten().is_some_and(|f| f.no_resume.is_some()) {
+        let mode = ReadMode::Resume { position: None, max_rows: None };
+        let resumed = drive::open(&source, &[&table], None, mode);
+        let refused = resumed.is_err_and(|e| e.class == ErrorClass::Config);
+        ensure!(refused, "a filter must not be ignored when reading changes");
     }
     Ok(Done::Checked)
 }
