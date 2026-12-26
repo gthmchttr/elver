@@ -171,6 +171,8 @@ impl Place {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(self.bin().join("elver"));
         c.args(args).current_dir(self.dir.path()).env_clear();
+        // Where a measured program writes what it ran.
+        c.envs(std::env::vars_os().filter(|(name, _)| name == "LLVM_PROFILE_FILE"));
         c.env("PATH", "/usr/bin:/bin").env("ELVER_BASE_URL", format!("{}/", self.url));
         c
     }
