@@ -53,7 +53,7 @@ impl Connector for Csv {
         Ok(Box::new(elver_files::sink::Files(writes)))
     }
     fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
-        let config = Place::saved(config, &config::ENDINGS)?.map(|_, config| {
+        let config = Place::saved(config, &config::ENDINGS)?.map(|config| {
             let mut config = config.clone();
             if config["header"] == false {
                 let names = errors_schema().fields.into_iter().map(|f| f.name);

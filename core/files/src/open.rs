@@ -143,7 +143,7 @@ pub fn key<'a>(
     let key: Vec<_> = own.unwrap_or(&find.key.all).iter().map(|(k, ())| k).collect();
     let missing = |c: &&String| !columns.contains(&c.as_str());
     // Settings for all streams may name columns that only some have.
-    let must = key.iter().copied().filter(|_| stream.only || own.is_some());
+    let must = key.iter().copied().filter(|_| stream.only || find.own_key || own.is_some());
     if let Some(c) = types.chain(must).find(missing) {
         let names = columns[..columns.len().min(20)].join(", ");
         return Err(Error::config(format!("stream {name:?} has no column {c:?}; it has {names}")));
@@ -166,7 +166,6 @@ pub fn discover<F: Looked, R>(
     for (name, entries) in streams.into_iter().filter(|(_, files)| !files.is_empty()) {
         let est_bytes = Some(entries.iter().map(|f| f.size).sum());
         let read = reads.of(&id(&name))?;
-        let only = only || read.find.exact;
         // As if it was the first each time, since nothing is kept.
         let view = view(Wanted { name: &name, entries, known: &[], only, first: true }, read)?;
         out.push(StreamInfo {
@@ -306,7 +305,7 @@ fn attempt<F: Looked, R>(
         }
         let known = done.map_or(&[][..], |d| &d.columns);
         let read = reads.of(&id(name))?;
-        let only = before.len() == 1 || read.find.exact;
+        let only = before.len() == 1;
         views.push(view(Wanted { name, entries, known, only, first: i == 0 }, read)?);
     }
     if listing()? != before {

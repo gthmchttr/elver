@@ -445,7 +445,8 @@ struct Table {
     rows: Vec<Row>,
     /// Chunks of an unfinished replace, by run.
     pending: Option<(String, Vec<Row>)>,
-    receipts: Vec<CommitReceipt>,
+    /// With the pipeline that made the commit.
+    receipts: Vec<(String, CommitReceipt)>,
 }
 
 /// Staged rows by chunk, stream and partition, so that order within a lane is kept.
@@ -454,6 +455,7 @@ type Staged = Arc<Mutex<BTreeMap<(u32, u32, u32), Vec<Row>>>>;
 struct Locked {
     config: Config,
     names: Vec<String>,
+    pipeline: String,
     run_id: String,
     loads: Mutex<Vec<StreamLoad>>,
     staged: Staged,
@@ -466,7 +468,7 @@ impl elver_sdk::Sink for Config {
     }
     fn lock(
         &self,
-        _: &str,
+        pipeline: &str,
         streams: &[StreamId],
         run_id: &str,
         _: &Cancel,
@@ -481,6 +483,7 @@ impl elver_sdk::Sink for Config {
         Ok(Box::new(Locked {
             config: self.clone(),
             names: streams.iter().map(|s| s.name.clone()).collect(),
+            pipeline: pipeline.into(),
             run_id: run_id.into(),
             loads: Mutex::default(),
             staged: Staged::default(),
@@ -577,6 +580,9 @@ impl Locked {
         let mut db = self.load()?;
         Ok(self.names.iter().map(|n| f(db.tables.remove(n).unwrap_or_default())).collect())
     }
+    fn ours(&self, receipt: &(String, CommitReceipt)) -> bool {
+        receipt.0 == self.pipeline || self.config.faulty("any_pipeline")
+    }
     fn stored(&self, mut receipt: CommitReceipt) -> CommitReceipt {
         if self.config.faulty("wrong_count") {
             receipt.rows += 1;
@@ -624,14 +630,16 @@ impl Locked {
 
 impl Target for Locked {
     fn status(&self) -> Result<Vec<TargetStatus>> {
-        self.each(|mut t| TargetStatus {
+        self.each(|t| TargetStatus {
             schema: t.schema,
-            last_commit: t.receipts.pop().map(|r| self.stored(r)),
+            last_commit: t.receipts.into_iter().rfind(|r| self.ours(r)).map(|r| self.stored(r.1)),
         })
     }
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
-        let wanted = |r: &CommitReceipt| r.run_id == run_id && r.chunk == chunk;
-        self.each(|t| t.receipts.into_iter().find(wanted).map(|r| self.stored(r)))
+        let wanted = |r: &(String, CommitReceipt)| {
+            self.ours(r) && r.1.run_id == run_id && r.1.chunk == chunk
+        };
+        self.each(|t| t.receipts.into_iter().find(wanted).map(|r| self.stored(r.1)))
     }
     fn prepare(&self, streams: &[StreamLoad], _: &[SchemaRef]) -> Result<()> {
         *self.loads.lock().unwrap() = streams.to_vec();
@@ -691,7 +699,11 @@ impl Target for Locked {
         }
         for (i, name) in self.names.iter().enumerate() {
             if i == 0 || !self.config.faulty("partial_receipts") {
-                db.tables.entry(name.clone()).or_default().receipts.push(receipts[i].clone());
+                db.tables
+                    .entry(name.clone())
+                    .or_default()
+                    .receipts
+                    .push((self.pipeline.clone(), receipts[i].clone()));
             }
         }
         store(&path, &db)?;

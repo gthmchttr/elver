@@ -27,14 +27,8 @@ pub fn errors(
     cancel: &Cancel,
 ) -> Result<Outcome, Vec<Failure>> {
     let (table, one) = table(pipeline, stream)?;
-    // Only this stream matters, so what it has for itself is as if it was for all.
-    let mut pipeline = pipeline.clone();
-    pipeline.streams.clear();
-    if let (Some(all), Some(own)) = (pipeline.sink.settings.as_object_mut(), one.own.to.as_object())
-    {
-        all.extend(own.clone());
-    }
-    let pipeline = &pipeline;
+    // The connector is told which one to look for.
+    let pipeline = &Pipeline { streams: vec![one], ..pipeline.clone() };
     let end = &pipeline.sink;
     connectors.require(&[&end.connector])?;
     let fail = |e: Error| {
@@ -58,7 +52,10 @@ pub fn errors(
         }
         Err(e) => return Err(fail(e)),
     };
-    let namespace = |f: &StreamInfo| table.namespace.is_none() || f.id.namespace == table.namespace;
+    let namespace = |f: &StreamInfo| {
+        // Not every connector has schemas.
+        [&table.namespace, &f.id.namespace].contains(&&None) || f.id.namespace == table.namespace
+    };
     let ours = |f: &&StreamInfo| {
         let has = |name: &str| f.schema.fields.iter().any(|c| c.name == name);
         f.id.name == table.name

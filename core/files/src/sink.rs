@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
-/// Receipts kept. Only the outcome of the latest commits is ever in doubt.
+/// Receipts kept for each pipeline. Only the outcome of the latest commits is ever in doubt.
 const RECEIPTS: usize = 20;
 const HOME: &str = ".elver";
 
@@ -103,7 +103,7 @@ struct State {
     stream: Option<StreamId>,
     schema: Option<Schema>,
     /// The latest last.
-    receipts: Vec<CommitReceipt>,
+    receipts: Vec<Kept>,
     /// Number of the newest file in a folder.
     sequence: u64,
     /// The names of its folders for values.
@@ -115,6 +115,13 @@ struct State {
     grown: Option<PathBuf>,
     /// The staged file, relative to `stage/`, whose disappearance is the commit of this state.
     staged: Option<PathBuf>,
+}
+
+/// A receipt belongs to the pipeline that made the commit. Others may load the same target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Kept {
+    pipeline: String,
+    receipt: CommitReceipt,
 }
 
 /// Chunks of a replace that are committed but not visible yet.
@@ -166,6 +173,7 @@ struct Stage<B> {
 struct Locked<F: Format> {
     config: Place,
     format: F,
+    pipeline: String,
     run_id: String,
     stream: StreamId,
     names: Names,
@@ -253,7 +261,7 @@ impl<F: Format> elver_sdk::Sink for Files<F> {
 
     fn lock(
         &self,
-        _: &str,
+        pipeline: &str,
         streams: &[StreamId],
         run_id: &str,
         _: &Cancel,
@@ -295,6 +303,7 @@ impl<F: Format> elver_sdk::Sink for Files<F> {
             format,
             number: Arc::default(),
             config,
+            pipeline: pipeline.into(),
             run_id: run_id.into(),
             stream: stream.clone(),
             target,
@@ -532,8 +541,6 @@ impl<F: Format> Locked<F> {
         next.staged = staged.strip_prefix(&stage).ok().map(PathBuf::from);
         next.stream = Some(self.stream.clone());
         next.partition_by = self.partition_by();
-        let excess = next.receipts.len().saturating_sub(RECEIPTS);
-        next.receipts.drain(..excess);
         sync(parent(staged))?;
         sync(&stage)?;
         // The folders themselves may be new.
@@ -552,6 +559,25 @@ impl<F: Format> Locked<F> {
         Ok(next)
     }
 
+    fn keep(&self, state: &mut State, new: impl IntoIterator<Item = CommitReceipt>) {
+        let kept = |receipt| Kept { pipeline: self.pipeline.clone(), receipt };
+        state.receipts.extend(new.into_iter().map(kept));
+        let ours = |k: &Kept| k.pipeline == self.pipeline;
+        let count = state.receipts.iter().filter(|k| ours(k)).count();
+        let mut excess = count.saturating_sub(RECEIPTS);
+        state.receipts.retain(|k| {
+            let drop = excess > 0 && ours(k);
+            excess -= usize::from(drop);
+            !drop
+        });
+    }
+
+    /// The receipts of this pipeline.
+    fn receipts<'a>(&self, state: &'a State) -> impl DoubleEndedIterator<Item = &'a CommitReceipt> {
+        let ours = state.receipts.iter().filter(|k| k.pipeline == self.pipeline);
+        ours.map(|k| &k.receipt).collect::<Vec<_>>().into_iter()
+    }
+
     fn partition_by(&self) -> Vec<String> {
         self.config.partition_by.iter().map(By::name).collect()
     }
@@ -565,14 +591,12 @@ impl<F: Format> Locked<F> {
     ) -> Result<State> {
         let mut next = self.state.lock().unwrap().clone();
         let news = next.schema.is_none() || load.altered;
-        next.receipts.push(receipt);
+        self.keep(&mut next, [receipt]);
         next.schema = Some(load.schema.clone());
         next.stream = Some(self.stream.clone());
         (next.staged, next.grown) = (None, None);
         if tree.rows.load(SeqCst) == 0 && !news {
             // Nothing to show, only a receipt to keep. No file for that.
-            let excess = next.receipts.len().saturating_sub(RECEIPTS);
-            next.receipts.drain(..excess);
             store(&self.home.join("state.json"), &next).map_err(unknown)?;
             return Ok(next);
         }
@@ -637,7 +661,7 @@ impl<F: Format> Locked<F> {
             return Ok((None, Some(pending)));
         }
         let mut next = self.state.lock().unwrap().clone();
-        next.receipts.extend(pending.receipts);
+        self.keep(&mut next, pending.receipts);
         next.grown = None;
         next.schema = Some(load.schema.clone());
         if self.config.one_file {
@@ -763,7 +787,7 @@ impl<F: Format> Target for Locked<F> {
     fn status(&self) -> Result<Vec<TargetStatus>> {
         let (state, pending) = (self.state.lock().unwrap(), self.pending.lock().unwrap());
         let chunk = pending.as_ref().and_then(|p| p.receipts.last());
-        let last_commit = chunk.or(state.receipts.last()).cloned();
+        let last_commit = chunk.or(self.receipts(&state).next_back()).cloned();
         // Nobody can forbid nulls in a file, so they are always possible.
         let mut schema = state.schema.clone();
         schema.iter_mut().flat_map(|s| &mut s.fields).for_each(|f| f.nullable = true);
@@ -772,7 +796,7 @@ impl<F: Format> Target for Locked<F> {
 
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
         let (state, pending) = (self.state.lock().unwrap(), self.pending.lock().unwrap());
-        let mut all = pending.iter().flat_map(|p| &p.receipts).chain(&state.receipts);
+        let mut all = pending.iter().flat_map(|p| &p.receipts).chain(self.receipts(&state));
         Ok(vec![all.find(|r| r.run_id == run_id && r.chunk == chunk).cloned()])
     }
 

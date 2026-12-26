@@ -974,6 +974,9 @@ fn saved_rows_are_found_again() {
         (d.join("own"), "own/t_errors/t_errors-000001.csv", false, true),
         (d.join("tab/{stream}.tsv"), "tab/t_errors.tsv", true, true),
         (d.join("own/one.csv"), "own/t_errors.csv", true, true),
+        // The name of the file is not that of the stream.
+        (d.join("x/own-{stream}.csv"), "x/own-t_errors.csv", true, false),
+        (d.join("y/{table}-x.csv"), "y/t_errors-x.csv", true, true),
     ] {
         let config = json!({"path": path, "header": header, "null": "-"});
         let sink = if own {
@@ -1022,7 +1025,8 @@ fn saved_rows_are_found_again() {
         sink.call(Request::Commit(CommitSpec { chunk: 0, last: true, streams })).unwrap();
         assert!(d.join(file).exists(), "{file}");
 
-        let saved = start(Role::Saved, config).unwrap();
+        let config = json!({"path": path, "header": header, "null": "-"});
+        let saved = start_with(Role::Saved, &config, &[("t_errors", Value::Null)]).unwrap();
         open(&saved, "t_errors", ReadMode::Table).unwrap();
         let got = read(&saved, plan(&saved, 1, 0).unwrap()).unwrap();
         assert_eq!(names(&got.schema), names(&errors_schema()));
@@ -1201,6 +1205,20 @@ fn every_stream_is_read_with_its_own_settings() {
         ("old", json!({"path": dir.path().join("more"), "types": {"price": "decimal(5,2)"}})),
     ];
     let source = start_with(Role::Source, &config, &own).unwrap();
+    // Types for all streams still may name a column that only some have.
+    let all = json!({"types": {"price": "text"}});
+    let paths = [
+        ("a", json!({"path": dir.path().join("in/a.csv"), "key": "id"})),
+        ("old", json!({"path": dir.path().join("more")})),
+    ];
+    let some = start_with(Role::Source, &all, &paths).unwrap();
+    let Response::Streams { streams } = some.call(Request::Discover).unwrap() else { panic!() };
+    assert_eq!(names(&streams[0].schema), ["id", "v"]);
+    assert_eq!((&*streams[0].primary_key[0], &streams[1].schema.fields[1].ty), ("id", &T::Text));
+    let missing = [("a", json!({"types": {"price": "text"}}))];
+    let refused = start_with(Role::Source, &config, &missing).unwrap().call(Request::Discover);
+    assert!(refused.unwrap_err().message.contains("has no column \"price\""));
+
     source.call(Request::Check).unwrap();
     let Response::Streams { streams } = source.call(Request::Discover).unwrap() else { panic!() };
     let found: Vec<_> = streams.iter().map(|s| (&*s.id.name, names(&s.schema))).collect();

@@ -104,9 +104,9 @@ impl std::fmt::Display for Lsn {
 impl std::str::FromStr for Lsn {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self> {
-        let half = |s: &str| u64::from(u32::from_str_radix(s, 16).unwrap_or_default());
+        let half = |s: &str| u32::from_str_radix(s, 16).map(u64::from).map_err(|_| garbled());
         let (high, low) = s.split_once('/').ok_or_else(garbled)?;
-        Ok(Self(half(high) << 32 | half(low)))
+        Ok(Self(half(high)? << 32 | half(low)?))
     }
 }
 
@@ -1014,5 +1014,19 @@ impl Snapshot for Later {
     fn finish(&self) -> Result<ReadEnd> {
         let position = serde_json::to_value(&self.position).map_err(|_| garbled())?;
         Ok(ReadEnd { position: Some(position), more: self.more })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_is_read_whole_or_refused() {
+        let lsn: Lsn = "16/B374D848".parse().unwrap();
+        assert_eq!((lsn.0, lsn.to_string()), (0x16_B374_D848, "16/B374D848".into()));
+        for bad in ["", "16", "16/", "x/1", "1/FFFFFFFFF"] {
+            assert!(bad.parse::<Lsn>().is_err(), "{bad}");
+        }
     }
 }

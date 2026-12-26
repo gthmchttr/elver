@@ -210,6 +210,10 @@ fn a_lock_that_is_not_exclusive_is_caught() {
     caught_by("no_lock", "the lock is exclusive");
 }
 #[test]
+fn receipts_of_other_pipelines_are_caught() {
+    caught_by("any_pipeline", "receipts and state come back with the lock");
+}
+#[test]
 fn ignoring_cancel_is_caught() {
     caught_by("ignore_cancel", "cancel stops a blocked read");
 }

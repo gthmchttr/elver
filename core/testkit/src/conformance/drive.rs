@@ -107,9 +107,17 @@ impl Put {
 }
 
 pub fn lock(sink: &Conn, names: &[&str], run_id: &str) -> Result<Vec<TargetStatus>> {
+    lock_for("conformance", sink, names, run_id)
+}
+
+pub fn lock_for(
+    pipeline: &str,
+    sink: &Conn,
+    names: &[&str],
+    run_id: &str,
+) -> Result<Vec<TargetStatus>> {
     let streams = names.iter().map(|n| stream_id(n)).collect();
-    let request =
-        Request::LockTarget { pipeline: "conformance".into(), streams, run_id: run_id.into() };
+    let request = Request::LockTarget { pipeline: pipeline.into(), streams, run_id: run_id.into() };
     match sink.call(request)? {
         Response::Locked { streams } => Ok(streams),
         other => unexpected(other),

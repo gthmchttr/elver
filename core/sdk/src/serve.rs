@@ -259,7 +259,7 @@ impl<'a> Session<'a> {
                     Role::Saved => {
                         self.capabilities.require(Feature::Source)?;
                         let known = &self.capabilities.source_settings;
-                        config.map(|_, config| {
+                        config.map(|config| {
                             let mut config = config.clone();
                             if let Some(all) = config.as_object_mut() {
                                 all.retain(|k, v| {

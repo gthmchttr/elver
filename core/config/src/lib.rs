@@ -92,9 +92,7 @@ impl Pipeline {
             Role::Source => self.streams.iter().map(|s| (s.source.clone(), &s.own.from)).collect(),
             // Bad rows may be saved in the same commit.
             Role::Sink => targets.chain(errors).collect(),
-            Role::Errors => errors.collect(),
-            // Those are looked at one by one.
-            Role::Saved => vec![],
+            Role::Errors | Role::Saved => errors.collect(),
         };
         let own = |(stream, settings): (StreamId, &Value)| StreamSettings {
             stream,
@@ -102,7 +100,8 @@ impl Pipeline {
         };
         let mut streams: Vec<_> = settings.into_iter().map(own).collect();
         // Those without any are named too, or they could get what `all` or `schema.*` has.
-        if streams.iter().all(|s| s.settings.is_null()) {
+        // For saved rows they say which to look for.
+        if role != Role::Saved && streams.iter().all(|s| s.settings.is_null()) {
             streams.clear();
         }
         Request::Configure { role, config: self.end(role).settings.clone(), streams }

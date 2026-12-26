@@ -16,7 +16,7 @@ pub mod traits;
 
 pub use arrow;
 pub use cancel::Cancel;
-pub use config::{ByStream, Config};
+pub use config::{ByStream, Config, Own};
 pub use elver_protocol as protocol;
 pub use lane::LaneWriter;
 pub use protocol::{Error, ErrorClass, Result};

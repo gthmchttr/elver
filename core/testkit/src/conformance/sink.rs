@@ -233,6 +233,30 @@ fn receipts(ctx: &Ctx) -> CheckResult {
     }
     ensure!(drive::lookup(&sink, "never", 0)?.is_none(), "found a commit that never happened");
     ensure!(drive::lookup(&sink, "first", 1)?.is_none(), "found a chunk that never happened");
+    drop(sink);
+
+    // Another pipeline may load the same target, and each goes on from its own last commit.
+    let other = Conn::sink(ctx)?;
+    let status = drive::lock_for("other", &other, &["kept"], "other")?;
+    ensure!(
+        status[0].last_commit.is_none(),
+        "another pipeline was told of {:?}",
+        status[0].last_commit
+    );
+    ensure!(drive::lookup(&other, "first", 0)?.is_none(), "found a commit of another pipeline");
+    let puts = [Put::new(&table, mode, many(0..2, "other"))];
+    drive::prepare(&other, &puts, &status)?;
+    let staged = drive::write_all(&other, &puts, 0)?;
+    let theirs = drive::commit(&other, "other", drive::commit_spec(0, true, &staged, &state))?;
+    drop(other);
+    for (pipeline, last) in [("conformance", stored.last()), ("other", theirs.last())] {
+        let status = drive::lock_for(pipeline, &Conn::sink(ctx)?, &["kept"], "reader")?;
+        ensure!(
+            status[0].last_commit.as_ref() == last,
+            "{pipeline:?} was told of {:?}, its last commit was {last:?}",
+            status[0].last_commit
+        );
+    }
     Ok(Done::Checked)
 }
 

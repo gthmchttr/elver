@@ -27,8 +27,9 @@ pub struct Find {
     pub infer_types: bool,
     pub sample_rows: u64,
     pub key: PerStream<()>,
-    /// The columns named are for just one stream, so all of them must be there.
-    pub exact: bool,
+    /// `types` or `key` is for just one stream, so it must have all of these columns.
+    pub own_types: bool,
+    pub own_key: bool,
 }
 
 /// How to read a stream.
@@ -58,9 +59,6 @@ struct RawFind {
     sample_rows: i64,
     key: Option<Value>,
 }
-
-/// Not a setting, so no user can have set it.
-const EXACT: &str = "";
 
 fn yes() -> bool {
     true
@@ -110,20 +108,16 @@ impl Find {
         format: impl Fn(&Value) -> Result<F>,
     ) -> Result<ByStream<Reading<F>>> {
         let all = config.each(|c| Ok(c.clone()))?;
-        let own = config.map(|who, config| {
-            let mut config = config.clone();
-            let Some(stream) = who.filter(|w| w.name != "*") else { return Ok(config) };
-            let same = |name: &str| all.all().is_some_and(|all| all[name] == config[name]);
-            let (path, exact) = (same("path"), !same("types") || !same("key"));
-            if !path {
-                config["stream"] = stream.name.clone().into();
+        config.each_own(|own, config| {
+            let mut read = Reading { find: Self::new(config)?, format: format(config)? };
+            if let Some(own) = own.filter(|o| o.stream.name != "*") {
+                let find = &mut read.find;
+                if all.all().is_none_or(|all| all["path"] != config["path"]) {
+                    find.stream = Some(own.stream.name.clone());
+                }
+                (find.own_types, find.own_key) = (own.sets("types"), own.sets("key"));
             }
-            config[EXACT] = exact.into();
-            Ok(config)
-        })?;
-        own.each(|c| {
-            let exact = c[EXACT] == true;
-            Ok(Reading { find: Self { exact, ..Self::new(c)? }, format: format(c)? })
+            Ok(read)
         })
     }
 
@@ -141,7 +135,8 @@ impl Find {
                 n => n,
             },
             key: raw.key.as_ref().map(key).transpose()?.unwrap_or_default(),
-            exact: false,
+            own_types: false,
+            own_key: false,
         })
     }
 }
@@ -378,17 +373,29 @@ impl Place {
         self
     }
 
-    /// The settings to read saved bad rows with, from what a source knows of the sink's.
+    /// The settings to read saved bad rows with, from what a source knows of the sink's. If they
+    /// are for one stream, just that is there.
     pub fn saved(config: &Config, endings: &[&str]) -> Result<Config> {
-        config.map(|_, config| Self::saved_in(config.clone(), endings))
+        let each = config.each_own(|own, config| {
+            Self::saved_in(own.map(|o| o.stream), config.clone(), endings)
+        })?;
+        let mut each: Vec<_> = each.iter().map(|(_, config)| config).collect();
+        let one = each.pop().ok_or_else(|| Error::config("path is missing"))?;
+        Ok(Config::from_value(one.clone()))
     }
 
-    fn saved_in(mut config: Value, endings: &[&str]) -> Result<Value> {
+    fn saved_in(stream: Option<&StreamId>, mut config: Value, endings: &[&str]) -> Result<Value> {
         let place = Self::new(&config, endings)?.for_errors();
         // Nothing is guessed: a content that looks like a number or a date is still text.
         let text = ["id", "source", "column_name", "reason", "raw", "format", "header"];
         let types = text.map(|c| (c.to_string(), Value::from("text"))).into_iter();
-        config["path"] = place.path.pattern().into();
+        config["path"] = match stream {
+            None => place.path.pattern().into(),
+            Some(stream) => {
+                config["stream"] = stream.name.clone().into();
+                place.target(stream)?.to_string_lossy().into()
+            }
+        };
         config["types"] = types.collect::<serde_json::Map<_, _>>().into();
         Ok(config)
     }

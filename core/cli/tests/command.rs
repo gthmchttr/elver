@@ -839,6 +839,9 @@ fn saved_rows_are_found_by_the_name_of_their_stream() {
     read_back(&p, "[t: { as: people }]", &tables);
     assert_eq!((&*raw("t"), &*raw("people")), ("people\n", "people\n"));
     has(&p.elver(&["errors", "e.yaml", "x"]).code(2).err, &["the file has no stream \"x\""]);
+    // The destination may have no schemas.
+    read_back(&p, "[t: { as: main.x }]", &tables);
+    assert_eq!((&*raw("t"), &*raw("main.x")), ("x\n", "x\n"));
     read_back(&p, "all", &tables);
     assert_eq!(raw("x"), "x\n");
     let said = p.elver(&["errors", "e.yaml", "mine"]).code(2);

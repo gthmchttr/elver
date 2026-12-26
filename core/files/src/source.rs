@@ -244,7 +244,8 @@ impl<F: Format> Files<F> {
             });
         }
         let own_types = config.types.one.get(name).into_iter().flatten();
-        let own_types = own_types.chain(config.types.all.iter().filter(|_| stream.only));
+        let own_types =
+            own_types.chain(config.types.all.iter().filter(|_| stream.only || config.own_types));
         if !F::HEADER {
             for (name, _) in own_types.clone() {
                 at.entry(name.clone()).or_insert_with(|| {

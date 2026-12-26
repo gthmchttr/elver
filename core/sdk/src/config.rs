@@ -12,8 +12,24 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct Config {
     streams: ByStream<Value>,
+    /// What each of [`ByStream::own`] sets itself.
+    given: Vec<Vec<String>>,
     /// Also by whoever has changed a copy.
     asked: Arc<AtomicBool>,
+}
+
+/// A stream with settings of its own.
+#[derive(Debug, Clone, Copy)]
+pub struct Own<'a> {
+    pub stream: &'a StreamId,
+    given: &'a [String],
+}
+
+impl Own<'_> {
+    /// Whether this one is for the stream itself, and not also for all or those of a schema.
+    pub fn sets(&self, name: &str) -> bool {
+        self.given.iter().any(|n| n == name)
+    }
 }
 
 /// Something for all streams, and for those that have their own.
@@ -30,8 +46,10 @@ impl Config {
         config: Value,
         streams: Vec<StreamSettings>,
     ) -> Result<Self> {
-        let mut own = vec![];
+        let (mut own, mut given) = (vec![], vec![]);
         for StreamSettings { stream, settings } in streams {
+            let set = settings.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null());
+            given.push(set.map(|(name, _)| name.clone()).collect());
             let merged = merge(accepted, &config, settings);
             let merged = merged.and_then(|config| settings::validate(accepted, config));
             own.push((stream.clone(), merged.map_err(|e| e.context(shown(&stream)))?));
@@ -47,13 +65,13 @@ impl Config {
         }
         // Without any that a stream may set, there is nothing to ask for.
         let asked = Arc::new(accepted.iter().all(|s| s.shared).into());
-        Ok(Self { streams: ByStream { all, own }, asked })
+        Ok(Self { streams: ByStream { all, own }, given, asked })
     }
 
     /// Without any for single streams.
     pub fn from_value(config: Value) -> Self {
         let streams = ByStream { all: Ok(config), own: vec![] };
-        Self { streams, asked: Arc::default() }
+        Self { streams, given: vec![], asked: Arc::default() }
     }
 
     /// For settings that are [`shared`](Setting::shared).
@@ -65,13 +83,26 @@ impl Config {
 
     /// Reads the settings of every stream.
     pub fn each<T>(&self, read: impl Fn(&Value) -> Result<T>) -> Result<ByStream<T>> {
-        self.asked.store(true, Relaxed);
-        self.streams.map(|_, config| read(config))
+        self.each_own(|_, config| read(config))
     }
 
-    /// Changes the settings. `None` stands for those of all streams.
-    pub fn map(&self, change: impl Fn(Option<&StreamId>, &Value) -> Result<Value>) -> Result<Self> {
-        Ok(Self { streams: self.streams.map(change)?, asked: self.asked.clone() })
+    /// The same, also saying what is the stream's own. `None` stands for the settings of all.
+    pub fn each_own<T>(
+        &self,
+        read: impl Fn(Option<Own<'_>>, &Value) -> Result<T>,
+    ) -> Result<ByStream<T>> {
+        self.asked.store(true, Relaxed);
+        self.streams.map(|i, config| read(i.map(|i| self.own(i)), config))
+    }
+
+    fn own(&self, i: usize) -> Own<'_> {
+        Own { stream: &self.streams.own[i].0, given: &self.given[i] }
+    }
+
+    /// Changes the settings.
+    pub fn map(&self, change: impl Fn(&Value) -> Result<Value>) -> Result<Self> {
+        let streams = self.streams.map(|_, config| change(config))?;
+        Ok(Self { streams, given: self.given.clone(), asked: self.asked.clone() })
     }
 
     /// Whether settings of single streams went unnoticed.
@@ -81,9 +112,9 @@ impl Config {
 }
 
 impl<T> ByStream<T> {
-    fn map<U>(&self, f: impl Fn(Option<&StreamId>, &T) -> Result<U>) -> Result<ByStream<U>> {
-        let own = self.own.iter().map(|(stream, value)| {
-            let value = f(Some(stream), value).map_err(|e| e.context(shown(stream)))?;
+    fn map<U>(&self, f: impl Fn(Option<usize>, &T) -> Result<U>) -> Result<ByStream<U>> {
+        let own = self.own.iter().enumerate().map(|(i, (stream, value))| {
+            let value = f(Some(i), value).map_err(|e| e.context(shown(stream)))?;
             Ok((stream.clone(), value))
         });
         let all = match &self.all {
