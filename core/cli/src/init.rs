@@ -1,6 +1,6 @@
 //! `elver init`: a pipeline file to start from.
 
-use crate::connectors::{failure, Connector, Connectors, VARIABLE};
+use crate::connectors::{failure, Connector, Connectors};
 use crate::ui::{clean, Ui};
 use crate::{shell_word, Outcome};
 use elver_config::Pipeline;
@@ -105,9 +105,10 @@ pub fn init(
     unknown.dedup();
     if !unknown.is_empty() {
         let note = format!(
-            "Not installed: {}, so its settings are missing from the file. Put the connector next \
-             to elver, in a directory named by {VARIABLE}, or in PATH.",
-            unknown.join(", ")
+            "Not installed: {}, so its settings are missing from the file. To install it: elver \
+             install {}",
+            unknown.join(", "),
+            unknown.join(" ")
         );
         writeln!(out, "{}", style.warn(&style.wrap(&note, 0))).unwrap();
     }

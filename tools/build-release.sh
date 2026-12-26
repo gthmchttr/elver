@@ -3,10 +3,10 @@
 # almalinux:8 container of release.yml, with the repository as working directory and a Rust
 # toolchain mounted at /rust.
 #
-# Usage: tools/build-release.sh OUT_DIR < <(python3 tools/release.py projects)
+# Usage: tools/build-release.sh OUT_DIR PROGRAM PROJECT_DIR
 set -eu
 
-out="$1"
+out="$1" program="$2" project="$3"
 # The newer compiler links what old systems' libstdc++ lacks into the program, as DuckDB's own
 # builds do.
 dnf -y -q install gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ gcc-toolset-14-binutils cmake make
@@ -18,14 +18,11 @@ set -u
 export PATH="/rust/bin:$PATH"
 
 mkdir -p "$out"
-while read -r program project; do
-    cargo build --release --locked --manifest-path "$project/Cargo.toml" \
-        --target-dir /tmp/release-target --bin "$program" </dev/null
-    cp "/tmp/release-target/release/$program" "$out/$program"
-    # It must load here: every library and symbol version it asks for has to exist.
-    if ldd "$out/$program" 2>&1 | grep 'not found'; then
-        echo "build-release.sh: $program does not load on the build system" >&2
-        exit 1
-    fi
-done
-"$out/elver" --version
+cargo build --release --locked --manifest-path "$project/Cargo.toml" \
+    --target-dir /tmp/release-target --bin "$program"
+cp "/tmp/release-target/release/$program" "$out/$program"
+# It must load here: every library and symbol version it asks for has to exist.
+if ldd "$out/$program" 2>&1 | grep 'not found'; then
+    echo "build-release.sh: $program does not load on the build system" >&2
+    exit 1
+fi

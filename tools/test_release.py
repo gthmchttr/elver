@@ -1,3 +1,4 @@
+import json
 import os
 import pathlib
 import shutil
@@ -21,15 +22,14 @@ def write(root, rel, text):
     path.write_text(text)
 
 
-def tree(root, core="0.0.1", member="version.workspace = true", connector="0.0.1"):
-    write(root, "core/Cargo.toml",
-          f'[workspace]\nmembers = ["cli"]\n[workspace.package]\nversion = "{core}"\n')
-    write(root, "core/cli/Cargo.toml", f'[package]\nname = "elver-cli"\n{member}\n')
+def tree(root, elver="0.2.0", connector="0.1.1"):
+    write(root, "core/cli/Cargo.toml", f'[package]\nname = "elver-cli"\nversion = "{elver}"\n')
+    write(root, "core/protocol/src/lib.rs",
+          "pub const PROTOCOL: Version = Version { major: 0, minor: 3 };\n")
     write(root, "connectors/index.toml", '[[connector]]\nname = "csv"\npath = "connectors/csv"\n')
     write(root, "connectors/csv/Cargo.toml", f'[package]\nversion = "{connector}"\n')
     for rel in ["README.md", "connectors/csv/README.md", "LICENSE-MIT", "LICENSE-APACHE",
-                "bins/elver", "bins/elver-connector-csv",
-                "lic/elver.txt", "lic/elver-connector-csv.txt"]:
+                "bins/elver", "bins/elver-connector-csv", "lic/elver.txt", "lic/csv.txt"]:
         write(root, rel, f"{rel}\n")
 
 
@@ -40,26 +40,65 @@ class Temporary(unittest.TestCase):
 
 
 class VersionTests(Temporary):
-    def test_the_tag_of_the_version_passes(self):
+    def test_each_program_has_its_own_version_and_tag(self):
         tree(self.root)
-        release.check_version("v0.0.1", self.root)
+        self.assertEqual(release.tag("elver", self.root), "v0.2.0")
+        self.assertEqual(release.tag("csv", self.root), "csv-v0.1.1")
+        with self.assertRaisesRegex(release.Refused, "no connector oracle"):
+            release.tag("oracle", self.root)
 
-    def test_every_crate_must_have_it(self):
-        for wrong in [dict(core="0.0.2"), dict(member='version = "0.0.2"'), dict(connector="0.0.2")]:
-            with self.subTest(wrong=wrong):
-                tree(self.root, **wrong)
-                with self.assertRaisesRegex(release.Refused, "0.0.2"):
-                    release.check_version("v0.0.1", self.root)
+    def test_a_tag_says_what_it_is_of(self):
+        self.assertEqual(release.parse("v0.2.0"), ("elver", "0.2.0"))
+        self.assertEqual(release.parse("s3-csv-v1.20.3"), ("s3-csv", "1.20.3"))
+        for wrong in ["0.0.1", "v0.0.1-rc1", "vv0.0.1", "v1", "csv-0.1.0", "-v0.1.0", "CSV-v0.1.0", "v0.1.0\n"]:
+            with self.subTest(wrong=wrong), self.assertRaises(release.Refused):
+                release.parse(wrong)
 
-    def test_tags_that_only_resemble_the_version_are_refused(self):
+    def test_a_shared_or_unusual_version_is_refused(self):
+        for wrong in ["0.2", "0.2.0-beta"]:
+            tree(self.root, elver=wrong)
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(release.Refused, "version of its own"):
+                release.tag("elver", self.root)
+        write(self.root, "core/cli/Cargo.toml", "[package]\nversion.workspace = true\n")
+        with self.assertRaisesRegex(release.Refused, "version of its own"):
+            release.tag("elver", self.root)
+
+    def test_everything_in_the_real_repository_can_be_tagged(self):
+        index = release.load(f"{REPO}/connectors/index.toml")
+        for name in ["elver", *(c["name"] for c in index["connector"])]:
+            self.assertEqual(release.parse(release.tag(name))[0], name)
+        self.assertEqual(set(release.protocol()), {"major", "minor"})
+
+
+class NoteTests(Temporary):
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                        "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
+                       check=True, capture_output=True)
+
+    def commit(self, rel, message):
+        write(self.root, rel, message)
+        self.git("add", ".")
+        self.git("commit", "-m", message)
+
+    def test_they_name_what_can_have_changed_the_program(self):
         tree(self.root)
-        for tag in ["0.0.1", "v0.0.1-rc1", "v0.0.10", "v0.0.2", "vv0.0.1"]:
-            with self.subTest(tag=tag), self.assertRaises(release.Refused):
-                release.check_version(tag, self.root)
-
-    def test_the_real_repository_is_consistent(self):
-        version = release.versions(REPO)["core/Cargo.toml"]
-        release.check_version(f"v{version}", REPO)
+        self.git("init")
+        self.commit("connectors/csv/src/a.rs", "Before")
+        self.assertIn("The first release.", release.notes("csv", self.root))
+        self.git("tag", "v0.1.0")
+        self.commit("connectors/csv/src/a.rs", "Read tabs")
+        self.commit("core/sdk/src/a.rs", "Shared fix")
+        self.commit("core/cli/src/a.rs", "New command")
+        self.commit("connectors/json/src/a.rs", "Other")
+        text = release.notes("csv", self.root)
+        self.assertIn("elver install csv", text)
+        self.assertIn("## Changes since v0.1.0\n- Shared fix\n- Read tabs\n", text)
+        self.assertIn("since v0.1.0\n- New command\n- Shared fix\n", release.notes("elver", self.root))
+        self.git("tag", "csv-v0.9.0")
+        self.git("tag", "csv-v0.10.0")
+        self.commit("connectors/csv/src/a.rs", "Read pipes")
+        self.assertIn("since csv-v0.10.0\n- Read pipes\n", release.notes("csv", self.root))
 
 
 def run(number, conclusion, status="completed", sha="abc"):
@@ -91,50 +130,59 @@ class CiTests(unittest.TestCase):
 
 
 class PackageTests(Temporary):
-    def package(self):
+    def package(self, name="csv"):
         tree(self.root)
         dist = os.path.join(self.root, "dist")
         for target in release.TARGETS:
-            release.package(target, f"{self.root}/bins", f"{self.root}/lic", dist, self.root)
+            release.package(name, target, f"{self.root}/bins", f"{self.root}/lic", dist, self.root)
         return dist
 
     def test_archives_hold_the_program_readme_and_licences(self):
-        dist = self.package()
-        name = "elver-connector-csv-0.0.1-x86_64-unknown-linux-gnu"
-        with tarfile.open(f"{dist}/{name}.tar.gz") as tar:
-            modes = {m.name: m.mode for m in tar.getmembers()}
-            readme = tar.extractfile(f"{name}/README.md").read()
-        self.assertEqual(readme, b"connectors/csv/README.md\n")
-        self.assertEqual(modes[f"{name}/elver-connector-csv"], 0o755)
-        self.assertEqual(
-            sorted(modes),
-            [f"{name}/{f}" for f in sorted(["elver-connector-csv", "README.md", "LICENSE-MIT",
-                                            "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt"])],
-        )
+        for name, folder, readme in [
+            ("csv", "elver-connector-csv-0.1.1", "connectors/csv/README.md"),
+            ("elver", "elver-0.2.0", "README.md"),
+        ]:
+            dist = self.package(name)
+            folder += "-x86_64-unknown-linux-gnu"
+            with tarfile.open(f"{dist}/{folder}.tar.gz") as tar:
+                modes = {m.name: m.mode for m in tar.getmembers()}
+                self.assertEqual(tar.extractfile(f"{folder}/README.md").read().decode(), f"{readme}\n")
+            self.assertEqual(modes[f"{folder}/{release.program(name)}"], 0o755)
+            self.assertEqual(sorted(modes), [f"{folder}/{f}" for f in sorted(
+                [release.program(name), "README.md", "LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt"])])
 
     def test_an_empty_licence_file_is_refused(self):
         tree(self.root)
         write(self.root, "lic/elver.txt", "")
         with self.assertRaisesRegex(release.Refused, "empty"):
-            release.package(release.TARGETS[0], f"{self.root}/bins", f"{self.root}/lic",
+            release.package("elver", release.TARGETS[0], f"{self.root}/bins", f"{self.root}/lic",
                             f"{self.root}/dist", self.root)
 
-    def test_checksums_match_what_sha256sum_says(self):
+    def test_checksums_and_the_entry_for_the_list(self):
         dist = self.package()
-        release.checksums(dist, self.root)
+        release.finish("csv", dist, self.root)
         subprocess.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"], cwd=dist, check=True)
-        self.assertEqual(len(pathlib.Path(dist, "SHA256SUMS").read_text().splitlines()), 4)
+        sums = dict(reversed(line.split()) for line in pathlib.Path(dist, "SHA256SUMS").read_text().splitlines())
+        one = json.loads(pathlib.Path(dist, "release.json").read_text())
+        self.assertEqual(one["name"], "csv")
+        entry = one["release"]
+        self.assertEqual((entry["version"], entry["tag"], entry["protocol"]),
+                         ("0.1.1", "csv-v0.1.1", {"major": 0, "minor": 3}))
+        self.assertEqual(sorted(entry["files"]), sorted(release.TARGETS))
+        self.assertEqual({f["name"]: f["sha256"] for f in entry["files"].values()}, sums)
+        # Again, over what is there now.
+        release.finish("csv", dist, self.root)
 
     def test_a_missing_or_extra_archive_stops_the_release(self):
         dist = self.package()
         extra = pathlib.Path(dist, "stray.tar.gz")
         extra.write_text("x")
         with self.assertRaisesRegex(release.Refused, "stray"):
-            release.checksums(dist, self.root)
+            release.finish("csv", dist, self.root)
         extra.unlink()
-        os.remove(f"{dist}/elver-0.0.1-aarch64-unknown-linux-gnu.tar.gz")
+        os.remove(f"{dist}/elver-connector-csv-0.1.1-aarch64-unknown-linux-gnu.tar.gz")
         with self.assertRaisesRegex(release.Refused, "aarch64"):
-            release.checksums(dist, self.root)
+            release.finish("csv", dist, self.root)
 
 
 class LicenceTests(unittest.TestCase):
@@ -148,7 +196,7 @@ class LicenceTests(unittest.TestCase):
         version = build.split('const VERSION: &str = "v', 1)[1].split('"', 1)[0]
         self.assertEqual(os.listdir(f"{REPO}/tools/licences/duckdb"), [f"duckdb-{version}.txt"])
         self.assertIn("third_party/re2/LICENSE",
-                      release.extra_licences("elver-connector-duckdb")[0])
+                      release.extra_licences("duckdb")[0])
 
 
 READELF = """

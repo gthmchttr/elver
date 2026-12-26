@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const PREFIX: &str = "elver-connector-";
+pub const PREFIX: &str = "elver-connector-";
 /// Names a directory with connectors.
 pub const VARIABLE: &str = "ELVER_CONNECTORS";
 
@@ -55,7 +55,13 @@ impl Connectors {
         self.own.iter().chain(&self.variable).chain(&self.path)
     }
 
-    fn find(&self, name: &str) -> Option<PathBuf> {
+    /// The directory this program is in.
+    pub fn own(&self) -> Option<&Path> {
+        self.own.as_deref()
+    }
+
+    /// The program that would be used.
+    pub fn find(&self, name: &str) -> Option<PathBuf> {
         self.dirs().map(|d| d.join(format!("{PREFIX}{name}"))).find(|p| is_program(p))
     }
 
@@ -86,7 +92,10 @@ impl Connectors {
         failure(
             format!("no connectors were found. Looked in {}", self.places()),
             ErrorClass::Config,
-            format!("put them next to elver, or set {VARIABLE} to the directory they are in"),
+            format!(
+                "install some, as in `elver install csv duckdb`, or set {VARIABLE} to the \
+                 directory they are in"
+            ),
         )
     }
 
@@ -103,8 +112,8 @@ impl Connectors {
             ),
             ErrorClass::Config,
             format!(
-                "put {PREFIX}{name} in one of these places, or set {VARIABLE} to the directory \
-                 it is in"
+                "elver install {name}. If you have the program already, set {VARIABLE} to the \
+                 directory it is in"
             ),
         )
     }

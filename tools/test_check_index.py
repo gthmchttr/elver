@@ -87,6 +87,23 @@ class CheckIndexTests(unittest.TestCase):
         )
         self.assertIn("unknown keys ['protocol']", self.problems()[0])
 
+    def test_elver_is_no_name_for_a_connector(self):
+        self.connector("elver")
+        self.index(("elver", "connectors/elver"))
+        self.assertIn("the program itself", self.problems()[0])
+
+    def test_the_release_button_offers_every_connector(self):
+        self.connector("beta")
+        self.connector("alpha")
+        self.index(("beta", "connectors/beta"), ("alpha", "connectors/alpha"))
+        for names, good in [("elver alpha beta", True), ("elver alpha", False), ("elver beta alpha", False)]:
+            lines = "".join(f"          - {n}\n" for n in names.split())
+            self.write(".github/workflows/release.yml", f"on:\n        options:\n{lines}  pull_request:\n")
+            with self.subTest(names=names):
+                self.assertEqual(self.problems() == [], good, self.problems())
+        self.write(".github/workflows/release.yml", "on: push\n")
+        self.assertIn("options must be", self.problems()[0])
+
     def test_missing_index_fails(self):
         self.connector("alpha")
         self.assertIn("cannot read", self.problems()[0])

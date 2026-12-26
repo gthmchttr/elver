@@ -3,6 +3,7 @@
 From nothing to a load:
 
 ```sh
+elver install postgres duckdb   # connectors, from their releases
 elver connectors            # what is installed, and what it can do
 elver init orders.yaml --from postgres --to duckdb   # writes a commented file
 # fill in the settings
@@ -22,6 +23,8 @@ elver status orders.yaml    # past runs, and how far each stream is loaded
 |---|---|---|
 | `init [file]` | Writes `pipeline.yaml`, or the file you name. Never overwrites one | `--from`, `--to`: connectors; if left out, installed ones |
 | `connectors [name]` | Lists the installed connectors and the ways each can read and write, or one in detail, with its limits and settings | `--json` |
+| `install <connector>...` | Installs connectors, or other versions of them | `--dir` |
+| `upgrade [connector]...` | Brings Elver and all installed connectors up to date, or only the ones you name | |
 | `check <file>` | Reads the file, finds the connectors, reaches both ends | `--json` |
 | `plan <file>` | Says how each stream would be loaded, and why | `--state`, `--json` |
 | `preview <file> [stream]` | Shows rows of any source stream; without a name, the file's first one | `-n`, `--rows` (10) |
@@ -74,6 +77,24 @@ there instead, as in `cannot open <path>`.
 ## Connectors
 A connector is a program named `elver-connector-<name>`. It is looked for next to `elver`, then in
 the directory `ELVER_CONNECTORS` names, then in `PATH`. The first one found is used.
+
+## Installing connectors
+```sh
+elver install postgres duckdb     # the newest versions that work with this elver
+elver install postgres@0.1.0      # a certain one, for example to go back
+elver upgrade postgres            # only this connector
+elver upgrade                     # elver and every installed connector
+```
+Connectors are installed next to `elver`, or where the one they replace is. Everything is downloaded,
+compared with the checksums in the list of releases, and started once. Only then is it put in place, so
+a failure changes nothing.
+
+`elver upgrade` takes the newest Elver that **every** installed connector has a version for, and says
+which connector holds a newer one back. It never goes to an older version. Connectors you built
+yourself, if they are not in the list, are left alone.
+
+Downloads come from GitHub. `HTTPS_PROXY` is respected, and `ELVER_BASE_URL` names a
+[mirror](releasing.md#installing).
 
 ## Where things are
 Relative paths in a pipeline file start at the directory the file is in, wherever you run `elver`.

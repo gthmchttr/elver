@@ -20,6 +20,13 @@ elver run orders.yaml    # load
 - **Never half finished.** Rows, position and receipt become visible in one commit. After a crash, run it again.
 - **Every error** says what failed, whether the destination changed, and what to do next.
 
+## Install
+```sh
+curl -fsSLO https://github.com/gthmchttr/elver/releases/latest/download/install.sh
+sh install.sh csv duckdb     # elver and the connectors you need
+```
+For Linux on x86-64 and ARM64. Later, `elver install postgres` adds a connector and `elver upgrade` brings everything up to date.
+
 ## Build
 ```sh
 (cd core && cargo build --release --locked)
@@ -39,7 +46,7 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/files` | What connectors for files have in common |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
 | `connectors/` | One independent project per connector: `csv`, `json`, `parquet`, `duckdb`, `postgres`, `sqlite` |
-| `docker/` | The Docker image and its test |
+| `docker/` | The Docker images and their test |
 | `docs/cli.md` | The command, its output and exit codes |
 | `docs/pipeline-file.md` | Everything a pipeline file can say |
 | `docs/design.md` | Decisions and why |
@@ -52,7 +59,7 @@ cd core && cargo test
 
 ### Test coverage
 
-CI fails if the tests run less than 90% of the lines of `core` or of any connector. To measure it yourself:
+CI fails if the tests run less than 90% of the lines of `core` or of any connector. It measures what a change touches, and everything once a night. To measure it yourself:
 
 ```sh
 rustup component add llvm-tools

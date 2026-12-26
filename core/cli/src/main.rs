@@ -4,6 +4,7 @@ mod catalog;
 mod connectors;
 mod errors;
 mod init;
+mod install;
 mod plan;
 mod preview;
 mod run;
@@ -45,6 +46,7 @@ const HELP: Styles = Styles::styled()
     styles = HELP,
     after_help = "\
 \x1b[1;32mStart here:\x1b[0m
+  elver install postgres duckdb
   elver init orders.yaml --from postgres --to duckdb
   elver check orders.yaml
   elver plan orders.yaml
@@ -94,6 +96,35 @@ An existing file is never overwritten.")]
         name: Option<String>,
         #[command(flatten)]
         json: Json,
+    },
+    /// Install connectors, or other versions of them
+    #[command(after_help = "\
+\x1b[1;32mExamples:\x1b[0m
+  elver install postgres duckdb     the newest versions that work with this elver
+  elver install postgres@0.1.0      this version, for example to go back
+
+Connectors are installed next to elver, or where the one they replace is. Every
+download is checked against the list of releases, and started once before it is used.
+If anything goes wrong, nothing is changed.")]
+    Install {
+        /// Connectors, such as postgres or postgres@0.1.0
+        #[arg(required = true, value_name = "CONNECTOR")]
+        connectors: Vec<String>,
+        /// The directory to install into
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Bring elver and the installed connectors up to date
+    #[command(after_help = "\
+\x1b[1;32mExamples:\x1b[0m
+  elver upgrade              elver and every installed connector
+  elver upgrade postgres     only this connector
+
+Elver is only upgraded to a version that every installed connector works with.")]
+    Upgrade {
+        /// Connectors to upgrade. If left out, elver and all that are installed
+        #[arg(value_name = "CONNECTOR")]
+        connectors: Vec<String>,
     },
     /// Is the file valid, are the connectors installed, can both ends be reached?
     #[command(after_help = "\
@@ -231,7 +262,11 @@ fn main() -> ExitCode {
         | Command::Plan { json, .. }
         | Command::Run { json, .. }
         | Command::Status { json, .. } => json.json,
-        Command::Init { .. } | Command::Preview { .. } | Command::Errors { .. } => false,
+        Command::Init { .. }
+        | Command::Install { .. }
+        | Command::Upgrade { .. }
+        | Command::Preview { .. }
+        | Command::Errors { .. } => false,
     };
     let loading = matches!(command, Command::Run { .. });
     let mut connectors = Connectors::new(ui.clone());
@@ -279,6 +314,12 @@ fn execute(
         }
         Command::Connectors { name, json } => {
             Ok(catalog::connectors(ui, connectors, name.as_deref(), json.json, cancel)?)
+        }
+        Command::Install { connectors: names, dir } => {
+            Ok(install::install(ui, connectors, &names, dir, cancel)?)
+        }
+        Command::Upgrade { connectors: names } => {
+            Ok(install::upgrade(ui, connectors, &names, cancel)?)
         }
         Command::Check { file, json } => {
             let pipeline = load(&file)?;

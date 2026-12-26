@@ -3,6 +3,7 @@ import io
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,11 +68,57 @@ class Coverage(unittest.TestCase):
         return coverage.merge(self.results, self.root)
 
     def test_ci_measures_every_project_with_the_newest_server(self):
-        self.assertEqual(coverage.jobs(self.root), [
+        self.assertEqual(coverage.jobs(coverage.projects(self.root), self.root), [
             {"project": "core", "version": ""},
             {"project": "csv", "version": ""},
             {"project": "postgres", "version": "19"},
         ])
+
+    def test_a_change_asks_for_what_it_can_have_changed(self):
+        def git(*args):
+            done = subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                   "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
+                                  check=True, capture_output=True, text=True)
+            return done.stdout.strip()
+
+        self.write("connectors/index.toml",
+                   INDEX + '\n[[connector]]\nname = "json"\npath = "connectors/json"\n')
+        git("init")
+        git("add", ".")
+        git("commit", "-m", "base")
+        base, everything = git("rev-parse", "HEAD"), ["core", "csv", "json", "postgres"]
+        for files, wanted in [
+            (["docs/a.md", "connectors/index.toml"], []),
+            (["connectors/postgres/src/a.rs", "README.md"], ["postgres"]),
+            (["connectors/gone/src/a.rs"], []),
+            (["core/files/src/a.rs"], ["core", "csv", "json"]),
+            (["core/cli/src/a.rs", "connectors/postgres/a"], everything),
+            (["tools/coverage.py"], everything),
+        ]:
+            git("checkout", "--detach", base)
+            for file in files:
+                with open(os.path.join(self.root, *self.made(file)), "a", encoding="utf-8") as f:
+                    f.write("# x\n")
+            git("add", ".")
+            git("commit", "-m", "change")
+            with self.subTest(files=files):
+                self.assertEqual(coverage.changed(base, "HEAD", self.root), wanted)
+        for unknown in ["", "0" * 40, "1" * 40]:
+            self.assertEqual(coverage.changed(unknown, "HEAD", self.root), everything)
+
+    def made(self, file):
+        pathlib.Path(self.root, file).parent.mkdir(parents=True, exist_ok=True)
+        return [file]
+
+    def test_a_connector_measured_alone_is_judged_alone(self):
+        os.remove(os.path.join(self.results, "core.lcov"))
+        os.remove(os.path.join(self.results, "postgres.lcov"))
+        total = coverage.merge(self.results, self.root, ["csv"])
+        text, low = coverage.report(total, self.root, ["csv"])
+        self.assertEqual(low, [])
+        self.assertNotIn("core", text)
+        with self.assertRaisesRegex(coverage.Failed, "postgres was not measured"):
+            coverage.merge(self.results, self.root, ["csv", "postgres"])
 
     def test_a_connector_that_runs_a_line_of_core_counts_for_core(self):
         self.assertEqual(coverage.summary(self.merge(), "core/"), (1, 2))
@@ -150,8 +197,9 @@ class Coverage(unittest.TestCase):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                     mock.patch.object(coverage, "ROOT", self.root), \
-                    mock.patch.object(coverage.merge, "__defaults__", (self.root,)), \
-                    mock.patch.object(coverage.report, "__defaults__", (self.root,)):
+                    mock.patch.object(coverage.merge, "__defaults__", (self.root, None)), \
+                    mock.patch.object(coverage.projects, "__defaults__", (self.root,)), \
+                    mock.patch.object(coverage.report, "__defaults__", (self.root, None)):
                 return coverage.main(["coverage.py", *args]), out.getvalue(), err.getvalue()
 
         code, out, err = run("report", self.results)
@@ -159,6 +207,8 @@ class Coverage(unittest.TestCase):
         self.assertIn("50.00%", out)
         self.lcov("core", {"core/sdk/src/lib.rs": {1: 1, 7: 1}})
         self.assertEqual(run("report", self.results)[0], 0)
+        self.assertEqual(run("report", self.results, "csv")[0], 0)
+        self.assertEqual(run("report", self.results, "oracle")[0], 1)
         self.assertEqual(run("nonsense")[0], 2)
 
 

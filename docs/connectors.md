@@ -65,5 +65,8 @@ fn conformance() {
 - `ELVER_CONFORMANCE_ROUNDS` sets how often each crash test kills the connector: 12 by default, 1,000 before a release.
 - The suite tests what all systems share. Add your own tests for what only yours has: its types, its odd file formats, its locks.
 
+## Releasing it
+A connector has its own version in `Cargo.toml` and its own releases, and `tools/new-connector.sh` adds it to the choices of the Release button. See [releasing](releasing.md).
+
 ## Done means
 Every feature not declared as a limit passes the conformance suite, including crashes at every step, the tests run at least 90% of the connector's lines (`python3 tools/coverage.py`), and CI is green.

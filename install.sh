@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs elver and the connectors you name from a release. Never needs root.
+# Installs elver from a release, which then installs the connectors you name. Never needs root.
 #
 #   sh install.sh [--dir DIR] [--version X.Y.Z] [connector...]
 #
@@ -19,9 +19,9 @@ die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 usage() {
     say "usage: sh install.sh [--dir DIR] [--version X.Y.Z] [connector...]"
     say ""
-    say "Installs elver, and the connectors you name (such as csv or sqlite), into DIR."
+    say "Installs elver, and the connectors you name (such as csv or postgres@0.1.0), into DIR."
     say "  --dir DIR        where to install (default: \$HOME/.local/bin)"
-    say "  --version X.Y.Z  which release (default: the latest)"
+    say "  --version X.Y.Z  which version of elver (default: the latest)"
 }
 
 # fetch URL FILE
@@ -65,34 +65,22 @@ other musl systems are not supported)"
     target="$arch-unknown-linux-gnu"
 }
 
-# The archive that SHA256SUMS lists for a program: "<hash>  <program>-<version>-<target>.tar.gz".
-# A version starts with a digit, so "elver" never matches a connector.
+# The archive that SHA256SUMS lists for this system: "<hash>  elver-<version>-<target>.tar.gz".
 listed() {
-    awk -v start="$1-" -v end="-$target.tar.gz" '
-        index($2, start) == 1 && substr($2, length(start) + 1, 1) ~ /[0-9]/ &&
-        length($2) > length(end) && substr($2, length($2) - length(end) + 1) == end {
-            print $2; exit
-        }' "$work/SHA256SUMS"
-}
-
-available() {
     awk -v end="-$target.tar.gz" '
-        index($2, "elver-connector-") == 1 && index($2, end) {
-            name = substr($2, 17); sub(/-[0-9].*/, "", name); printf " %s", name
-        }' "$work/SHA256SUMS"
+        $2 ~ /^elver-[0-9]/ && length($2) > length(end) &&
+        substr($2, length($2) - length(end) + 1) == end { print $2; exit }' "$work/SHA256SUMS"
 }
 
 cleanup() {
     [ -z "$work" ] || rm -rf "$work"
-    for program in $programs; do
-        rm -f "$dir/.$program.new.$$"
-    done
+    rm -f "$dir/.elver.new.$$"
 }
 
 main() {
     dir=""
     version=""
-    programs="elver"
+    connectors=""
     work=""
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -102,12 +90,9 @@ main() {
             -*) die "unknown option $1 (see --help)" ;;
             *)
                 case "$1" in
-                    *[!a-z0-9-]* | "") die "'$1' is not a connector name" ;;
+                    *[!a-z0-9.@-]* | "") die "'$1' is not a connector name" ;;
                 esac
-                case " $programs " in
-                    *" elver-connector-$1 "*) ;;
-                    *) programs="$programs elver-connector-$1" ;;
-                esac ;;
+                connectors="$connectors $1" ;;
         esac
         shift
     done
@@ -132,53 +117,41 @@ main() {
     fetch "$from/SHA256SUMS" "$work/SHA256SUMS" ||
         die "cannot download $from/SHA256SUMS (is there such a release?)"
 
-    # Find everything before downloading anything.
-    archives=""
-    for program in $programs; do
-        archive="$(listed "$program")"
-        if [ -z "$archive" ]; then
-            [ "$program" = elver ] && die "this release has no elver for $target"
-            die "this release has no connector '${program#elver-connector-}' for $target. \
-It has:$(available). Nothing was installed."
-        fi
-        archives="$archives $archive"
-    done
-
+    archive="$(listed)"
+    [ -n "$archive" ] || die "this release has no elver for $target"
     # So that a release published meanwhile cannot mix two versions.
     if [ -z "$version" ]; then
-        first="$(listed elver)"
-        version="${first#elver-}"
+        version="${archive#elver-}"
         version="${version%-"$target".tar.gz}"
         from="$base/download/v$version"
     fi
 
-    for archive in $archives; do
-        say "Downloading $archive"
-        fetch "$from/$archive" "$work/$archive" ||
-            die "cannot download $from/$archive. Nothing was installed."
-        want="$(awk -v name="$archive" '$2 == name { print $1; exit }' "$work/SHA256SUMS")"
-        got="$(sha256 "$work/$archive")"
-        [ "$got" = "$want" ] || die "$archive is damaged: its SHA-256 is $got, but the release \
+    say "Downloading $archive"
+    fetch "$from/$archive" "$work/$archive" ||
+        die "cannot download $from/$archive. Nothing was installed."
+    want="$(awk -v name="$archive" '$2 == name { print $1; exit }' "$work/SHA256SUMS")"
+    got="$(sha256 "$work/$archive")"
+    [ "$got" = "$want" ] || die "$archive is damaged: its SHA-256 is $got, but the release \
 lists $want. Nothing was installed; try again."
-    done
 
-    # Unpack everything next to its destination, then rename: a program is never half written.
+    # Unpacked next to its destination, then renamed: the program is never half written.
     mkdir -p "$dir" || die "cannot create $dir"
-    for program in $programs; do
-        archive="$(listed "$program")"
-        member="${archive%.tar.gz}/$program"
-        tar -xzf "$work/$archive" -C "$work" "$member" || die "cannot unpack $archive"
-        [ -f "$work/$member" ] && [ ! -L "$work/$member" ] || die "$archive has no program $program"
-        [ ! -d "$dir/$program" ] || die "$dir/$program is a directory. Nothing was installed."
-        { cp "$work/$member" "$dir/.$program.new.$$" && chmod 755 "$dir/.$program.new.$$"; } ||
-            die "cannot write to $dir. Choose another directory with --dir."
-    done
-    for program in $programs; do
-        mv -f "$dir/.$program.new.$$" "$dir/$program" || die "cannot replace $dir/$program"
-        say "Installed $dir/$program"
-    done
+    member="${archive%.tar.gz}/elver"
+    tar -xzf "$work/$archive" -C "$work" "$member" || die "cannot unpack $archive"
+    [ -f "$work/$member" ] && [ ! -L "$work/$member" ] || die "$archive has no program elver"
+    [ ! -d "$dir/elver" ] || die "$dir/elver is a directory. Nothing was installed."
+    { cp "$work/$member" "$dir/.elver.new.$$" && chmod 755 "$dir/.elver.new.$$"; } ||
+        die "cannot write to $dir. Choose another directory with --dir."
+    mv -f "$dir/.elver.new.$$" "$dir/elver" || die "cannot replace $dir/elver"
+    say "Installed $dir/elver $version"
 
-    [ "$programs" != elver ] || say "No connectors named. This release has:$(available)"
+    if [ -n "$connectors" ]; then
+        # shellcheck disable=SC2086 # one argument for each connector
+        "$dir/elver" install --dir "$dir" $connectors ||
+            die "elver is installed, but no connectors are. Try again with: $dir/elver install$connectors"
+    else
+        say "Next, install the connectors you need, as in: elver install postgres duckdb"
+    fi
     case ":${PATH:-}:" in
         *":$dir:"*) ;;
         *) say "Add $dir to your PATH to run elver from anywhere." ;;

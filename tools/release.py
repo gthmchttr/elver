@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """The steps of a release that are worth testing. .github/workflows/release.yml calls them.
 
-    release.py projects                  one "<program> <project directory>" per line
-    release.py version                   the version of the code
-    release.py check-version TAG         TAG must be "v" plus the version in every Cargo.toml
+NAME is `elver`, or a connector in connectors/index.toml. Each has a version and releases of its own.
+
+    release.py project NAME              "<program> <project directory>"
+    release.py version NAME              the version of the code
+    release.py tag NAME                  its tag: v0.2.0 for elver, postgres-v0.1.1 for a connector
+    release.py parse TAG                 "<name> <version>" of a tag
     release.py check-ci REPO SHA         CI and Connectors must have passed for this commit on main
-    release.py licences PROGRAM OUT      third-party licences of a program (needs cargo-about)
-    release.py package TARGET BINS LICENCES OUT    one archive per program
-    release.py checksums DIR             check that every archive is there, then write SHA256SUMS
+    release.py notes NAME                what changed since its last release, for a draft
+    release.py licences NAME OUT         third-party licences of its program (needs cargo-about)
+    release.py package NAME TARGET BINS LICENCES OUT    its archive
+    release.py finish NAME DIR           check the archives, then write SHA256SUMS and release.json
 """
 
 import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -24,6 +29,10 @@ TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 # The workflows that must have passed, by file name.
 REQUIRED = ("ci.yml", "connectors.yml")
 RULE = "-" * 80
+ELVER = "elver"
+TAG = re.compile(r"(?:([a-z][a-z0-9-]*)-)?v([0-9]+\.[0-9]+\.[0-9]+)")
+# What every connector is built from.
+SHARED = ["core/files", "core/protocol", "core/sdk"]
 
 
 class Refused(Exception):
@@ -35,33 +44,48 @@ def load(path):
         return tomllib.load(f)
 
 
-def projects(root=ROOT):
-    """Every program of a release and the directory of its project."""
+def program(name):
+    return name if name == ELVER else f"elver-connector-{name}"
+
+
+def project(name, root=ROOT):
+    """The directory of its project."""
+    if name == ELVER:
+        return "core/cli"
     index = load(os.path.join(root, "connectors", "index.toml"))
-    found = [("elver", "core/cli")]
-    found += [(f"elver-connector-{c['name']}", c["path"]) for c in index.get("connector", [])]
+    for connector in index.get("connector", []):
+        if connector["name"] == name:
+            return connector["path"]
+    raise Refused(f"there is no connector {name}")
+
+
+def version(name, root=ROOT):
+    found = load(os.path.join(root, project(name, root), "Cargo.toml"))["package"]["version"]
+    # Shared with the crates of core, it would change the lock file of every connector.
+    if not isinstance(found, str) or not TAG.fullmatch(f"v{found}"):
+        raise Refused(f"{project(name, root)}/Cargo.toml needs a version of its own, as in 0.1.0")
     return found
 
 
-def versions(root=ROOT):
-    """The version of every crate that goes into a release, by manifest."""
-    core = load(os.path.join(root, "core", "Cargo.toml"))["workspace"]
-    shared = core["package"]["version"]
-    found = {"core/Cargo.toml": shared}
-    manifests = [f"core/{member}/Cargo.toml" for member in core["members"]]
-    manifests += [f"{path}/Cargo.toml" for program, path in projects(root) if program != "elver"]
-    for manifest in manifests:
-        version = load(os.path.join(root, manifest))["package"]["version"]
-        # `version.workspace = true` reads as a table.
-        found[manifest] = shared if version == {"workspace": True} else version
-    return found
+def tag(name, root=ROOT):
+    prefix = "" if name == ELVER else f"{name}-"
+    return f"{prefix}v{version(name, root)}"
 
 
-def check_version(tag, root=ROOT):
-    found = versions(root)
-    wrong = [f"{m} has {v}" for m, v in found.items() if tag != f"v{v}"]
-    if wrong:
-        raise Refused(f"tag {tag} is not the version of every crate: " + ", ".join(wrong))
+def parse(text):
+    match = TAG.fullmatch(text)
+    if not match:
+        raise Refused(f"{text} is not the tag of a release")
+    return match[1] or ELVER, match[2]
+
+
+def protocol(root=ROOT):
+    """The protocol this code speaks."""
+    with open(os.path.join(root, "core/protocol/src/lib.rs"), encoding="utf-8") as f:
+        found = re.findall(r"PROTOCOL: Version = Version \{ major: (\d+), minor: (\d+) \}", f.read())
+    if len(found) != 1:
+        raise Refused("cannot tell which protocol core/protocol/src/lib.rs has")
+    return {"major": int(found[0][0]), "minor": int(found[0][1])}
 
 
 def gh_runs(repo, workflow, sha):
@@ -115,9 +139,9 @@ def notices(manifest):
     return [f"{RULE}\nNOTICE of {', '.join(sorted(names))}\n\n{text}\n" for text, names in texts.items()]
 
 
-def extra_licences(program, root=ROOT):
+def extra_licences(name, root=ROOT):
     """Licences of code that is not a crate, such as a library linked in by a build script."""
-    folder = os.path.join(root, "tools", "licences", program.removeprefix("elver-connector-"))
+    folder = os.path.join(root, "tools", "licences", name)
     texts = []
     for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
         with open(os.path.join(folder, name), encoding="utf-8") as f:
@@ -125,9 +149,36 @@ def extra_licences(program, root=ROOT):
     return texts
 
 
-def licences(program, out, root=ROOT):
-    path = dict(projects(root))[program]
-    manifest = os.path.join(root, path, "Cargo.toml")
+def git(root, *args):
+    out = subprocess.run(["git", "-C", root, *args], capture_output=True, check=False, text=True)
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def notes(name, root=ROOT):
+    """A start for whoever publishes it: the commits that can have changed the program."""
+    path = project(name, root)
+    pattern = "v[0-9]*" if name == ELVER else f"{name}-v[0-9]*"
+    tags = git(root, "tag", "--list", pattern, "--sort=-version:refname").split()
+    # v0.1.0 was one release of everything.
+    if not tags and git(root, "cat-file", "-t", f"v0.1.0:{path}"):
+        tags = ["v0.1.0"]
+    if name == ELVER:
+        latest = "https://github.com/gthmchttr/elver/releases/latest/download/install.sh"
+        install = f"curl -fsSLO {latest}\nsh install.sh postgres duckdb    # with the connectors you need"
+        install += "\n\nelver upgrade                    # if you have elver 0.2 or newer"
+        paths = ["core"]
+    else:
+        install = f"elver install {name}"
+        paths = [path, *SHARED]
+    text = f"```sh\n{install}\n```\n"
+    if not tags:
+        return text + "\nThe first release.\n"
+    log = git(root, "log", "--no-merges", "--format=- %s", f"{tags[0]}..HEAD", "--", *paths)
+    return text + f"\n## Changes since {tags[0]}\n{log or '- None'}\n"
+
+
+def licences(name, out, root=ROOT):
+    manifest = os.path.join(root, project(name, root), "Cargo.toml")
     subprocess.run(
         ["cargo-about", "generate", "--locked", "--fail",
          "--config", os.path.join(root, "tools", "about.toml"),
@@ -136,64 +187,73 @@ def licences(program, out, root=ROOT):
         check=True,
     )
     with open(out, "a", encoding="utf-8") as f:
-        for text in notices(manifest) + extra_licences(program, root):
+        for text in notices(manifest) + extra_licences(name, root):
             f.write("\n" + text)
 
 
-def archive_name(program, version, target):
-    return f"{program}-{version}-{target}.tar.gz"
+def archive_name(name, target, root=ROOT):
+    return f"{program(name)}-{version(name, root)}-{target}.tar.gz"
 
 
-def package(target, bins, licence_dir, out, root=ROOT):
+def package(name, target, bins, licence_dir, out, root=ROOT):
     if target not in TARGETS:
         raise Refused(f"unknown target {target}")
-    version = versions(root)["core/Cargo.toml"]
     os.makedirs(out, exist_ok=True)
-    for program, path in projects(root):
-        readme = "README.md" if program == "elver" else f"{path}/README.md"
-        files = [
-            (program, os.path.join(bins, program), 0o755),
-            ("README.md", os.path.join(root, readme), 0o644),
-            ("LICENSE-MIT", os.path.join(root, "LICENSE-MIT"), 0o644),
-            ("LICENSE-APACHE", os.path.join(root, "LICENSE-APACHE"), 0o644),
-            ("THIRD-PARTY-LICENSES.txt", os.path.join(licence_dir, f"{program}.txt"), 0o644),
-        ]
-        name = archive_name(program, version, target)
-        with tarfile.open(os.path.join(out, name), "w:gz") as tar:
-            for inside, source, mode in files:
-                with open(source, "rb") as f:
-                    data = f.read()
-                if not data:
-                    raise Refused(f"{source} is empty")
-                info = tarfile.TarInfo(f"{name.removesuffix('.tar.gz')}/{inside}")
-                info.size, info.mode = len(data), mode
-                tar.addfile(info, io.BytesIO(data))
+    readme = "README.md" if name == ELVER else f"{project(name, root)}/README.md"
+    files = [
+        (program(name), os.path.join(bins, program(name)), 0o755),
+        ("README.md", os.path.join(root, readme), 0o644),
+        ("LICENSE-MIT", os.path.join(root, "LICENSE-MIT"), 0o644),
+        ("LICENSE-APACHE", os.path.join(root, "LICENSE-APACHE"), 0o644),
+        ("THIRD-PARTY-LICENSES.txt", os.path.join(licence_dir, f"{name}.txt"), 0o644),
+    ]
+    archive = archive_name(name, target, root)
+    with tarfile.open(os.path.join(out, archive), "w:gz") as tar:
+        for inside, source, mode in files:
+            with open(source, "rb") as f:
+                data = f.read()
+            if not data:
+                raise Refused(f"{source} is empty")
+            info = tarfile.TarInfo(f"{archive.removesuffix('.tar.gz')}/{inside}")
+            info.size, info.mode = len(data), mode
+            tar.addfile(info, io.BytesIO(data))
 
 
-def checksums(folder, root=ROOT):
-    version = versions(root)["core/Cargo.toml"]
-    expected = sorted(archive_name(p, version, t) for p, _ in projects(root) for t in TARGETS)
-    found = sorted(n for n in os.listdir(folder) if n != "SHA256SUMS")
-    if found != expected:
+def finish(name, folder, root=ROOT):
+    made = ("SHA256SUMS", "release.json")
+    expected = {archive_name(name, target, root): target for target in TARGETS}
+    found = {n for n in os.listdir(folder) if n not in made}
+    if found != set(expected):
         raise Refused(
-            f"missing archives: {sorted(set(expected) - set(found))}, "
-            f"unexpected files: {sorted(set(found) - set(expected))}"
+            f"missing archives: {sorted(set(expected) - found)}, "
+            f"unexpected files: {sorted(found - set(expected))}"
         )
-    with open(os.path.join(folder, "SHA256SUMS"), "w", encoding="ascii") as sums:
-        for name in expected:
-            with open(os.path.join(folder, name), "rb") as f:
-                sums.write(f"{hashlib.file_digest(f, 'sha256').hexdigest()}  {name}\n")
+    files, sums = {}, ""
+    for archive, target in sorted(expected.items()):
+        with open(os.path.join(folder, archive), "rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        files[target] = {"name": archive, "sha256": digest}
+        sums += f"{digest}  {archive}\n"
+    # What tools/connector_list.py puts in the list that `elver install` reads.
+    entry = {"version": version(name, root), "tag": tag(name, root), "protocol": protocol(root),
+             "files": files}
+    texts = [sums, json.dumps({"name": name, "release": entry}, indent=1) + "\n"]
+    for file, text in zip(made, texts):
+        with open(os.path.join(folder, file), "w", encoding="ascii") as f:
+            f.write(text)
 
 
 def main(argv):
     commands = {
-        "projects": (0, lambda: print("\n".join(f"{p} {d}" for p, d in projects()))),
-        "version": (0, lambda: print(versions()["core/Cargo.toml"])),
-        "check-version": (1, check_version),
+        "project": (1, lambda name: print(program(name), project(name))),
+        "version": (1, lambda name: print(version(name))),
+        "tag": (1, lambda name: print(tag(name))),
+        "parse": (1, lambda text: print(*parse(text))),
         "check-ci": (2, check_ci),
+        "notes": (1, lambda name: print(notes(name), end="")),
         "licences": (2, licences),
-        "package": (4, package),
-        "checksums": (1, checksums),
+        "package": (5, package),
+        "finish": (2, finish),
     }
     if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 != commands[argv[1]][0]:
         print(__doc__, file=sys.stderr)

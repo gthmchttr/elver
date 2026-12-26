@@ -1,0 +1,43 @@
+name: Connector list
+# The list of releases that `elver install` reads, on the branch connector-list. tools/connector_list.py
+# says what is in it.
+on:
+  release:
+    types: [published, unpublished, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: connector-list
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch, and which release is the latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # Whoever publishes a connector can leave it marked as the latest release.
+      - run: python3 tools/connector_list.py latest "$GITHUB_REPOSITORY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: connector-list, path: list }
+      - run: python3 tools/connector_list.py update list/connectors.json "$GITHUB_REPOSITORY"
+      - name: Publish it if it changed
+        working-directory: list
+        run: |
+          git diff --exit-code --stat && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet --all --message "Update the list of releases"
+          git push origin HEAD:connector-list

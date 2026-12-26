@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Create connectors/<name>/ from connectors/_template/, check that it builds, and add it to
-# connectors/index.toml.
+# connectors/index.toml and to the choices of the release workflow.
 #
 # Usage: tools/new-connector.sh <name>
 #   <name>: lowercase letters, digits and dashes, starting with a letter, e.g. postgres or s3-csv
@@ -27,17 +27,19 @@ if [ -e "$dest" ]; then
 fi
 
 index="$root/connectors/index.toml"
-index_backup="$(mktemp)"
-cp "$index" "$index_backup"
+release="$root/.github/workflows/release.yml"
+backup="$(mktemp -d)"
+cp "$index" "$release" "$backup"
 
 cleanup() {
   status=$?
   if [ "$status" -ne 0 ]; then
     rm -rf "$dest"
-    cp "$index_backup" "$index"
+    cp "$backup/index.toml" "$index"
+    cp "$backup/release.yml" "$release"
     echo "error: connector not created; removed $dest and restored the index" >&2
   fi
-  rm -f "$index_backup"
+  rm -rf "$backup"
 }
 trap cleanup EXIT
 
@@ -55,6 +57,17 @@ cargo build --manifest-path "$dest/Cargo.toml"
 
 # The index is a list of [[connector]] blocks; appending keeps the comment at the top.
 printf '\n[[connector]]\nname = "%s"\npath = "connectors/%s"\n' "$name" "$name" >> "$index"
+# After `elver`, the choices are in order of the alphabet.
+python3 - "$release" "$name" <<'END'
+import re, sys
+path, name = sys.argv[1:]
+text = open(path).read()
+found = re.search(r"^( +)options:\n((?: +- .*\n)+)", text, re.M)
+elver, *others = found[2].splitlines()
+others = sorted([*others, elver.replace("elver", name)], key=lambda line: line.split("- ")[1])
+lines = "\n".join([elver, *others]) + "\n"
+open(path, "w").write(text[:found.start(2)] + lines + text[found.end(2):])
+END
 python3 "$root/tools/check_index.py" "$root" >/dev/null
 
 echo "created connectors/$name"

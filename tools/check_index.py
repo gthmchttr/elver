@@ -7,6 +7,8 @@ Each connector is a directory directly in connectors/ with a Cargo.toml, whose n
 with "_". Each one needs exactly one [[connector]] entry with name and path, and every entry must
 point at such a directory.
 
+The choices of .github/workflows/release.yml must be `elver` and these connectors, by name.
+
 An entry may have a [connector.service] table, for a server its tests need (tools/service.py starts
 it, one job for each version):
 
@@ -90,6 +92,20 @@ def service_problems(service):
     return errors
 
 
+def choice_problems(root, names):
+    """The button that starts a release offers what its workflow file lists."""
+    path = os.path.join(root, ".github", "workflows", "release.yml")
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        found = re.search(r"^ +options:\n((?: +- .*\n)+)", f.read(), re.M)
+    offered = re.findall(r"- (.*)", found[1]) if found else []
+    wanted = ["elver", *sorted(names)]
+    if offered == wanted:
+        return []
+    return [f"release.yml: options must be, in this order: {', '.join(wanted)}"]
+
+
 def problems(root):
     index_path = os.path.join(root, "connectors", "index.toml")
     try:
@@ -113,6 +129,9 @@ def problems(root):
         if not isinstance(name, str) or not NAME.match(name):
             errors.append(f"{where}: name {name!r} must be lowercase letters, digits and dashes")
             continue
+        if name == "elver":
+            errors.append(f"{where}: elver is the name of the program itself")
+            continue
         where = f"{where} ({name})"
         if name in seen:
             errors.append(f"{where}: listed twice")
@@ -130,7 +149,7 @@ def problems(root):
             errors.append(f"connectors/{name}: directory name must be lowercase letters, digits and dashes")
         elif name not in seen:
             errors.append(f"connectors/{name}: missing from connectors/index.toml")
-    return errors
+    return errors + choice_problems(root, seen)
 
 
 def main(argv):

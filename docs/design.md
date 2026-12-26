@@ -38,7 +38,7 @@ The runner (`elver`) starts one source and one sink program. It controls both ov
 | Plain threads in the SDK | Most connector work blocks | Async traits |
 | One repository, no shared connector workspace | One place to change the protocol, no shared builds | A repository per connector, for now |
 
-Rules that keep one repository workable: every connector has its own lockfile, version and release; it depends on a published SDK version; CI builds only what changed; a connector index maps names to locations, so a connector can move out later.
+Rules that keep one repository workable: every connector has its own lockfile, version and release; CI builds, tests and measures only what changed; users get connectors through a list of releases, so a connector can move out later.
 
 ## The rule everything serves
 Nothing becomes visible, and no cursor advances, until one atomic commit in the destination covers the data, the state and a receipt.
@@ -112,7 +112,9 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 **Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), endless streaming (use repeated bounded reads), and nested types other than JSON text.
 
 ## Versions
-Everything is 0.1.0 and nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides every change of version.
+Elver (`core/cli`) and each connector have their own. The crates of `core` stay at 0.1.0, because their version is in the lock file of every connector. A connector works with an Elver that speaks the same protocol, whatever their versions are; before protocol 1.0 that means exactly the same. Any change that an older side would misunderstand must raise `PROTOCOL`.
+
+Before 1.0 nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides every change of version.
 
 ## State of the work
 | Exists | Next |

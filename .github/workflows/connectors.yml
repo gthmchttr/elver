@@ -4,12 +4,12 @@ on:
   merge_group:
   push:
     branches: [main]
-  # The release runs every connector's tests on the commit it releases.
+  # A release runs the tests of what it releases: those of a connector, or of all of them for elver.
   workflow_call:
     inputs:
-      all:
-        type: boolean
-        default: false
+      name:
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -35,11 +35,15 @@ jobs:
         id: affected
         env:
           # An empty base selects every connector.
-          BASE: ${{ !inputs.all && (github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before) || '' }}
+          BASE: ${{ inputs.name == '' && (github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before) || '' }}
+          NAME: ${{ inputs.name }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
         run: |
           python3 tools/check_index.py
-          names="$(python3 tools/affected.py "$BASE" "$HEAD")"
+          case "$NAME" in
+            "" | elver) names="$(python3 tools/affected.py "$BASE" "$HEAD")" ;;
+            *) names="$(jq -cn '[env.NAME]')" ;;
+          esac
           list="$(python3 tools/service.py matrix "$names")"
           echo "Testing: $list"
           echo "connectors=$list" >> "$GITHUB_OUTPUT"

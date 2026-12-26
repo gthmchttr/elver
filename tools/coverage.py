@@ -3,9 +3,11 @@
 
     coverage.py                      measure everything, then report
     coverage.py measure NAME...      run the tests of `core` or of a connector, and keep the result
-    coverage.py report [DIR]         what the results in DIR (default: target/coverage) add up to
+    coverage.py report [DIR NAME...] what the results in DIR (default: target/coverage) add up to, for
+                                     all projects or for these
     coverage.py missing FILE...      the lines of these files that no test ran
-    coverage.py jobs                 JSON list of what CI measures, with the newest server version
+    coverage.py jobs [BASE HEAD]     JSON list of what CI measures, with the newest server version:
+                                     everything, or what a change between two commits asks for
 
 Needs cargo-llvm-cov (tools/get-cargo-llvm-cov.sh) and `rustup component add llvm-tools`.
 
@@ -13,6 +15,9 @@ Needs cargo-llvm-cov (tools/get-cargo-llvm-cov.sh) and `rustup component add llv
   counters to a mapped file while it runs.
 - A line of core counts as run if the tests of core or of any connector ran it, since much of
   core/files and core/sdk is there for connectors only. A connector counts only its own src/.
+- A change of a connector asks for that connector. A change of core asks for core, and for two
+  connectors that between them use most of what is there for connectors. The nightly run measures
+  everything, so it is what notices a core that only the tests of some other connector covered.
 - Tests never count, neither as run nor as missing: core/testkit, tests/ and what follows
   `#[cfg(test)]`. Build scripts are not measured.
 """
@@ -23,6 +28,7 @@ import re
 import subprocess
 import sys
 
+import affected
 import service
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,6 +36,10 @@ RESULTS = os.path.join("target", "coverage")
 FLOOR = 90
 # The crates of core that connectors are built from.
 SHARED = "elver-files,elver-protocol,elver-sdk"
+# Those that run most of core, without a server. The shared code for files is most of it.
+WITH_CORE = ("csv", "json")
+# A change of how it is measured asks for everything.
+MEASURING = ("tools/coverage.py", "tools/service.py", "tools/get-cargo-llvm-cov.sh", ".github/workflows/ci.yml")
 SOURCE = re.compile(r"(core/(?!testkit/)[^/]+|connectors/[^/]+)/src/.+\.rs")
 
 
@@ -41,10 +51,27 @@ def projects(root=ROOT):
     return ["core", *sorted(service.services(root))]
 
 
-def jobs(root=ROOT):
+def changed(base, head, root=ROOT):
+    """The projects to measure for a change."""
+    known = projects(root)
+    if not base or base in affected.ZEROS or not affected.commit_exists(root, base):
+        return known
+    wanted = set()
+    for path in affected.changed_paths(root, base, head):
+        first, _, rest = path.partition("/")
+        if path in MEASURING:
+            return known
+        if first == "core":
+            wanted |= {"core", *WITH_CORE}
+        elif first == "connectors" and "/" in rest:
+            wanted.add(rest.split("/")[0])
+    return [name for name in known if name in wanted]
+
+
+def jobs(names, root=ROOT):
     known = service.services(root)
     versions = {name: s["versions"][-1] for name, s in known.items() if s}
-    return [{"project": name, "version": versions.get(name, "")} for name in projects(root)]
+    return [{"project": name, "version": versions.get(name, "")} for name in names]
 
 
 def measure(name, root=ROOT):
@@ -97,10 +124,10 @@ def read(path, root=ROOT):
     return files
 
 
-def merge(directory, root=ROOT):
-    """The results of all projects together. Every one of them must be there."""
+def merge(directory, root=ROOT, names=None):
+    """The results of these projects together. Every one of them must be there."""
     total = {}
-    for name in projects(root):
+    for name in names or projects(root):
         path = os.path.join(directory, f"{name}.lcov")
         if not os.path.exists(path):
             raise Failed(f"{name} was not measured: {path} is missing")
@@ -131,10 +158,13 @@ def percent(run, lines):
     return 100 * run / lines if lines else 100.0
 
 
-def report(total, root=ROOT):
+def report(total, root=ROOT, names=None):
     """The text to show, and the projects below the floor."""
+    names = names or projects(root)
     out, low = [f"{'':24}{'run':>7}{'lines':>7}"], []
-    for name in projects(root):
+    # A connector alone says little about core.
+    total = {f: n for f, n in total.items() if "core" in names or not f.startswith("core/")}
+    for name in names:
         run, lines = summary(total, "core/" if name == "core" else f"connectors/{name}/")
         # Compared without rounding, so 89.99% is not 90%.
         if run * 100 < FLOOR * lines:
@@ -165,8 +195,8 @@ def main(argv):
     command, rest = (argv[1], argv[2:]) if len(argv) > 1 else ("all", [])
     results = os.path.join(ROOT, RESULTS)
     try:
-        if command == "jobs" and not rest:
-            print(json.dumps(jobs(), separators=(",", ":")))
+        if command == "jobs" and len(rest) in (0, 2):
+            print(json.dumps(jobs(changed(*rest) if rest else projects()), separators=(",", ":")))
         elif command == "measure" and rest:
             for name in rest:
                 measure(name)
@@ -177,18 +207,21 @@ def main(argv):
                 if name not in total:
                     raise Failed(f"{file} is not measured")
                 print(f"{name}: {missing(total[name]) or 'nothing'}")
-        elif command == "all" or (command == "report" and len(rest) < 2):
+        elif command in ("all", "report"):
             if command == "all":
                 for name in projects():
                     measure(name)
-            text, low = report(merge(rest[0] if rest else results))
+            names = rest[1:]
+            if unknown := set(names) - set(projects()):
+                raise Failed(f"there is no project {', '.join(sorted(unknown))}")
+            text, low = report(merge(rest[0] if rest else results, names=names), names=names)
             print(text)
             if low:
                 raise Failed(f"below {FLOOR}%: {', '.join(low)}")
         else:
             print(__doc__, file=sys.stderr)
             return 2
-    except (Failed, OSError, subprocess.CalledProcessError) as err:
+    except (Failed, affected.GitError, OSError, subprocess.CalledProcessError) as err:
         print(f"coverage.py: {err}", file=sys.stderr)
         return 1
     return 0

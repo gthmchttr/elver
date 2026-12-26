@@ -40,13 +40,15 @@ class InstallTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.url = f"http://127.0.0.1:{server.server_port}"
 
-    def publish(self, version, latest=False, programs=("elver", "elver-connector-csv", "elver-connector-sqlite")):
+    def publish(self, version, latest=False, programs=("elver",)):
         folder = self.site / "download" / f"v{version}"
         folder.mkdir(parents=True)
         sums = ""
         for program in programs:
             name = f"{program}-{version}-{TARGET}"
-            data = f"#!/bin/sh\necho {program} {version}\n".encode()
+            # It says what it was asked for, and knows only one connector.
+            data = (f'#!/bin/sh\necho {program} {version} "$@"\n'
+                    'case " $* " in *" oracle "*) echo "there is no connector oracle" >&2; exit 2 ;; esac\n').encode()
             with tarfile.open(folder / f"{name}.tar.gz", "w:gz") as tar:
                 info = tarfile.TarInfo(f"{name}/{program}")
                 info.size, info.mode = len(data), 0o755
@@ -79,18 +81,26 @@ class InstallTests(unittest.TestCase):
     def output(self, program):
         return subprocess.run([self.bin / program], capture_output=True, text=True, check=True).stdout
 
-    def test_installs_elver_and_the_named_connectors(self):
-        result = self.install("--dir", str(self.bin), "csv", "sqlite", "csv")
+    def test_elver_installs_the_named_connectors(self):
+        result = self.install("--dir", str(self.bin), "csv", "sqlite@0.1.0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.installed(), ["elver", "elver-connector-csv", "elver-connector-sqlite"])
-        self.assertEqual(self.output("elver-connector-csv"), "elver-connector-csv 0.0.1\n")
+        self.assertEqual(self.installed(), ["elver"])
+        self.assertIn(f"elver 0.0.1 install --dir {self.bin} csv sqlite@0.1.0\n", result.stdout)
         self.assertIn(f"Add {self.bin} to your PATH", result.stdout)
+
+    def test_connectors_that_fail_are_not_called_installed(self):
+        result = self.install("--dir", str(self.bin), "csv", "oracle")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("there is no connector oracle", result.stderr)
+        self.assertIn(f"elver is installed, but no connectors are. Try again with: {self.bin}/elver install csv oracle",
+                      result.stderr)
+        self.assertEqual(self.installed(), ["elver"])
 
     def test_the_default_directory_is_in_home(self):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / "home/.local/bin/elver").exists())
-        self.assertIn("csv sqlite", result.stdout)
+        self.assertIn("elver install postgres duckdb", result.stdout)
 
     def test_a_chosen_version_and_the_latest(self):
         self.publish("0.0.2")
@@ -99,17 +109,18 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.install("--dir", str(self.bin), "--version", "v0.0.2").returncode, 0)
         self.assertEqual(self.output("elver"), "elver 0.0.2\n")
 
-    def test_a_missing_connector_installs_nothing(self):
-        result = self.install("--dir", str(self.bin), "csv", "oracle")
-        self.assert_nothing(result, "no connector 'oracle'", "csv sqlite", "Nothing was installed")
+    def test_a_release_of_something_else_is_refused(self):
+        folder = self.publish("0.0.3", programs=("elver-connector-csv",))
+        (self.site / "latest" / "download").unlink()
+        (self.site / "latest" / "download").symlink_to(folder)
+        self.assert_nothing(self.install("--dir", str(self.bin)), "this release has no elver")
 
     def test_a_missing_release_is_explained(self):
         result = self.install("--dir", str(self.bin), "--version", "9.9.9")
         self.assert_nothing(result, "is there such a release")
 
     def test_a_corrupted_archive_installs_nothing(self):
-        # The last one asked for, so the good ones have been downloaded already.
-        archive = self.site / "download/v0.0.1" / f"elver-connector-sqlite-0.0.1-{TARGET}.tar.gz"
+        archive = self.site / "download/v0.0.1" / f"elver-0.0.1-{TARGET}.tar.gz"
         data = bytearray(archive.read_bytes())
         data[len(data) // 2] ^= 1
         archive.write_bytes(data)
@@ -125,10 +136,11 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.installed(), ["elver"])
 
     def test_a_directory_in_the_way_installs_nothing(self):
-        (self.bin / "elver-connector-csv").mkdir(parents=True)
+        (self.bin / "elver").mkdir(parents=True)
         result = self.install("--dir", str(self.bin), "csv")
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.installed(), ["elver-connector-csv"])
+        self.assertEqual(self.installed(), ["elver"])
+        self.assertEqual(list((self.bin / "elver").iterdir()), [])
 
     def test_bad_arguments_are_refused(self):
         for args in [["../x"], ["a b"], [""], ["--version", "1;rm"], ["--dir"], ["--nope"]]:

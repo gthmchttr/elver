@@ -1,27 +1,40 @@
 #!/bin/sh
-# Runs an image the way people do: a load in a directory of the host, as its owner.
+# Runs an image the way people do: with connectors added to elver, on a directory of the host, as
+# its owner.
 #
-# Usage: docker/smoke.sh IMAGE VERSION
+# Usage: docker/smoke.sh NAME IMAGE BIN_DIR
+#   BIN_DIR: programs to go with it, from tools/smoke-install.sh
 set -eu
 
-image="$1"
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-elver() { docker run --rm --network none --user "$(id -u):$(id -g)" --volume "$work:/work" "$image" "$@"; }
-
-[ "$(elver --version)" = "elver $2" ] || { echo "smoke.sh: not version $2: $(elver --version)" >&2; exit 1; }
+name="$1" image="$2"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-for name in $(python3 "$root/tools/release.py" projects | sed -n 's/^elver-connector-\([^ ]*\) .*/\1/p'); do
-    elver connectors "$name" >/dev/null
-done
+bin="$(cd "$3" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"; docker rmi --force elver:smoke >/dev/null 2>&1 || true' EXIT
 
-printf 'id,total\n1,9.50\n2,20.00\n' >"$work/orders.csv"
-from="csv: { path: orders.csv }"
-for to in "duckdb: { path: orders.duckdb }" "sqlite: { path: orders.sqlite }" "json: { path: orders.json }" "parquet: { path: orders.parquet }"; do
-    printf 'from: { %s }\nto: { %s }\nstreams: [orders]\n' "$from" "$to" >"$work/${to%%:*}.yaml"
-    elver run "${to%%:*}.yaml"
+# What is tried must come from the image, so its program is left out of the others.
+program=elver
+[ "$name" = elver ] || program="elver-connector-$name"
+mkdir "$work/context" "$work/files"
+cp -R "$bin" "$work/context/bin"
+rm "$work/context/bin/$program"
+if [ "$name" = elver ]; then
+    printf 'FROM %s\nCOPY bin/ /usr/local/bin/\n' "$image"
+else
+    sed -n '/^FROM/p' "$root/docker/Dockerfile"
+    printf 'COPY --from=%s / /\nCOPY bin/ /usr/local/bin/\n' "$image"
+    printf 'ENTRYPOINT ["/usr/local/bin/elver"]\nWORKDIR /work\n'
+fi >"$work/context/Dockerfile"
+docker build --quiet --tag elver:smoke "$work/context" >/dev/null
+
+run="docker run --rm --network none"
+for program in "$bin"/elver-connector-*; do
+    [ -e "$program" ] || continue
+    $run elver:smoke connectors "${program##*/elver-connector-}" >/dev/null
 done
-[ "$(wc -l <"$work/orders.json")" = 2 ] || { echo "smoke.sh: expected 2 rows" >&2; exit 1; }
-[ -O "$work/orders.duckdb" ] || { echo "smoke.sh: the file belongs to somebody else" >&2; exit 1; }
+[ "$($run elver:smoke --version)" = "$("$bin/elver" --version)" ] || { echo "smoke.sh: another version" >&2; exit 1; }
 # Without a directory of the host, and as the user of the image.
-docker run --rm --network none "$image" init first.yaml >/dev/null
+[ "$name" != elver ] || $run "$image" init first.yaml >/dev/null
+# shellcheck disable=SC2086 # words of a command
+WORK="$work/files" "$root/tools/smoke-load.sh" "$bin" \
+    $run --user "$(id -u):$(id -g)" --volume "$work/files:/work" elver:smoke

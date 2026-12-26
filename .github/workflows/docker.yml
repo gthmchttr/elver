@@ -1,12 +1,14 @@
 name: Docker
-# Publishing a release publishes its image: the programs of the release, unchanged.
+# Publishing a release publishes its image: the program of the release, unchanged. All images are in
+# one package, as a new package would start out private: elver as 0.2.0, 0.2 and latest, a connector
+# as postgres-0.1.0, postgres-0.1 and postgres.
 # By hand, it does the same for a release that is already published.
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
-      tag: { description: "A published release, as in v0.1.0", required: true }
+      tag: { description: "A published release, as in v0.2.0 or postgres-v0.1.1", required: true }
 
 permissions:
   contents: read
@@ -35,13 +37,15 @@ jobs:
         with: { persist-credentials: false }
       - name: Download the release
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version tag: $TAG" >&2; exit 1; }
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist
+          read -r name _ < <(python3 tools/release.py parse "$TAG")
+          echo "NAME=$name" >>"$GITHUB_ENV"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "dist/$name"
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: docker/image.sh dist image
+      - run: tools/smoke-install.sh "$NAME" dist bin
+      - run: docker/image.sh "$NAME" "dist/$NAME" image
       - run: docker build --tag elver:test image
-      - run: docker/smoke.sh elver:test "${TAG#v}"
+      - run: docker/smoke.sh "$NAME" elver:test bin
 
   # The only job that may write. It runs none of the programs.
   publish:
@@ -56,10 +60,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist
+      - run: |
+          read -r name version < <(python3 tools/release.py parse "$TAG")
+          printf '%s\n' "NAME=$name" "VERSION=$version" >>"$GITHUB_ENV"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: docker/image.sh dist image
+      - run: docker/image.sh "$NAME" dist image
       - name: Log in to the registry
         run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
         env:
@@ -67,17 +74,20 @@ jobs:
       - name: Build for both processors and push
         id: push
         run: |
-          version="${TAG#v}"
-          tags=(--tag "$IMAGE:$version" --tag "$IMAGE:${version%.*}")
-          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
-          [ "$latest" != "$TAG" ] || tags+=(--tag "$IMAGE:latest")
+          prefix="" newest=latest what="Loads data from one system into another"
+          if [ "$NAME" != elver ]; then
+            prefix="$NAME-" newest="$NAME" what="The $NAME connector of elver"
+          fi
+          tags=(--tag "$IMAGE:$prefix$VERSION" --tag "$IMAGE:$prefix${VERSION%.*}")
+          [ "$(python3 tools/connector_list.py newest "$GITHUB_REPOSITORY" "$NAME")" != "$TAG" ] ||
+            tags+=(--tag "$IMAGE:$newest")
           docker buildx create --use
           docker buildx build --platform linux/amd64,linux/arm64 --push --provenance=false \
             --metadata-file pushed.json "${tags[@]}" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.version=$version" \
+            --label "org.opencontainers.image.version=$VERSION" \
             --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
-            --label "org.opencontainers.image.description=Loads data between CSV, JSON, Parquet, Postgres, SQLite and DuckDB" image
+            --label "org.opencontainers.image.description=$what" image
           echo "digest=$(jq -r '."containerimage.digest"' pushed.json)" >>"$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}

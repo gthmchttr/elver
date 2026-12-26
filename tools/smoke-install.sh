@@ -1,19 +1,53 @@
 #!/bin/sh
-# Installs everything from the archives of a release, served as the releases page would, and runs it.
+# Installs a new release as people will, from a copy of the releases page with it added, and loads
+# with it. A connector is tried with the newest elver, and elver with the newest connectors.
 #
-# Usage: tools/smoke-install.sh DIST_DIR
+# Usage: tools/smoke-install.sh NAME DIST_DIR BIN_DIR
+#   NAME:      elver or a connector
+#   DIST_DIR:  directories that tools/release.py finish has completed
+#   BIN_DIR:   where to install; docker/smoke.sh uses the programs again
+# ELVER_LIST names a file to use in place of the published list of releases.
 set -eu
 
+name="$1"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-dist="$(cd "$1" && pwd)"
+dist="$(cd "$2" && pwd)"
+mkdir -p "$3"
+bin="$(cd "$3" && pwd)"
 work="$(mktemp -d)"
 server=""
 trap '[ -z "$server" ] || kill "$server"; rm -rf "$work"' EXIT
+page="https://github.com/gthmchttr/elver/releases/download"
 
-version="$(sed -n 's/.*  elver-\([0-9][^ ]*\)-x86_64-unknown-linux-gnu\.tar\.gz$/\1/p' "$dist/SHA256SUMS")"
-mkdir -p "$work/site/latest" "$work/site/download"
-ln -s "$dist" "$work/site/latest/download"
-ln -s "$dist" "$work/site/download/v$version"
+if [ -n "${ELVER_LIST:-}" ]; then
+    cp "$ELVER_LIST" "$work/list"
+else
+    curl -fsSL --retry 3 -o "$work/list" \
+        https://raw.githubusercontent.com/gthmchttr/elver/connector-list/connectors.json
+fi
+python3 "$root/tools/connector_list.py" site "$work/list" "$dist" "$work/site"
+
+# After a change of the protocol, elver comes first and has no connectors yet.
+wanted=""
+target="$(uname -m)-unknown-linux-gnu"
+for one in elver $(printf '%s\n' "$name" csv json sqlite duckdb parquet | sort -u | grep -v '^elver$'); do
+    found="$(awk -v name="$one" -v target="$target" '$1 == name && index($3, target)' "$work/site/usable")"
+    if [ -z "$found" ]; then
+        [ "$one" != "$name" ] || { echo "$name does not work with the newest elver: release that first" >&2; exit 1; }
+        echo "no $one works with this elver yet"
+        continue
+    fi
+    file="$work/site/download/${found#* }"
+    file="$(echo "$file" | tr ' ' /)"
+    if [ ! -e "$file" ]; then
+        mkdir -p "$(dirname "$file")"
+        curl -fsSL --retry 3 -o "$file" "$page/${file#"$work/site/download/"}"
+        # install.sh reads this one for elver.
+        [ "$one" != elver ] || curl -fsSL --retry 3 -o "$(dirname "$file")/SHA256SUMS" \
+            "$page/$(basename "$(dirname "$file")")/SHA256SUMS"
+    fi
+    [ "$one" = elver ] || wanted="$wanted $one"
+done
 
 # Port 0 lets the system choose; the server says which it got.
 python3 -u -m http.server 0 --bind 127.0.0.1 --directory "$work/site" >"$work/server.log" 2>&1 &
@@ -26,10 +60,10 @@ for _ in $(seq 100); do
 done
 [ -n "$port" ] || { cat "$work/server.log" >&2; exit 1; }
 
-connectors="$(python3 "$root/tools/release.py" projects | sed -n 's/^elver-connector-\([^ ]*\) .*/\1/p')"
+export ELVER_BASE_URL="http://127.0.0.1:$port" NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 # shellcheck disable=SC2086 # one argument for each connector
-ELVER_BASE_URL="http://127.0.0.1:$port" sh "$root/install.sh" --dir "$work/bin" $connectors
-"$work/bin/elver" --version
-for name in $connectors; do
-    test -x "$work/bin/elver-connector-$name"
-done
+sh "$root/install.sh" --dir "$bin" $wanted
+"$bin/elver" --version
+"$bin/elver" upgrade
+[ "$name" = elver ] || "$bin/elver" connectors "$name"
+"$root/tools/smoke-load.sh" "$bin" "$bin/elver"
