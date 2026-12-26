@@ -87,16 +87,18 @@ class CheckIndexTests(unittest.TestCase):
         )
         self.assertIn("unknown keys ['protocol']", self.problems()[0])
 
-    def test_elver_is_no_name_for_a_connector(self):
-        self.connector("elver")
-        self.index(("elver", "connectors/elver"))
-        self.assertIn("the program itself", self.problems()[0])
+    def test_names_with_a_meaning_are_refused(self):
+        for name in ["elver", "all"]:
+            self.connector(name)
+            self.index((name, f"connectors/{name}"))
+            self.assertIn(f"cannot be named {name}", self.problems()[0])
 
     def test_the_release_button_offers_every_connector(self):
         self.connector("beta")
         self.connector("alpha")
         self.index(("beta", "connectors/beta"), ("alpha", "connectors/alpha"))
-        for names, good in [("elver alpha beta", True), ("elver alpha", False), ("elver beta alpha", False)]:
+        for names, good in [("elver alpha beta all", True), ("elver alpha beta", False),
+                            ("elver alpha all", False), ("elver beta alpha all", False)]:
             lines = "".join(f"          - {n}\n" for n in names.split())
             self.write(".github/workflows/release.yml", f"on:\n        options:\n{lines}  pull_request:\n")
             with self.subTest(names=names):

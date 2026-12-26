@@ -57,15 +57,15 @@ cargo build --manifest-path "$dest/Cargo.toml"
 
 # The index is a list of [[connector]] blocks; appending keeps the comment at the top.
 printf '\n[[connector]]\nname = "%s"\npath = "connectors/%s"\n' "$name" "$name" >> "$index"
-# After `elver`, the choices are in order of the alphabet.
+# Between `elver` and `all`, the choices are in order of the alphabet.
 python3 - "$release" "$name" <<'END'
 import re, sys
 path, name = sys.argv[1:]
 text = open(path).read()
 found = re.search(r"^( +)options:\n((?: +- .*\n)+)", text, re.M)
-elver, *others = found[2].splitlines()
+elver, *others, everything = found[2].splitlines()
 others = sorted([*others, elver.replace("elver", name)], key=lambda line: line.split("- ")[1])
-lines = "\n".join([elver, *others]) + "\n"
+lines = "\n".join([elver, *others, everything]) + "\n"
 open(path, "w").write(text[:found.start(2)] + lines + text[found.end(2):])
 END
 python3 "$root/tools/check_index.py" "$root" >/dev/null

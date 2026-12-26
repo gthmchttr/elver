@@ -41,7 +41,7 @@ jobs:
         run: |
           python3 tools/check_index.py
           case "$NAME" in
-            "" | elver) names="$(python3 tools/affected.py "$BASE" "$HEAD")" ;;
+            "" | elver | all) names="$(python3 tools/affected.py "$BASE" "$HEAD")" ;;
             *) names="$(jq -cn '[env.NAME]')" ;;
           esac
           list="$(python3 tools/service.py matrix "$names")"

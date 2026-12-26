@@ -8,7 +8,7 @@ Elver and every connector have a version and releases of their own. A release of
    `connectors/<name>`. Only the project owner decides versions. Run a build so that `Cargo.lock` follows.
 2. Wait until **CI** and **Connectors** have passed on `main`.
 3. On GitHub, open **Actions**, **Release**, **Run workflow**, choose what to release, and start it on
-   `main`.
+   `main`. `all` releases every version that has no release yet, each on its own.
 4. It tests, builds, tries the result and creates a **draft** release. A connector runs its own tests,
    Elver those of every connector.
 5. Read the draft, then publish it. That makes the tag, builds the Docker image and adds the release
@@ -16,7 +16,8 @@ Elver and every connector have a version and releases of their own. A release of
 
 It refuses a version that has a tag already, and a commit whose checks on `main` did not pass. If a
 check was still running, re-run the failed job when it is done. To redo a release, delete the draft
-and start again. Pushing a tag does nothing.
+and start again. Pushing a tag does nothing. If Elver and connectors are published together, Elver
+comes first: an image of a connector is tried with a published Elver.
 
 **A fix in `core/protocol`, `core/sdk` or `core/files`** reaches a connector with the next release of
 that connector.
@@ -38,8 +39,6 @@ CSV and DuckDB, but creates no release.
 `<program>` is `elver` or `elver-connector-<name>`; `<target>` is `x86_64-unknown-linux-gnu` or
 `aarch64-unknown-linux-gnu`. Each file has a build provenance attestation:
 `gh attestation verify <file> --repo gthmchttr/elver`.
-
-Version 0.1.0 was one release, `v0.1.0`, of Elver and all connectors.
 
 ## The list of releases
 `connectors.json` on the branch `connector-list` has every published release with its version,
@@ -79,7 +78,7 @@ them, tries the image on both processors and pushes it to `ghcr.io/gthmchttr/elv
 Put together what a pipeline needs:
 
 ```dockerfile
-FROM ghcr.io/gthmchttr/elver:0.2
+FROM ghcr.io/gthmchttr/elver:0.1
 COPY --from=ghcr.io/gthmchttr/elver:postgres-0.1 / /
 COPY --from=ghcr.io/gthmchttr/elver:duckdb-0.1 / /
 ```
@@ -91,8 +90,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -e PG_URL my-elver ru
 
 All images are in one package, because a new package on ghcr.io can start out private and only its
 owner can change that. To repeat an image, start the workflow by hand with the tag of the release.
-`docker/image.sh` lays out the files, `docker/smoke.sh` is the test. The image of 0.1.0 has all
-connectors in it.
+`docker/image.sh` lays out the files, `docker/smoke.sh` is the test.
 
 ## Third-party licences
 `cargo-about` collects them from the crates (`tools/about.toml`; a licence not accepted there fails

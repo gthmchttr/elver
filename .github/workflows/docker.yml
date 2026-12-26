@@ -13,8 +13,9 @@ on:
 permissions:
   contents: read
 
+# One queue for all would drop images when several releases are published together.
 concurrency:
-  group: docker
+  group: docker-${{ inputs.tag || github.event.release.tag_name }}
   cancel-in-progress: false
 
 env:
@@ -32,6 +33,8 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
+    env:
+      ELVER_LIST: list.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -40,6 +43,10 @@ jobs:
           read -r name _ < <(python3 tools/release.py parse "$TAG")
           echo "NAME=$name" >>"$GITHUB_ENV"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "dist/$name"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # As of now, since the published list can be some minutes behind.
+      - run: python3 tools/connector_list.py update "$ELVER_LIST" "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
       - run: tools/smoke-install.sh "$NAME" dist bin

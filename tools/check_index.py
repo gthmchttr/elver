@@ -7,7 +7,8 @@ Each connector is a directory directly in connectors/ with a Cargo.toml, whose n
 with "_". Each one needs exactly one [[connector]] entry with name and path, and every entry must
 point at such a directory.
 
-The choices of .github/workflows/release.yml must be `elver` and these connectors, by name.
+The choices of .github/workflows/release.yml must be `elver`, these connectors by
+name, and `all`.
 
 An entry may have a [connector.service] table, for a server its tests need (tools/service.py starts
 it, one job for each version):
@@ -100,7 +101,7 @@ def choice_problems(root, names):
     with open(path, encoding="utf-8") as f:
         found = re.search(r"^ +options:\n((?: +- .*\n)+)", f.read(), re.M)
     offered = re.findall(r"- (.*)", found[1]) if found else []
-    wanted = ["elver", *sorted(names)]
+    wanted = ["elver", *sorted(names), "all"]
     if offered == wanted:
         return []
     return [f"release.yml: options must be, in this order: {', '.join(wanted)}"]
@@ -129,8 +130,8 @@ def problems(root):
         if not isinstance(name, str) or not NAME.match(name):
             errors.append(f"{where}: name {name!r} must be lowercase letters, digits and dashes")
             continue
-        if name == "elver":
-            errors.append(f"{where}: elver is the name of the program itself")
+        if name in ("elver", "all"):
+            errors.append(f"{where}: a connector cannot be named {name}")
             continue
         where = f"{where} ({name})"
         if name in seen:

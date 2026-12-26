@@ -1,6 +1,6 @@
 # Elver on a small system without a shell. Connectors are images of their own, to be added:
 #
-#   FROM ghcr.io/gthmchttr/elver:0.2
+#   FROM ghcr.io/gthmchttr/elver:0.1
 #   COPY --from=ghcr.io/gthmchttr/elver:postgres-0.1 / /
 #
 # docker/image.sh lays out the files.

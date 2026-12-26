@@ -2,6 +2,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,8 @@ class GitHub:
                 "assets": [] if tag in self.without else [{"name": "release.json", "url": tag}],
             }) + "\n" for tag in self.tags)
         if args[1].endswith("/releases/latest"):
+            if self.latest is None:
+                raise subprocess.CalledProcessError(1, "gh")
             return self.latest + "\n"
         if args[0] == "release":
             self.edited.append(args[2])
@@ -55,17 +58,19 @@ class ListTests(unittest.TestCase):
         by_hand = {"csv": [entry("csv-v0.1.0"), entry("csv-v0.0.9")], "gone": [entry("gone-v0.1.0")]}
         hub = GitHub("csv-v0.1.0", "csv-v0.9.0", "csv-v0.10.0", "v0.2.0", "json-v0.1.0", "v0.1.0",
                      drafts=["json-v0.1.0"], without=["v0.1.0", "csv-v0.1.0"])
-        found = connector_list.update(by_hand, "o/r", hub)
+        found = connector_list.update(by_hand, "o/r", run=hub)
         self.assertEqual(self.versions(found), {"csv": ["0.10.0", "0.9.0", "0.1.0"], "elver": ["0.2.0"]})
         # The next time there is nothing to fetch.
         hub.fetched.clear()
-        self.assertEqual(connector_list.update(found, "o/r", hub), found)
+        self.assertEqual(connector_list.update(found, "o/r", run=hub), found)
         self.assertEqual(hub.fetched, [])
 
-    def test_entries_by_hand_stay_while_their_release_does(self):
-        shared = {**entry("csv-v0.1.0"), "tag": "v0.1.0"}
-        found = connector_list.update({"csv": [shared]}, "o/r", GitHub("v0.1.0", without=["v0.1.0"]))
-        self.assertEqual(found, {"csv": [shared]})
+    def test_a_release_that_was_redone_is_read_again(self):
+        old = {**entry("v0.1.0"), "files": {}}
+        before = {"elver": [old], "csv": [{**entry("csv-v0.1.0"), "tag": "v0.1.0"}]}
+        hub = GitHub("v0.1.0")
+        self.assertEqual(connector_list.update(before, "o/r", run=hub), before)
+        self.assertEqual(connector_list.update(before, "o/r", "v0.1.0", run=hub), {"elver": [entry("v0.1.0")]})
 
     def test_an_entry_must_be_of_its_release(self):
         with self.assertRaisesRegex(release.Refused, "is for csv-v0.1.0"):
@@ -89,6 +94,12 @@ class ListTests(unittest.TestCase):
         self.assertEqual(hub.edited, [])
         self.assertEqual(connector_list.newest("o/r", "csv", hub), "csv-v7.0.0")
 
+    def test_there_may_be_no_release_or_no_latest_one(self):
+        connector_list.latest("o/r", GitHub("csv-v0.1.0"))
+        hub = GitHub("v0.1.0")
+        connector_list.latest("o/r", hub)
+        self.assertEqual(hub.edited, ["v0.1.0"])
+
     def test_a_site_offers_what_works_with_the_newest_elver(self):
         listed = os.path.join(self.root, "list.json")
         connector_list.write(listed, {
@@ -105,6 +116,11 @@ class ListTests(unittest.TestCase):
         self.assertEqual(usable, {("elver", "v0.2.0"), ("csv", "csv-v0.2.0")})
         self.assertTrue((out / "latest/download/release.json").exists())
         self.assertTrue((out / "download/v0.2.0/release.json").exists())
+        connector_list.write(listed, {})
+        shutil.move(str(folder), os.path.join(self.root, "dist", "csv"))
+        (pathlib.Path(self.root, "dist", "csv") / "release.json").write_text(json.dumps(one("csv-v0.1.0")))
+        with self.assertRaisesRegex(release.Refused, "release that first"):
+            connector_list.site(listed, os.path.join(self.root, "dist"), os.path.join(self.root, "c"))
         with self.assertRaisesRegex(release.Refused, "no release.json"):
             connector_list.site(listed, os.path.join(self.root, "nothing"), os.path.join(self.root, "b"))
 

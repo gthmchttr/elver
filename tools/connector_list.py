@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The list of releases that `elver install` and `elver upgrade` read.
 
-    connector_list.py update FILE REPO       bring FILE in line with the published releases of REPO
+    connector_list.py update FILE REPO [TAG] bring FILE in line with the published releases of REPO; what
+                                             it has of TAG is read again, as a release can be redone
     connector_list.py site LIST DIST SITE    lay out SITE like the releases page, for tests: what LIST
                                              has, and the new releases in the directories below DIST
     connector_list.py newest REPO NAME       the tag of the newest release of NAME
@@ -15,8 +16,7 @@ updates it whenever a release is published or taken back:
       "files": {"x86_64-unknown-linux-gnu": {"name": "elver-connector-csv-...", "sha256": "..."}}}]}}
 
 Each entry is the release.json of a release, which tools/release.py writes. A release without one is
-not added, and one that is in the list stays as long as it is published. The entries for v0.1.0, one
-release of everything, were made by hand.
+not added.
 """
 
 import json
@@ -63,11 +63,11 @@ def add(programs, tag, one):
     programs[name] = sorted([*entries, entry], key=order, reverse=True)
 
 
-def update(programs, repo, run=gh):
+def update(programs, repo, redone="", run=gh):
     tags = published(repo, run)
     kept = {}
     for name, entries in programs.items():
-        if entries := [e for e in entries if e["tag"] in tags]:
+        if entries := [e for e in entries if e["tag"] in tags and e["tag"] != redone]:
             kept[name] = entries
     known = {e["tag"] for entries in kept.values() for e in entries}
     for tag, url in tags.items():
@@ -110,6 +110,8 @@ def site(listed, dist, out):
     if not new:
         raise release.Refused(f"there is no release.json below {dist}")
     write(os.path.join(out, "connectors.json"), programs)
+    if release.ELVER not in programs:
+        raise release.Refused("there is no elver yet: release that first")
     elver = programs[release.ELVER][0]
     with open(os.path.join(out, "usable"), "w", encoding="utf-8") as f:
         for name, entries in programs.items():
@@ -121,24 +123,30 @@ def site(listed, dist, out):
 
 
 def newest(repo, name, run=gh):
-    """The tag of its newest release."""
+    """The tag of its newest release, if it has one."""
     tags = [t for t in published(repo, run) if release.TAG.fullmatch(t) and release.parse(t)[0] == name]
-    return max(tags, key=lambda t: order({"version": release.parse(t)[1]}))
+    return max(tags, key=lambda t: order({"version": release.parse(t)[1]}), default="")
 
 
 def latest(repo, run=gh):
     """Publishing a connector on the website can make that release the latest, and install.sh and
     its address depend on elver's being it."""
     tag = newest(repo, release.ELVER, run)
-    if run("api", f"repos/{repo}/releases/latest", "--jq", ".tag_name").strip() != tag:
+    if not tag:
+        return
+    try:
+        now = run("api", f"repos/{repo}/releases/latest", "--jq", ".tag_name").strip()
+    except subprocess.CalledProcessError:
+        now = ""  # GitHub knows none
+    if now != tag:
         run("release", "edit", tag, "--repo", repo, "--latest")
         print(f"{tag} is the latest release again")
 
 
 def main(argv):
     try:
-        if argv[1:2] == ["update"] and len(argv) == 4:
-            write(argv[2], update(read(argv[2]), argv[3]))
+        if argv[1:2] == ["update"] and len(argv) in (4, 5):
+            write(argv[2], update(read(argv[2]), *argv[3:]))
         elif argv[1:2] == ["site"] and len(argv) == 5:
             site(*argv[2:])
         elif argv[1:2] == ["newest"] and len(argv) == 4:

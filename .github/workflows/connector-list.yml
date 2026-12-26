@@ -32,7 +32,9 @@ jobs:
       - run: python3 tools/connector_list.py latest "$GITHUB_REPOSITORY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: connector-list, path: list }
-      - run: python3 tools/connector_list.py update list/connectors.json "$GITHUB_REPOSITORY"
+      - run: python3 tools/connector_list.py update list/connectors.json "$GITHUB_REPOSITORY" "$TAG"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
       - name: Publish it if it changed
         working-directory: list
         run: |

@@ -6,6 +6,8 @@ NAME is `elver`, or a connector in connectors/index.toml. Each has a version and
     release.py project NAME              "<program> <project directory>"
     release.py version NAME              the version of the code
     release.py tag NAME                  its tag: v0.2.0 for elver, postgres-v0.1.1 for a connector
+    release.py choose NAME URL           JSON list of what to release: NAME, or for `all` whatever has no
+                                         tag for its version in the repository at URL yet
     release.py parse TAG                 "<name> <version>" of a tag
     release.py check-ci REPO SHA         CI and Connectors must have passed for this commit on main
     release.py notes NAME                what changed since its last release, for a draft
@@ -30,6 +32,7 @@ TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 REQUIRED = ("ci.yml", "connectors.yml")
 RULE = "-" * 80
 ELVER = "elver"
+ALL = "all"
 TAG = re.compile(r"(?:([a-z][a-z0-9-]*)-)?v([0-9]+\.[0-9]+\.[0-9]+)")
 # What every connector is built from.
 SHARED = ["core/files", "core/protocol", "core/sdk"]
@@ -70,6 +73,20 @@ def version(name, root=ROOT):
 def tag(name, root=ROOT):
     prefix = "" if name == ELVER else f"{name}-"
     return f"{prefix}v{version(name, root)}"
+
+
+def choose(name, url, root=ROOT):
+    out = subprocess.run(["git", "ls-remote", "--tags", url], capture_output=True, check=True, text=True)
+    released = {line.split("refs/tags/")[1] for line in out.stdout.splitlines()}
+    if name != ALL:
+        if tag(name, root) in released:
+            raise Refused(f"{tag(name, root)} is released already. Raise the version first.")
+        return [name]
+    index = load(os.path.join(root, "connectors", "index.toml"))
+    names = [ELVER, *sorted(c["name"] for c in index.get("connector", []))]
+    if new := [n for n in names if tag(n, root) not in released]:
+        return new
+    raise Refused("every version is released already. Raise one first.")
 
 
 def parse(text):
@@ -159,13 +176,10 @@ def notes(name, root=ROOT):
     path = project(name, root)
     pattern = "v[0-9]*" if name == ELVER else f"{name}-v[0-9]*"
     tags = git(root, "tag", "--list", pattern, "--sort=-version:refname").split()
-    # v0.1.0 was one release of everything.
-    if not tags and git(root, "cat-file", "-t", f"v0.1.0:{path}"):
-        tags = ["v0.1.0"]
     if name == ELVER:
         latest = "https://github.com/gthmchttr/elver/releases/latest/download/install.sh"
         install = f"curl -fsSLO {latest}\nsh install.sh postgres duckdb    # with the connectors you need"
-        install += "\n\nelver upgrade                    # if you have elver 0.2 or newer"
+        install += "\n\nelver upgrade                    # if you have it already"
         paths = ["core"]
     else:
         install = f"elver install {name}"
@@ -248,6 +262,7 @@ def main(argv):
         "project": (1, lambda name: print(program(name), project(name))),
         "version": (1, lambda name: print(version(name))),
         "tag": (1, lambda name: print(tag(name))),
+        "choose": (2, lambda name, url: print(json.dumps(choose(name, url)))),
         "parse": (1, lambda text: print(*parse(text))),
         "check-ci": (2, check_ci),
         "notes": (1, lambda name: print(notes(name), end="")),
@@ -260,7 +275,7 @@ def main(argv):
         return 2
     try:
         commands[argv[1]][1](*argv[2:])
-    except Refused as err:
+    except (Refused, subprocess.CalledProcessError) as err:
         print(f"release.py: {err}", file=sys.stderr)
         return 1
     return 0

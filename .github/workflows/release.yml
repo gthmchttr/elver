@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       name:
-        description: What to release
+        description: What to release; `all` is every version that has no release yet
         required: true
         type: choice
         options:
@@ -18,6 +18,7 @@ on:
           - parquet
           - postgres
           - sqlite
+          - all
   pull_request:
     paths: [.github/workflows/release.yml, install.sh, docker/**, tools/**]
 
@@ -46,7 +47,6 @@ jobs:
     outputs:
       # A pull request tries elver and two connectors: DuckDB is the one that links a C++ library.
       names: ${{ steps.name.outputs.names }}
-      tag: ${{ steps.name.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -54,16 +54,9 @@ jobs:
       - id: name
         run: |
           if [ -n "$NAME" ]; then
-            tag="$(python3 tools/release.py tag "$NAME")"
-            found="$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$tag")"
-            if [ -n "$found" ]; then
-              echo "$tag is released already. Raise the version first." >&2
-              exit 1
-            fi
-            {
-              echo "names=$(jq -cn '[env.NAME]')"
-              echo "tag=$tag"
-            } >>"$GITHUB_OUTPUT"
+            names="$(python3 tools/release.py choose "$NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")"
+            echo "To release: $names"
+            echo "names=$names" >>"$GITHUB_OUTPUT"
           else
             echo 'names=["elver","csv","duckdb"]' >>"$GITHUB_OUTPUT"
           fi
@@ -137,9 +130,14 @@ jobs:
     env:
       NAMES: ${{ needs.gate.outputs.names }}
       NAME: ${{ matrix.name }}
+      ELVER_LIST: list.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      # As of now, since the published list can be some minutes behind.
+      - run: python3 tools/connector_list.py update "$ELVER_LIST" "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: dist--*, path: made }
       - run: tools/gather.sh made dist "$NAMES"
@@ -153,6 +151,10 @@ jobs:
   release:
     if: github.event_name == 'workflow_dispatch'
     needs: [gate, build, connectors, try]
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON(needs.gate.outputs.names) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -161,14 +163,14 @@ jobs:
       attestations: write
     env:
       NAMES: ${{ needs.gate.outputs.names }}
-      NAME: ${{ inputs.name }}
+      NAME: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 } # the notes need the last release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: dist--*, path: made }
       - run: tools/gather.sh made all "$NAMES" && mv "all/$NAME" dist
-      - if: inputs.name == 'elver'
+      - if: matrix.name == 'elver'
         run: cp install.sh dist/
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -176,8 +178,8 @@ jobs:
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.gate.outputs.tag }}
         run: |
+          TAG="$(python3 tools/release.py tag "$NAME")"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "There is a draft of $TAG already. Delete it, then run this job again." >&2
             exit 1

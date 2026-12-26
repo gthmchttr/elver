@@ -70,6 +70,34 @@ class VersionTests(Temporary):
         self.assertEqual(set(release.protocol()), {"major", "minor"})
 
 
+class ChoiceTests(Temporary):
+    def test_only_what_has_no_release_can_be_chosen(self):
+        tree(self.root)
+        hub = os.path.join(self.root, "hub")
+
+        def git(*args):
+            subprocess.run(["git", "-C", hub, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                            "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
+                           check=True, capture_output=True)
+
+        os.mkdir(hub)
+        git("init")
+        git("commit", "--allow-empty", "-m", "x")
+        git("tag", "v0.1.0")
+        self.assertEqual(release.choose("all", hub, self.root), ["elver", "csv"])
+        git("tag", "v0.2.0")
+        self.assertEqual(release.choose("all", hub, self.root), ["csv"])
+        self.assertEqual(release.choose("csv", hub, self.root), ["csv"])
+        with self.assertRaisesRegex(release.Refused, "v0.2.0 is released already"):
+            release.choose("elver", hub, self.root)
+        git("tag", "csv-v0.1.1")
+        with self.assertRaisesRegex(release.Refused, "every version is released"):
+            release.choose("all", hub, self.root)
+        # Not knowing is not the same as there being none.
+        with self.assertRaises(subprocess.CalledProcessError):
+            release.choose("all", os.path.join(self.root, "nowhere"), self.root)
+
+
 class NoteTests(Temporary):
     def git(self, *args):
         subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com",
@@ -87,13 +115,14 @@ class NoteTests(Temporary):
         self.commit("connectors/csv/src/a.rs", "Before")
         self.assertIn("The first release.", release.notes("csv", self.root))
         self.git("tag", "v0.1.0")
+        self.git("tag", "csv-v0.1.0")
         self.commit("connectors/csv/src/a.rs", "Read tabs")
         self.commit("core/sdk/src/a.rs", "Shared fix")
         self.commit("core/cli/src/a.rs", "New command")
         self.commit("connectors/json/src/a.rs", "Other")
         text = release.notes("csv", self.root)
         self.assertIn("elver install csv", text)
-        self.assertIn("## Changes since v0.1.0\n- Shared fix\n- Read tabs\n", text)
+        self.assertIn("## Changes since csv-v0.1.0\n- Shared fix\n- Read tabs\n", text)
         self.assertIn("since v0.1.0\n- New command\n- Shared fix\n", release.notes("elver", self.root))
         self.git("tag", "csv-v0.9.0")
         self.git("tag", "csv-v0.10.0")
