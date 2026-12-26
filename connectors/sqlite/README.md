@@ -14,7 +14,7 @@ sqlite: { path: app.db }
 | `busy_timeout` | both | no | 10 | Seconds to wait for another program that holds the database. After that the run fails and is retried. |
 | `types` | source | no | | Types for columns whose declaration does not say what they hold, such as `{"at": "unix_millis"}`, or `{"events.at": "unix_millis"}` for the column of one table. |
 
-A stream is a table or view. SQLite has no schemas: give the name alone (`main.name` also works).
+A stream is a table or view. SQLite has no schemas: give the name alone (`main.name` also works). As a destination it calls `sales.orders` of another database `sales_orders`, and a table of that database's default schema just `orders`.
 
 The journal mode of your file is never changed.
 

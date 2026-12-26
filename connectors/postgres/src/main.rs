@@ -65,7 +65,8 @@ impl Connector for Postgres {
             )
             .between(1, 86_400),
         ]);
-        Capabilities { source_settings, sink_settings, ..Capabilities::default() }
+        let default_namespace = Some("public".into());
+        Capabilities { source_settings, sink_settings, default_namespace, ..Capabilities::default() }
     }
     fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
         Ok(Box::new(source::PostgresSource {

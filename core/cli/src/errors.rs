@@ -5,7 +5,7 @@ use crate::preview::batches;
 use crate::ui::{clean, clean_lines, count, Ui};
 use crate::{label, Outcome};
 use arrow::array::{Array, AsArray, RecordBatch};
-use elver_config::{Pipeline, Stream};
+use elver_config::{Endpoint, Names, Pipeline, Stream};
 use elver_protocol::*;
 use elver_runner::{Cancel, Failure, ALL};
 use std::io::IsTerminal;
@@ -26,11 +26,8 @@ pub fn errors(
     from: Option<&str>,
     cancel: &Cancel,
 ) -> Result<Outcome, Vec<Failure>> {
-    let (table, one) = table(pipeline, stream)?;
-    // The connector is told which one to look for.
-    let pipeline = &Pipeline { streams: vec![one], ..pipeline.clone() };
     let end = &pipeline.sink;
-    connectors.require(&[&end.connector])?;
+    connectors.require(&[&pipeline.source.connector, &end.connector])?;
     let fail = |e: Error| {
         let next = match e.class {
             ErrorClass::Config => "correct `to` in the pipeline file and try again",
@@ -40,7 +37,15 @@ pub fn errors(
         vec![failure(connectors.scrub.apply(&e.message), e.class, next)]
     };
     let waiting = ui.waiting(format!("reading from {}", end.connector));
-    let saved = Connector::configured(connectors, pipeline, Role::Saved, cancel).map_err(fail)?;
+    let start = |side, end: &Endpoint| Connector::start(connectors, side, &end.connector, cancel);
+    let saved = start("destination", end).map_err(fail)?;
+    let source = start("source", &pipeline.source).map_err(fail)?;
+    let names = Names::new(source.capabilities(), saved.capabilities());
+    source.stop();
+    let (table, one) = table(pipeline, stream, &names)?;
+    // The connector is told which one to look for.
+    let pipeline = &Pipeline { streams: vec![one], ..pipeline.clone() };
+    saved.call(pipeline.configure(Role::Saved, &names)).map_err(fail)?;
     let mut why = None;
     let found = match saved.call(Request::Discover) {
         Ok(Response::Streams { streams }) => streams,
@@ -131,13 +136,18 @@ pub fn errors(
 }
 
 /// Where the bad rows of a stream are, which may be named as in the source or the destination.
-fn table(pipeline: &Pipeline, stream: &str) -> Result<(StreamId, Stream), Vec<Failure>> {
+fn table(
+    pipeline: &Pipeline,
+    stream: &str,
+    names: &Names,
+) -> Result<(StreamId, Stream), Vec<Failure>> {
     let refuse = |what: String, next: &str| Err(vec![failure(what, ErrorClass::Config, next)]);
     let known = |s: &&Stream| {
         let named = |id: &StreamId| label(id) == stream || id.name == stream;
         s.source.name != ALL && (named(&s.target) || named(&s.source))
     };
-    let mut one = match pipeline.streams.iter().find(known) {
+    let streams: Vec<_> = pipeline.streams.iter().map(|s| names.settle(s)).collect();
+    let mut one = match streams.iter().find(known) {
         Some(s) => s.clone(),
         None => {
             let Some(all) = pipeline.streams.iter().find(|s| s.source.name == ALL) else {
@@ -154,10 +164,11 @@ fn table(pipeline: &Pipeline, stream: &str) -> Result<(StreamId, Stream), Vec<Fa
                 one.target.namespace = one.target.namespace.or(namespace);
             }
             one.target.name = name.into();
-            one
+            names.settle(&one)
         }
     };
     one.source.name = one.target.name.clone();
+    one.renamed = true;
     match one.errors_target() {
         Some(target) => Ok((target, one)),
         None => {

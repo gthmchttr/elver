@@ -250,6 +250,7 @@ impl File<'_, '_> {
             self.add(at, "as: cannot rename many streams to one name; list the stream by itself");
         }
         let d = shared.clone();
+        let renamed = own.target.is_some();
         let target = own.target.map_or_else(|| source.clone(), |t| t.1);
         let errors = own.errors.or(d.errors).flatten();
         let limit = own.max_rejected.or(d.max_rejected);
@@ -261,6 +262,7 @@ impl File<'_, '_> {
         let limit = limit.unwrap_or(if errors.is_some() { Limit::SAVED } else { Limit::NONE });
         let stream = Stream {
             target,
+            renamed,
             errors,
             source,
             read: own.read.or(d.read),
