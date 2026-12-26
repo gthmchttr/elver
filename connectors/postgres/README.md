@@ -21,6 +21,12 @@ For source and sink. A separate setting wins over the same part of `url`.
 | `sslcert`, `sslkey` | | PEM files of a client certificate. |
 | `connect_timeout` | 10 | Seconds to wait for one server, from 1 to 3600. |
 
+Only the source:
+
+| Setting | Default | What it is |
+|---|---|---|
+| `where` | all rows | Read only rows for which this condition is true, such as `status = 'paid'`. Functions, types and tables outside of `pg_catalog` need their schema: `public.mood`. Times without a zone are in UTC. |
+
 Only the source, and only for reading changes:
 
 | Setting | Default | What it is |
@@ -41,6 +47,7 @@ A stream is a table or view. Without a schema, `public` is meant, whatever the `
 
 - All streams and partitions of a run show one moment, also while others write.
 - Tables are read in parallel by block ranges, partitioned tables across their partitions. Views and foreign tables are read as one partition.
+- The server applies `where`, in the same parallel lanes and the same read-only transaction. Every lane looks at its whole block range.
 - While a table is read, it can be written to, but not emptied, dropped or altered.
 - Cursor columns may be integers, decimals, dates, timestamps, text or UUIDs. A column counts as unique only if the server guarantees it: a unique index that is partial, deferrable or on an expression does not.
 - If row security would hide rows from the user, reading fails.
@@ -64,6 +71,8 @@ A stream is a table or view. Without a schema, `public` is meant, whatever the `
 Infinite dates and timestamps, years that Elver cannot hold, NaN in a `numeric(p,s)`, the time `24:00:00`, and arrays whose indexes do not start at one have no counterpart. Such a row is a bad row: it fails the run unless you allow rejected rows.
 
 ## Reading changes
+
+`where` is refused here, as a row that an update moves out of it would stay in the destination. So is a publication that has a row filter of its own.
 
 With `resume`, the first run copies the tables, and each later run reads what was inserted, updated and deleted since. Transactions stay whole and in order.
 

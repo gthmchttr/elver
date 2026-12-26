@@ -50,6 +50,7 @@ impl Connector for Sqlite {
             "types of columns, overriding their declarations, as {\"column\": \"type\"}, or \
              \"table.column\" for one table",
         ));
+        source_settings.push(elver_sdk::sql::Where::setting());
         let capabilities = Capabilities {
             source_settings,
             sink_settings: settings(),

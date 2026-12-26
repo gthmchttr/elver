@@ -5,6 +5,7 @@ mod support;
 use elver_sdk::protocol::{ColumnType as T, *};
 use elver_testkit::data::Cell;
 use elver_testkit::errors::kept;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use support::*;
 
@@ -506,4 +507,83 @@ fn rejected_rows_are_kept_as_postgres_prints_them() {
     }
     let second = kept[1].raw.as_deref().unwrap();
     assert!(second.starts_with("{\"id\":3,\"d\":null,") && second.ends_with("\"w\":null}"));
+}
+
+#[test]
+fn a_filter_is_checked_by_the_server_and_changes_nothing() {
+    let db = Database::new();
+    db.run(
+        "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE SEQUENCE s; \
+         CREATE FUNCTION low(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 <= 100'; \
+         CREATE TABLE t (id int PRIMARY KEY, m mood); \
+         INSERT INTO t SELECT i, 'ok' FROM generate_series(1, 10000) i; ANALYZE t; \
+         CREATE VIEW v AS SELECT id FROM t WHERE low(id)",
+    );
+    let filtered = |filter: &str| {
+        let config = json!({ "url": db.url(), "where": filter });
+        connector(Role::Source, &config)
+    };
+    let table = || ReadMode::Table;
+    for (wrong, says) in [
+        ("id", "must be type boolean"),
+        ("id = $1", "parameters"),
+        ("m = 'happy'", "enum"),
+        ("m = 'ok'::mood", "need their schema"),
+        ("low(id)", "need their schema"),
+        ("1 = 1); DROP TABLE t; SELECT (1", "multiple commands"),
+    ] {
+        let e = open(&filtered(wrong), &["t"], None, table()).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{wrong}: {e}");
+        assert!(e.message.contains(says) && e.message.contains("\"t\""), "{wrong}: {e}");
+    }
+    for (name, filter, expected) in
+        [("t", "m = 'ok'::public.mood AND public.low(id)", 100), ("v", "id > 90", 10)]
+    {
+        let source = filtered(filter);
+        open(&source, &[name], None, table()).unwrap();
+        let plan = plan(&source, 0, spec(4)).unwrap();
+        assert_eq!(read(&source, 0, &plan).unwrap().0.len(), expected, "{name}");
+    }
+
+    // Each is looked at with the names it needs, whatever comes after it.
+    let bounds = open(&filtered("id < 50"), &["v", "t"], Some("id"), table()).unwrap();
+    let highest = bounds.into_iter().map(|b| b.unwrap().max.unwrap());
+    assert_eq!(highest.collect::<Vec<_>>(), [CursorValue::Int(49), CursorValue::Int(49)]);
+
+    // A function with an effect is not run to check it, and then refused.
+    let source = filtered("nextval('public.s') > 0");
+    open(&source, &["t"], None, table()).unwrap();
+    let planned = plan(&source, 0, spec(1)).unwrap();
+    let e = read(&source, 0, &planned).unwrap_err();
+    assert!(e.message.contains("read-only transaction"), "{e}");
+    assert_eq!(db.value("SELECT is_called::text FROM s").as_deref(), Some("false"));
+    assert_eq!(db.value("SELECT count(*)::text FROM t").as_deref(), Some("10000"));
+}
+
+#[test]
+fn estimates_are_of_the_rows_a_filter_leaves() {
+    let db = Database::new();
+    db.run(
+        "CREATE TABLE t (id int); INSERT INTO t SELECT generate_series(1, 10000); ANALYZE t; \
+         CREATE TABLE u (other int); INSERT INTO u VALUES (1); ANALYZE u",
+    );
+    let info = |config: Value| {
+        let Response::Streams { streams } =
+            connector(Role::Source, &config).call(Request::Discover).unwrap()
+        else {
+            panic!("no streams")
+        };
+        streams
+    };
+    let all = info(db.settings());
+    let some = info(json!({ "url": db.url(), "where": "id <= 1000" }));
+    let sizes = |s: &[StreamInfo]| (s[0].est_rows.unwrap(), s[0].est_bytes.unwrap());
+    let ((all_rows, all_bytes), (rows, bytes)) = (sizes(&all), sizes(&some));
+    assert_eq!(all_rows, 10_000);
+    assert!((800..1200).contains(&rows), "{rows}");
+    assert!((all_bytes / 13..all_bytes / 8).contains(&bytes), "{bytes} of {all_bytes}");
+    // It matters only for a table that is loaded.
+    let refused = |s: &StreamInfo| s.filter.as_ref().unwrap().refused.clone();
+    assert_eq!(refused(&some[0]), None);
+    assert!(refused(&some[1]).unwrap().contains("column \"id\" does not exist"));
 }

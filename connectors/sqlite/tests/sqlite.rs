@@ -1037,3 +1037,34 @@ fn a_damaged_database_is_named_as_such() {
     let e = done.unwrap_err();
     assert!(e.class == ErrorClass::Fatal && e.message.contains("damaged"), "{e}");
 }
+
+#[test]
+fn a_filter_with_a_wrong_name_or_a_parameter_is_refused() {
+    let files = Files::new();
+    let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, \"a b\" TEXT, at DATE, active INT); \
+                 INSERT INTO t VALUES (1, 'x', '2024-01-01', 1), (2, 'y', 'never', 0), \
+                 (3, NULL, '2024-01-02', NULL)";
+    let path = files.db("a.db", table);
+    let filtered =
+        |filter: &str| connector_with(Role::Source, json!({ "path": path, "where": filter }));
+    // In double quotes SQLite takes any other name for a text.
+    for (wrong, says) in [("\"ab\" = 'x'", "ab"), ("id = ?", "parameters"), ("id = :id", "param")] {
+        let e = open(&filtered(wrong), "t", None).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{wrong}: {e}");
+        assert!(e.message.contains(says) && e.message.contains("\"t\""), "{wrong}: {e}");
+    }
+    for (filter, expected) in [("\"a b\" = 'x'", 1), ("active", 1), ("NOT active", 1)] {
+        let source = filtered(filter);
+        open(&source, "t", None).unwrap();
+        let plan = plan(&source, spec(2)).unwrap();
+        // A value of the wrong type in a row that is left out does no harm.
+        let rows = read(&source, &plan);
+        match filter {
+            "NOT active" => assert_eq!(rows.unwrap_err().class, ErrorClass::BadRows),
+            _ => assert_eq!(rows.unwrap().0.len(), expected, "{filter}"),
+        }
+    }
+    let bounds = open(&filtered("at <> 'never'"), "t", Some("at")).unwrap().remove(0).unwrap();
+    assert_eq!(bounds.max, Some(CursorValue::Date(19_724)));
+    open(&filtered("id > 0"), "t", Some("at")).unwrap_err();
+}

@@ -8,13 +8,14 @@ duckdb: { path: warehouse.db }
 
 ## Settings
 
-The same for source and sink.
+The same for source and sink, except for `where`.
 
 | Setting | Required | Default | What it is |
 |---|---|---|---|
 | `path` | yes | | The database file. A sink creates it if it does not exist. |
 | `memory_limit` | no | 80% of the machine's memory | Most memory DuckDB may use, such as `4GB`. Larger work spills to disk next to the file. |
 | `threads` | no | one per core | Threads DuckDB uses. |
+| `where` | no | all rows | Only the source: read only rows for which this condition is true, such as `status = 'paid'`. It must give a boolean: `active <> 0`, not `active`. |
 
 A stream is a table or view. Without a schema, `main` is meant. A sink creates missing schemas and tables.
 
