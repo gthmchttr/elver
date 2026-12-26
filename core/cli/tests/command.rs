@@ -952,6 +952,25 @@ fn plan_repeats_what_the_file_asks_for() {
 }
 
 #[test]
+fn filters_are_checked_and_shown_before_anything_moves() {
+    let p = Place::new(9);
+    p.pipeline(0, "streams: [t: { from: { where: oops } }]");
+    has(&p.elver(&["check", "p.yaml"]).code(2).out, &["t: no such condition", "correct `from`"]);
+    has(&p.elver(&["plan", "p.yaml"]).code(2).err, &["no such condition"]);
+    p.pipeline(0, "streams: [t: { from: { where: id < 4 } }]");
+    has(&p.elver(&["check", "p.yaml"]).code(0).out, &["table can be reached"]);
+    let said = p.elver(&["plan", "p.yaml"]).code(0);
+    has(&said.out, &["where", "id < 4", "only rows for which this is true are read"]);
+    p.elver(&["run", "p.yaml"]).code(0);
+    assert_eq!(p.loaded(), 4);
+    p.pipeline(0, "streams: [t]");
+    let plan = p.elver(&["plan", "p.yaml", "--json"]).code(0).json();
+    let s = &plan["units"][0]["streams"][0];
+    let shown = (&s["where"], &s["where_changed"], &s["last_where"]);
+    assert_eq!(shown, (&Value::Null, &json!(true), &json!("id < 4")));
+}
+
+#[test]
 fn a_commit_nobody_can_confirm_is_reported_as_unknown() {
     let p = Place::new(9);
     p.fault("b", "commit_exit_after");

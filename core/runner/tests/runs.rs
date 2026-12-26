@@ -668,6 +668,71 @@ fn a_changed_pipeline_never_appends_twice() {
 }
 
 #[test]
+fn a_changed_filter_is_never_ignored() {
+    let d = dir();
+    set_source(d.path(), &rows(0..9));
+    let with = |write, filter: Option<&str>| {
+        let mut p = table(d.path(), Some(cursor("at")), Some(write));
+        p.streams[0].own.from = json!({ "where": filter });
+        p
+    };
+    let few = with(WriteMode::Append, Some("id < 5"));
+    for commits in [1, 0] {
+        assert_eq!(good(d.path(), &few).streams[0].commits, commits);
+        assert_eq!(target(d.path()), rows(0..5));
+    }
+    for (other, says) in [(None, "`where` \"id < 5\""), (Some("id < 7"), "drop the target")] {
+        let f = run(d.path(), &with(WriteMode::Append, other)).unwrap_err().remove(0);
+        assert!(f.what.contains(says), "{f}");
+        assert_eq!(target(d.path()), rows(0..5));
+    }
+
+    // Merging reads the rows that were left out, whatever their cursor is.
+    let more = with(WriteMode::Merge, Some("id < 7"));
+    let plan = |p| runner(d.path()).plan(p, &Cancel::default(), &mut |_| {}).unwrap();
+    let choices = |p| {
+        let s = plan(p).units.remove(0).streams.remove(0);
+        (s.last_filter, s.choices.iter().map(|c| format!("{c}\n")).collect::<String>())
+    };
+    let (last, said) = choices(&more);
+    assert_eq!(last, Some(Some("id < 5".into())));
+    assert!(said.contains("where: id < 7") && said.contains("The last load had \"id < 5\""));
+    assert!(said.contains("start: from the beginning"), "{said}");
+    good(d.path(), &more);
+    assert_eq!(target(d.path()), rows(0..7));
+    assert_eq!(choices(&more).0, None);
+    let (last, said) = choices(&with(WriteMode::Merge, None));
+    assert_eq!(last, Some(Some("id < 7".into())));
+    assert!(said.contains("where: none (the last load had"), "{said}");
+
+    let f = run(d.path(), &with(WriteMode::Merge, Some("oops"))).unwrap_err().remove(0);
+    assert_eq!((f.stream.as_deref(), &*f.what), (Some("t"), "no such condition"));
+}
+
+/// What was collected under another condition is not part of the table.
+#[test]
+fn a_large_replace_starts_again_with_another_filter() {
+    let d = dir();
+    set_source(d.path(), &rows(0..35));
+    let with = |filter: &str| {
+        let mut p = table(d.path(), Some(Read::Full), None);
+        p.options.profile = Profile::Large;
+        p.source.settings["where"] = filter.into();
+        p
+    };
+    let mut armed = false;
+    let report = runner(d.path()).run(&with("id < 30"), &Cancel::default(), &mut |e| {
+        if matches!(e, Event::Committed { chunk: 2, .. }) && !armed {
+            armed = true;
+            fault(d.path(), "write_error", 1);
+        }
+    });
+    assert!(!report.unwrap().succeeded());
+    assert_eq!(good(d.path(), &with("id < 12")).streams[0].rows, 12);
+    assert_eq!(target(d.path()), rows(0..12));
+}
+
+#[test]
 fn a_renamed_pipeline_is_told_how_to_continue() {
     let d = dir();
     set_source(d.path(), &rows(0..9));
