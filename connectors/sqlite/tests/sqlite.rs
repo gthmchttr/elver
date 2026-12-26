@@ -907,3 +907,202 @@ fn a_refused_row_is_not_shown() {
         assert!(e.message.contains(says) && !e.message.contains("707"), "{e}");
     }
 }
+
+#[test]
+fn every_type_that_can_be_set_is_taken() {
+    let files = Files::new();
+    let day = 11_356 * 86_400_000_000i64;
+    let uuid = "0A1B2C3D-0000-4000-8000-0123456789AB";
+    let bytes = vec![10, 27, 44, 61, 0, 0, 64, 0, 128, 0, 1, 35, 69, 103, 137, 171];
+    let cases: Vec<(&str, &str, T, Cell)> = vec![
+        ("bool", "0", T::Bool, Cell::Bool(false)),
+        ("int16", "-5", T::Int16, Cell::Int(-5)),
+        ("int32", "70000", T::Int32, Cell::Int(70_000)),
+        ("int64", "5000000000", T::Int64, Cell::Int(5_000_000_000)),
+        ("float32", "0.5", T::Float32, Cell::float(0.5)),
+        ("float64", "0.1", T::Float64, Cell::float(0.1)),
+        (
+            "numeric",
+            "'12345678901234567890.5'",
+            T::NumericText,
+            Cell::text("12345678901234567890.5"),
+        ),
+        ("DECIMAL(4,1)", "'1.5'", T::Decimal { precision: 4, scale: 1 }, Cell::decimal(15)),
+        ("text", "'0123'", T::Text, Cell::text("0123")),
+        ("binary", "x'00ff'", T::Binary, Cell::Bytes(vec![0, 255])),
+        ("date", "'2001-02-03'", T::Date, Cell::Int(11_356)),
+        ("time", "'04:05:06.5'", T::Time, Cell::Int(14_706_500_000)),
+        (
+            "timestamp",
+            "'2001-02-03 00:00:01'",
+            T::Timestamp { utc: false },
+            Cell::Int(day + 1_000_000),
+        ),
+        ("timestamptz", "'2001-02-03T01:00:00+01:00'", T::Timestamp { utc: true }, Cell::Int(day)),
+        ("uuid", &*format!("'{uuid}'").leak(), T::Uuid, Cell::Bytes(bytes)),
+        ("json", "'[1, 2]'", T::Json, Cell::text("[1, 2]")),
+    ];
+    // Declared as nothing, so the setting alone decides.
+    let names: Vec<_> = (0..cases.len()).map(|i| format!("c{i}")).collect();
+    let values: Vec<_> = cases.iter().map(|c| c.1).collect();
+    let sql = format!(
+        "CREATE TABLE t ({}); INSERT INTO t VALUES ({})",
+        names.join(", "),
+        values.join(", ")
+    );
+    let path = files.db("t.db", &sql);
+    let types: serde_json::Map<_, _> =
+        names.iter().zip(&cases).map(|(n, c)| (format!("t.{n}"), json!(c.0))).collect();
+    let source = connector_with(Role::Source, json!({ "path": path, "types": types }));
+    open(&source, "t", None).unwrap();
+    let plan = plan(&source, spec(1)).unwrap();
+    let (rows, rejected) = read(&files, &source, &plan).unwrap();
+    assert_eq!(rejected, 0);
+    for ((name, _, ty, cell), (field, got)) in
+        cases.iter().zip(plan.schema.fields.iter().zip(&rows[0]))
+    {
+        assert_eq!((&field.ty, got), (ty, cell), "{name}");
+    }
+}
+
+#[test]
+fn wrong_settings_and_names_are_explained() {
+    let files = Files::new();
+    let path = files.db("t.db", "CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, b BLOB)");
+    let refused = |more: Value| {
+        let mut config = json!({ "path": path });
+        config.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let command = Command::new(env!("CARGO_BIN_EXE_elver-connector-sqlite"));
+        let client = Client::spawn(command, LIMIT).unwrap();
+        client.call(Request::Configure { role: Role::Source, config }).unwrap_err()
+    };
+    for (more, words) in [
+        (json!({ "path": "" }), "path must name a database file"),
+        (json!({ "busy_timeout": -1 }), "busy_timeout must not be negative"),
+        (json!({ "types": { "t.d": "datum" } }), "\"t.d\" has an unknown type; use bool"),
+        (json!({ "types": { "t.d": "decimal(4)x" } }), "\"t.d\" has an unknown type"),
+        (json!({ "types": { "t.d": 5 } }), "\"t.d\" has an unknown type"),
+    ] {
+        let e = refused(more);
+        assert_eq!(e.class, ErrorClass::Config, "{e}");
+        assert!(e.message.contains(words), "{e}");
+    }
+
+    let source = connector(Role::Source, &path);
+    let e = open(&source, "nope", None).unwrap_err();
+    assert!(e.class == ErrorClass::Config && e.message.contains("no table or view"), "{e}");
+    let e = open(&source, "t", Some("b")).unwrap_err();
+    assert!(e.class == ErrorClass::Config && e.message.contains("cannot be a cursor"), "{e}");
+    let e = open(&source, "t", Some("nope")).unwrap_err();
+    assert!(e.message.contains("\"t\" has no column \"nope\""), "{e}");
+    let other = StreamId { namespace: Some("sales".into()), name: "t".into() };
+    let open_as = |stream: &StreamId, mode| {
+        let streams = vec![StreamOpen { stream: stream.clone(), cursor: None }];
+        source.call(Request::OpenRead(OpenSpec { streams, mode }))
+    };
+    let e = open_as(&other, ReadMode::Table).unwrap_err();
+    assert!(e.message.contains("no schema \"sales\"; name the table only"), "{e}");
+    // The one that every file has may be named.
+    let main = StreamId { namespace: Some("MAIN".into()), name: "t".into() };
+    open_as(&main, ReadMode::Table).unwrap();
+    let e = open_as(&main, ReadMode::Resume { position: None, max_rows: None }).unwrap_err();
+    assert!(e.class == ErrorClass::Config && e.message.contains("no change log"), "{e}");
+
+    let nowhere = files.dir.path().join("missing/new.db");
+    let e = connector(Role::Sink, &nowhere).call(Request::Check).unwrap_err();
+    assert!(e.class == ErrorClass::Config && e.message.contains("there is no directory"), "{e}");
+    let e = lock(&connector(Role::Sink, &path), &[other], "r").unwrap_err();
+    assert!(e.message.contains("give the stream a target name without one"), "{e}");
+}
+
+#[test]
+fn a_view_cannot_be_loaded_into() {
+    let files = Files::new();
+    let to = files.db("to.db", "CREATE TABLE t (id INTEGER); CREATE VIEW v AS SELECT * FROM t");
+    let e = put(&files, &to, &table("v", &[("id", T::Int64)], &[]), WriteMode::Append, &[])
+        .unwrap_err();
+    assert_eq!(e.class, ErrorClass::Schema, "{e}");
+    assert!(e.message.contains("\"v\" is a view"), "{e}");
+}
+
+/// One view over a table that has gone does not hide the others.
+#[test]
+fn a_broken_view_is_not_listed() {
+    let files = Files::new();
+    let sql = "CREATE TABLE gone (id); CREATE VIEW broken AS SELECT * FROM gone;
+        CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (7); DROP TABLE gone";
+    let source = connector(Role::Source, &files.db("t.db", sql));
+    let Response::Streams { streams } = source.call(Request::Discover).unwrap() else { panic!() };
+    let names: Vec<_> = streams.iter().map(|s| &*s.id.name).collect();
+    assert_eq!((names, streams[0].est_rows), (vec!["t"], Some(7)));
+}
+
+/// Ids that were given out once are not given out again.
+#[test]
+fn widening_keeps_the_sequence_and_odd_names() {
+    let files = Files::new();
+    for (name, left) in [("some.db", "id < 3"), ("none.db", "0")] {
+        let sql = format!(
+            "CREATE TABLE `o``dd` (id INTEGER PRIMARY KEY AUTOINCREMENT, 'it''s' INT4, `n` INT4);
+             WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 50)
+             INSERT INTO `o``dd` (`it's`) SELECT i FROM i;
+             DELETE FROM `o``dd` WHERE NOT ({left})"
+        );
+        let to = files.db(name, &sql);
+        let wide = table("o`dd", &[("it's", T::Int64), ("n", T::NumericText)], &[]);
+        let row = vec![Cell::Int(1 << 40), Cell::text("7")];
+        put(&files, &to, &wide, WriteMode::Append, &[row]).unwrap();
+        let added = query(&to, "SELECT id, \"it's\", typeof(n) FROM \"o`dd\" WHERE n = '7'");
+        assert_eq!(added, [format!("51 | {} | text", 1i64 << 40)], "{name}");
+    }
+}
+
+/// SQLite lets a column of whole numbers hold others.
+#[test]
+fn widening_to_text_keeps_every_digit() {
+    let files = Files::new();
+    let sql = "CREATE TABLE t (n INT4); INSERT INTO t VALUES (0.1 + 0.2), (5)";
+    let to = files.db("to.db", sql);
+    let wide = table("t", &[("n", T::NumericText)], &[]);
+    put(&files, &to, &wide, WriteMode::Append, &[]).unwrap();
+    assert_eq!(query(&to, "SELECT n FROM t"), ["0.30000000000000004", "5"]);
+}
+
+#[test]
+fn values_that_sqlite_cannot_hold_are_refused() {
+    let files = Files::new();
+    let year_10000 = 2_932_897;
+    let day = 86_400_000_000i64;
+    for (ty, value) in [
+        (T::Float64, Cell::float(f64::NAN)),
+        (T::Date, Cell::Int(year_10000)),
+        (T::Date, Cell::Int(-800_000)),
+        (T::Time, Cell::Int(day + 1)),
+        (T::Timestamp { utc: true }, Cell::Int(year_10000 * day)),
+    ] {
+        let to = files.db("to.db", "");
+        let target = table("t", &[("v", ty.clone())], &[]);
+        let e = put(&files, &to, &target, WriteMode::Append, &[vec![value]]).unwrap_err();
+        assert_eq!(e.class, ErrorClass::BadData, "{ty:?}: {e}");
+        assert!(query(&to, "SELECT name FROM sqlite_schema WHERE name = 't'").is_empty());
+    }
+}
+
+#[test]
+fn a_damaged_database_is_named_as_such() {
+    let files = Files::new();
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+        WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 9999)
+        INSERT INTO t SELECT i, 'some text' FROM i";
+    let path = files.db("t.db", sql);
+    let mut bytes = std::fs::read(&path).unwrap();
+    // Everything behind the first two pages: the schema and the root of the table are still fine.
+    bytes[8192..].fill(0xa5);
+    std::fs::write(&path, bytes).unwrap();
+    let source = connector(Role::Source, &path);
+    let done = open(&source, "t", None)
+        .and_then(|_| plan(&source, spec(1)))
+        .and_then(|p| read(&files, &source, &p));
+    let e = done.unwrap_err();
+    assert!(e.class == ErrorClass::Fatal && e.message.contains("damaged"), "{e}");
+}
