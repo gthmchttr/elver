@@ -39,11 +39,15 @@ pub fn errors(
     };
     let waiting = ui.waiting(format!("reading from {}", end.connector));
     let saved = Connector::configured(connectors, Role::Saved, end, cancel).map_err(fail)?;
+    let mut why = None;
     let found = match saved.call(Request::Discover) {
         Ok(Response::Streams { streams }) => streams,
         Ok(other) => return saved.unexpected(&other).map_err(fail),
-        // An empty folder is an error for a source.
-        Err(e) if e.class == ErrorClass::Config => vec![],
+        // An empty folder is an error for a source, but so is a wrong password.
+        Err(e) if e.class == ErrorClass::Config => {
+            why = Some(connectors.scrub.apply(&e.message));
+            vec![]
+        }
         Err(e) => return Err(fail(e)),
     };
     let namespace = |f: &StreamInfo| table.namespace.is_none() || f.id.namespace == table.namespace;
@@ -57,8 +61,14 @@ pub fn errors(
     let info = match matching[..] {
         [one] => one,
         [] => {
-            let what = format!("no bad rows are saved in {}", label(&table));
             let next = "with `errors: true` in the settings, the next run saves them there";
+            let (what, next) = match why {
+                None => (format!("no bad rows are saved in {}", label(&table)), next.into()),
+                Some(why) => (
+                    format!("no bad rows were found in {}: {why}", label(&table)),
+                    format!("correct `to` in the pipeline file if it is wrong; {next}"),
+                ),
+            };
             return Err(vec![failure(what, ErrorClass::Config, next)]);
         }
         _ => {

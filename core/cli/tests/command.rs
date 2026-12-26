@@ -768,3 +768,32 @@ fn saved_rows_can_only_be_asked_for_if_they_are_saved() {
     let said = p.elver(&["errors", "p.yaml", "t"]).code(2);
     has(&said.err, &["no bad rows are saved in t_errors", "the next run"]);
 }
+
+/// A pipeline into the ledger, whose log is what it can read back: tables with their rows.
+fn read_back(p: &Place, streams: &str, tables: &[(&str, Value, Vec<Value>)]) {
+    let mut log = json!({"first": 0, "tables": {}, "base": {}, "events": []});
+    for (name, schema, rows) in tables {
+        log["tables"][name] = json!({"schema": schema, "key": []});
+        log["base"][name] = rows.iter().map(|r| json!({"row": r})).collect();
+    }
+    let _ = std::fs::create_dir(p.path("l"));
+    p.write("l/log.json", &log.to_string());
+    let ends = "from: { table: { dir: a } }\nto: { ledger: { dir: l } }";
+    p.write("e.yaml", &format!("{ends}\nstreams: {streams}\nsettings: {{ errors: true }}\n"));
+}
+
+/// "There are none" would be wrong if nobody could look.
+#[test]
+fn saved_rows_that_cannot_be_reached_are_not_called_missing() {
+    let p = Place::new(0);
+    read_back(&p, "[t]", &[]);
+    let text = std::fs::read_to_string(p.path("e.yaml")).unwrap();
+    p.write("e.yaml", &text.replace("dir: l", "dir: l, password: hunter2"));
+    let said = p.elver(&["errors", "e.yaml", "t"]).code(2);
+    has(&said.err, &["login failed with ***", "correct `to` in the pipeline file"]);
+    p.write("l/log.json", "damaged");
+    p.write("e.yaml", &text);
+    let said = p.elver(&["errors", "e.yaml", "t"]).code(1);
+    has(&said.err, &["ledger: ", "make sure that the destination is running"]);
+    assert!(!said.err.contains("no bad rows"), "{}", said.err);
+}
