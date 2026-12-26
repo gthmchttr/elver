@@ -366,3 +366,13 @@ fn an_impostor_is_not_believed() {
     let (method, tied, trusted) = login.running.join().unwrap();
     assert_eq!((&*method, tied, trusted), ("SCRAM-SHA-256", base64(b"n,,"), false));
 }
+
+/// A login that never ended was not tied to anything.
+#[test]
+fn a_login_that_is_cut_short_does_not_count_as_bound() {
+    let (port, login) = impostor(&rcgen::PKCS_ECDSA_P256_SHA256, Then::Skip);
+    let e = log_in(port, "require");
+    let (method, _, trusted) = login.running.join().unwrap();
+    assert_eq!(method, "SCRAM-SHA-256-PLUS");
+    assert!(!trusted && e.message.contains("channel_binding=require"), "{e}");
+}

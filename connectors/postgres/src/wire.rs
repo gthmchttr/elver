@@ -348,7 +348,8 @@ impl Connection {
         };
         let refused = |e: std::io::Error| Error::config(format!("could not log in: {e}"));
         let must_bind = self.settings.binding == Binding::Require;
-        let mut bound = false;
+        // Whether this login uses the certificate, and whether the server proved its part of it.
+        let (mut binds, mut bound) = (false, false);
         loop {
             let (tag, body) = self.message()?;
             let body = &body.to_vec()[..];
@@ -380,7 +381,7 @@ impl Connection {
                             let hash = self.certificate_hash();
                             let (name, binding) = match hash {
                                 Some(hash) if plus => {
-                                    bound = true;
+                                    binds = true;
                                     let hash = sasl::ChannelBinding::tls_server_end_point(hash);
                                     (sasl::SCRAM_SHA_256_PLUS, hash)
                                 }
@@ -412,6 +413,7 @@ impl Connection {
                         }
                         12 => {
                             scram.as_mut().ok_or_else(garbled)?.finish(data).map_err(refused)?;
+                            bound = binds;
                         }
                         kind => {
                             let name = match kind {
