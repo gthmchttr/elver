@@ -203,7 +203,7 @@ pub fn step(sql: &str) -> Step {
 }
 
 /// `X'6f6e65',X'74776f',7` in the form of [`xid_of`].
-fn xid(sql: &str) -> Vec<u8> {
+pub fn xid(sql: &str) -> Vec<u8> {
     let mut parts = sql.split('\'').skip(1).step_by(2).map(|digits| {
         let pairs = digits.as_bytes().chunks(2);
         let byte = |p: &[u8]| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok();

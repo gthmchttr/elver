@@ -15,7 +15,8 @@
 
 use crate::binlog::{self, kind, Dump, From, Place};
 use crate::catalog::{self, Column, Relation};
-use crate::changes::{Changes, Log};
+use crate::changes::{Changes, Decided, Log};
+use crate::ddl;
 use crate::gtid::{self, Gtid};
 use crate::settings::Settings;
 use crate::source::{hold, Options, Stream, View};
@@ -52,6 +53,9 @@ struct Position {
     last: Option<(u64, u32)>,
     /// Where the first transaction starts that was prepared with `XA PREPARE` but not decided yet.
     prepared: Option<Place>,
+    /// How the last ones of those were decided.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decided: Vec<Decided>,
     /// Every transaction up to `place`.
     gtid: Option<Gtid>,
     /// Of the last change that was handed over.
@@ -120,7 +124,7 @@ impl Server {
         let names =
             "'log_bin', 'binlog_format', 'binlog_row_image', 'binlog_expire_logs_seconds', \
                      'binlog_expire_logs_auto_purge', 'expire_logs_days', 'max_binlog_total_size', \
-                     'gtid_mode', 'server_uuid', 'server_id', 'server_uid', 'log_replica_updates', \
+                     'gtid_mode', 'server_uuid', 'server_id', 'log_replica_updates', \
                      'log_slave_updates', 'binlog_storage_engine', 'gtid_slave_pos'";
         let sql = format!("SHOW GLOBAL VARIABLES WHERE variable_name IN ({names})");
         let pair = |row: Vec<Option<String>>| {
@@ -137,10 +141,10 @@ impl Server {
 
     /// Which server it is, as far as its log is concerned.
     fn id(&self) -> String {
-        match self.version.is_maria() {
-            true => format!("{} {}", self.get("server_id"), self.get("server_uid")),
-            false => self.get("server_uuid").to_string(),
-        }
+        // The `server_uid` of MariaDB may change with the network, as it does in containers. The
+        // other number at least differs between replicas, and the log itself is looked at too.
+        let name = if self.version.is_maria() { "server_id" } else { "server_uuid" };
+        self.get(name).to_string()
     }
 
     fn has_gtids(&self) -> bool {
@@ -503,6 +507,7 @@ pub fn first_copy(
         place,
         last: None,
         prepared: None,
+        decided: vec![],
         gtid,
         // A later full copy again starts above everything before it.
         sequence: now.map_or(0, |t| t.as_micros() as i64),
@@ -636,6 +641,16 @@ fn check_other(db: &mut Connection, position: &Position, server: &Server) -> Res
     Ok(gtid)
 }
 
+/// The transactions that wait for a decision. `None` for MySQL, which does not tell everybody, and
+/// which never logs one that it could still lose.
+fn prepared(db: &mut Connection) -> Result<Option<Vec<Vec<u8>>>> {
+    if !db.version.is_maria() {
+        return Ok(None);
+    }
+    let rows = db.query("XA RECOVER FORMAT = 'SQL'", &[])?;
+    Ok(Some(rows.into_iter().filter_map(|mut row| Some(ddl::xid(&row.pop()??))).collect()))
+}
+
 /// Reads what was committed since `position`.
 pub fn changes(
     mut db: Connection,
@@ -649,6 +664,7 @@ pub fn changes(
     let server = Server::look(&mut db)?;
     server.check()?;
     server.check_replica(&mut db)?;
+    let prepared = prepared(&mut db)?;
     let (streams, end) = now(&mut db, tables)?;
     check_all(&server, &end, &streams)?;
     // The streams asked for, in that order, as they were at the position.
@@ -666,7 +682,8 @@ pub fn changes(
     let gtid = if elsewhere { Some(check_other(&mut db, &old, &server)?) } else { None };
 
     let ignores_case = catalog::ignores_case(&mut db)?;
-    let mut log = Log::new(&tracked, old.sequence, old.gtid.clone(), ignores_case)?;
+    let mut log =
+        Log::new(&tracked, old.sequence, old.gtid.clone(), old.decided.clone(), ignores_case)?;
     let settings = db.same_server();
     let mut dump = match &gtid {
         Some(gtid) => Dump::open(&settings, From::After(gtid), cancel)?,
@@ -714,12 +731,16 @@ pub fn changes(
         }
     };
     let reached = dump.place.reaches(&target);
+    if let Some(prepared) = prepared.filter(|_| reached) {
+        log.forget(&prepared);
+    }
     let mut position = Position {
         server: if reached || !complete || !elsewhere { id } else { String::new() },
         place: dump.place.clone(),
         stamp: dump.stamp.unwrap_or(old.stamp),
         last: dump.last,
         prepared: log.prepared(),
+        decided: log.decided(),
         gtid: log.gtid(),
         sequence: log.sequence(),
         streams: tracked.clone(),

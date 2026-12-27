@@ -27,6 +27,7 @@ use elver_sdk::protocol::ColumnType as T;
 use elver_sdk::reject::json_object;
 use elver_sdk::spool::Spool;
 use elver_sdk::{Cancel, Error, LaneWriter, Raw as Original, Reject, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -68,10 +69,24 @@ struct Mark {
 /// A transaction that waits for `XA COMMIT` or `XA ROLLBACK`.
 struct Prepared {
     start: Place,
+    /// The server started once more since then.
+    is_old: bool,
     rows: u64,
     /// By stream.
     spools: Vec<(usize, Spool)>,
 }
+
+/// How a prepared transaction with rows ended. If MariaDB dies after it logged that, but before it
+/// did it, then the transaction is prepared again, and somebody has to decide once more.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Decided {
+    /// Its name in hexadecimal digits.
+    xid: String,
+    counts: bool,
+}
+
+/// So many are remembered. A connection can only be about to end one.
+const REMEMBERED: usize = 256;
 
 /// Something that a statement did to columns.
 struct Touched {
@@ -98,6 +113,8 @@ pub struct Log<'a> {
     names: Vec<Vec<String>>,
     open: Option<Open>,
     prepared: HashMap<Vec<u8>, Prepared>,
+    /// The last ones that were decided.
+    decided: Vec<Decided>,
     /// What starts before this was read before. Only prepared transactions still matter.
     skip: Option<Place>,
     gtid: Option<Gtid>,
@@ -120,6 +137,7 @@ impl<'a> Log<'a> {
         tracked: &'a [Tracked],
         sequence: i64,
         gtid: Option<Gtid>,
+        decided: Vec<Decided>,
         ignores_case: bool,
     ) -> Result<Self> {
         let tables = tracked.iter().map(|t| (t.database.clone(), t.name.clone())).collect();
@@ -137,6 +155,7 @@ impl<'a> Log<'a> {
                 .collect(),
             open: None,
             prepared: HashMap::new(),
+            decided,
             skip: None,
             gtid,
             sequence,
@@ -176,6 +195,16 @@ impl<'a> Log<'a> {
     pub fn prepared(&self) -> Option<Place> {
         let starts = self.prepared.values().map(|p| &p.start);
         starts.reduce(|a, b| if a.reaches(b) { b } else { a }).cloned()
+    }
+
+    pub fn decided(&self) -> Vec<Decided> {
+        self.decided.clone()
+    }
+
+    /// Forgets prepared transactions that the server lost when it died, which it does if it had
+    /// only logged them. `known` are those that it had before the end of this log.
+    pub fn forget(&mut self, known: &[Vec<u8>]) {
+        self.prepared.retain(|xid, p| !p.is_old || known.contains(xid));
     }
 
     fn mark(&self) -> Mark {
@@ -222,7 +251,13 @@ impl<'a> Log<'a> {
                 return self.begin(place, Some(start.id), !start.alone, start.no_change);
             }
             // A new file. If the server died, it may lack the end of a transaction in the last one.
-            kind::FORMAT => return self.abandon(),
+            kind::FORMAT => {
+                // The time in it is only set by a server that starts.
+                if event.body.get(52..56).is_some_and(|time| time != [0; 4]) {
+                    self.prepared.values_mut().for_each(|p| p.is_old = true);
+                }
+                return self.abandon();
+            }
             kind::PREVIOUS_GTIDS | kind::MARIA_GTID_LIST => return Ok(()),
             _ => {}
         }
@@ -297,19 +332,8 @@ impl<'a> Log<'a> {
                 self.roll_back(&mark)?;
             }
             Step::XaEnd => {}
-            Step::XaCommit(xid) => {
-                if let Some(prepared) = self.prepared.remove(&xid) {
-                    let skipped = self.open.as_ref().is_some_and(|o| self.is_skipped(&o.start));
-                    if !skipped {
-                        self.decide(prepared)?;
-                    }
-                }
-                self.commit()?;
-            }
-            Step::XaRollback(xid) => {
-                self.prepared.remove(&xid);
-                self.commit()?;
-            }
+            Step::XaCommit(xid) => self.decide(&xid, true)?,
+            Step::XaRollback(xid) => self.decide(&xid, false)?,
             Step::Statement(rows_follow) => {
                 let open = self.open()?;
                 open.is_inside |= rows_follow;
@@ -388,13 +412,47 @@ impl<'a> Log<'a> {
         let rows = self.rows - before.rows;
         self.undo(&before)?;
         if !spools.is_empty() {
-            self.prepared.insert(xid, Prepared { start, rows, spools });
+            self.prepared.insert(xid, Prepared { start, is_old: false, rows, spools });
+        }
+        self.commit()
+    }
+
+    /// Ends a prepared transaction.
+    fn decide(&mut self, xid: &[u8], counts: bool) -> Result<()> {
+        let prepared = self.prepared.remove(xid);
+        if self.open.as_ref().is_some_and(|o| self.is_skipped(&o.start)) {
+            return self.commit();
+        }
+        let xid: String = xid.iter().map(|b| format!("{b:02x}")).collect();
+        let before = self.decided.iter().position(|d| d.xid == xid);
+        match (prepared, before) {
+            (Some(prepared), before) => {
+                // The name is used once more.
+                before.map(|n| self.decided.remove(n));
+                if self.decided.len() >= REMEMBERED {
+                    self.decided.remove(0);
+                }
+                self.decided.push(Decided { xid, counts });
+                if counts {
+                    self.add(prepared)?;
+                }
+            }
+            (None, Some(n)) if self.decided[n].counts != counts => {
+                let [first, then] =
+                    if counts { ["ROLLBACK", "COMMIT"] } else { ["COMMIT", "ROLLBACK"] };
+                return Err(position_lost(format!(
+                    "the server died while it ended a prepared transaction with XA {first}, and \
+                     then it was ended with XA {then}, so what the log says about it is not what \
+                     happened"
+                )));
+            }
+            _ => {}
         }
         self.commit()
     }
 
     /// Adds the rows of a prepared transaction, which counts from now on.
-    fn decide(&mut self, prepared: Prepared) -> Result<()> {
+    fn add(&mut self, prepared: Prepared) -> Result<()> {
         self.rows += prepared.rows;
         let mut last = self.sequence;
         for (stream, mut aside) in prepared.spools {
