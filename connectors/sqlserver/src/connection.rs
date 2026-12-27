@@ -12,7 +12,7 @@ use std::net::UdpSocket;
 use std::path::Path;
 use std::time::Duration;
 use tiberius::error::Error as Tds;
-use tiberius::{AuthMethod, Client, ColumnData, Config, QueryItem};
+use tiberius::{AuthMethod, Client, ColumnData, Config, QueryItem, SqlBulkCopyOption, TokenRow};
 
 /// The most that a packet can hold. The server may choose less.
 const PACKET: u32 = 32_767;
@@ -213,6 +213,50 @@ impl Connection {
         Ok(self.query(sql, params)?.into_iter().flatten().next().flatten())
     }
 
+    /// Sends rows into a table, all of them or none. Its columns must be in the same order, and are
+    /// what [`Rows`](crate::encode::Rows) makes of the types of Elver. `table` is as in
+    /// [`bracketed`](crate::catalog::bracketed).
+    pub fn load<'a>(
+        &mut self,
+        table: &str,
+        rows: usize,
+        row: impl Fn(usize) -> Result<TokenRow<'a>>,
+    ) -> Result<()> {
+        self.usable()?;
+        let options = SqlBulkCopyOption::TableLock | SqlBulkCopyOption::KeepNulls;
+        let mut problem = None;
+        let done = wait(async {
+            let mut load =
+                self.client.bulk_insert_with_options(table, &["*"], options, &[]).await?;
+            for i in 0..rows {
+                match row(i) {
+                    Ok(row) => load.send(row).await?,
+                    Err(e) => {
+                        problem = Some(e);
+                        return Ok(0);
+                    }
+                }
+            }
+            load.finalize().await.map(|done| done.total())
+        });
+        if let Some(e) = problem {
+            // The server still waits for the rest, and gets nothing.
+            self.lost = true;
+            return Err(e);
+        }
+        match done {
+            Ok(loaded) if loaded == rows as u64 => Ok(()),
+            Ok(loaded) => {
+                Err(Error::fatal(format!("{rows} rows were sent, but the server has {loaded}")))
+            }
+            Err(e) => {
+                let e = self.failed(e);
+                self.lost = true;
+                Err(e)
+            }
+        }
+    }
+
     /// Cuts the connection when cancelled. The server then gives up what it is doing, and rolls it
     /// back.
     pub fn cut_on(&self, cancel: &Cancel) -> Result<HookGuard> {
@@ -368,7 +412,12 @@ fn classify(code: u32, severity: u8) -> ErrorClass {
         | 13_614 => BadData,
         // Raised by triggers and procedures.
         50_000.. => BadData,
-        207 | 208 | 4902 | 4924 => Schema,
+        // Columns or tables that are missing, there twice, too many, or that others depend on.
+        207 | 208 | 1702 | 1919 | 1946 | 2705 | 3725..=3728 | 4902 | 4922 | 4924 | 5074 => Schema,
+        // A variable that nobody declared can only be from `where`.
+        137 => Config,
+        // The server numbers the rows itself.
+        8102 => Config,
         _ => match severity {
             14 => Config,
             // Out of memory or disk, and worse.

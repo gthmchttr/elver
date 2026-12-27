@@ -5,9 +5,11 @@ mod catalog;
 mod changes;
 mod connection;
 mod decode;
+mod encode;
 mod settings;
 mod sink;
 mod source;
+mod table;
 mod types;
 mod wire;
 

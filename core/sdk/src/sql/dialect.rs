@@ -259,6 +259,11 @@ pub trait Dialect: Send + 'static {
 
     // Expressions.
 
+    /// The time now, for a column of the type for timestamps in UTC.
+    fn now(&self) -> &str {
+        "CURRENT_TIMESTAMP"
+    }
+
     /// Counts `what`: a column, or `*`.
     fn count_of(&self, what: &str) -> String {
         format!("count({what})")

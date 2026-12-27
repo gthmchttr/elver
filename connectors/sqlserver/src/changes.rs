@@ -306,6 +306,10 @@ fn compare(db: &mut Connection, stream: &Stream, past: &Past, version: i64) -> R
     if tracked.log != past.log {
         return lost("tracking was switched off since the last load, or the table is a new one");
     }
+    let emptied = "it was emptied with TRUNCATE since the last load";
+    if tracked.since != past.since {
+        return lost(emptied);
+    }
     if oldest(db, relation.id)? > version {
         return lost(
             "the server has forgotten some of the changes since the last load. Load more often, or \
@@ -322,10 +326,6 @@ fn compare(db: &mut Connection, stream: &Stream, past: &Past, version: i64) -> R
             same_key(relation)
         )
     };
-    let emptied = "it was emptied with TRUNCATE since the last load";
-    if tracked.since != past.since {
-        return lost(emptied);
-    }
     // The count is the same as before if nothing else happened. Then only the time shows it, which
     // also changes for other reasons, and that no row is left from before.
     if tracked.since == version

@@ -19,7 +19,7 @@ use elver_sdk::{
 };
 use serde_json::{json, Value};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tiberius::ColumnData;
 
 /// The most connections that read at the same time.
@@ -30,6 +30,12 @@ const SPLIT: u64 = 100_000;
 const PART: u64 = 25_000;
 /// Milliseconds to wait for a lock that others may be in the way of. Meanwhile, they wait for us.
 const PATIENCE: u32 = 5000;
+/// The same for further locks. If others have the second table and want the first, one side has to
+/// give in, and that should be us, and soon.
+const HASTE: u32 = 300;
+/// How long to try again if others are in the way: until there is another way, or none.
+const TRIES: Duration = Duration::from_secs(15);
+const MORE_TRIES: Duration = Duration::from_secs(30);
 
 pub struct SqlServerSource {
     pub settings: Settings,
@@ -376,10 +382,14 @@ pub struct View {
 }
 
 fn lock_tables(db: &mut Connection, streams: &[Stream]) -> Result<()> {
-    db.batch(&format!("SET LOCK_TIMEOUT {PATIENCE}; BEGIN TRANSACTION"))?;
-    let locked = streams.iter().try_for_each(|s| {
+    db.batch("BEGIN TRANSACTION")?;
+    let locked = streams.iter().enumerate().try_for_each(|(i, s)| {
+        let wait = if i == 0 { PATIENCE } else { HASTE };
         // A shared lock, until the transaction ends.
-        db.batch(&format!("SELECT TOP (1) 1 AS x FROM {} WITH (TABLOCK, HOLDLOCK)", s.sql()))
+        db.batch(&format!(
+            "SET LOCK_TIMEOUT {wait}; SELECT TOP (1) 1 AS x FROM {} WITH (TABLOCK, HOLDLOCK)",
+            s.sql()
+        ))
     });
     if locked.is_err() && !db.is_lost() {
         db.batch("IF @@TRANCOUNT > 0 ROLLBACK")?;
@@ -433,9 +443,22 @@ fn begin(
     started
 }
 
-/// Waited too long, or the table was changed since the snapshot was taken.
+/// Waited too long or for each other, or the table was changed since the snapshot was taken.
 fn is_busy(e: &Error) -> bool {
-    matches!(code(e), 1222 | 3957..=3961)
+    matches!(code(e), 1205 | 1222 | 3957..=3961)
+}
+
+/// Tries again while others are in the way.
+fn patiently(limit: Duration, cancel: &Cancel, mut f: impl FnMut() -> Result<()>) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let done = f();
+        cancel.check()?;
+        if start.elapsed() > limit || !done.as_ref().is_err_and(is_busy) {
+            return done;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 impl View {
@@ -464,10 +487,8 @@ impl View {
         if how.consistency == Consistency::Lock {
             let mut other = Connection::open(settings, cancel)?;
             let guard = other.cut_on(cancel)?;
-            lock_tables(&mut other, &streams).map_err(|e| match is_busy(&e) {
-                true => e.context("the tables cannot be locked, as others are using them"),
-                false => e,
-            })?;
+            patiently(MORE_TRIES, cancel, || lock_tables(&mut other, &streams))
+                .map_err(|e| e.context("the tables cannot be locked"))?;
             drop(guard);
             keeper = Some(other);
         }
@@ -493,23 +514,19 @@ impl View {
         }
         let guards = lanes.iter().chain(&coordinator).map(|db| db.cut_on(cancel));
         let guards = guards.collect::<Result<Vec<_>>>()?;
-        let mut attempt = 0;
-        while let Err(e) = begin(&mut lanes, coordinator.as_mut(), &streams, how) {
-            cancel.check()?;
-            attempt += 1;
-            match (is_busy(&e), &coordinator) {
-                (false, _) => return Err(e),
-                (true, _) if attempt < 3 => std::thread::sleep(Duration::from_secs(1)),
-                (true, None) => return Err(e.context("the tables are being changed")),
-                (true, Some(_)) => {
-                    eprintln!(
-                        "reading over one connection, to see all rows at one moment: others kept \
-                         the tables locked"
-                    );
-                    (coordinator, attempt) = (None, 0);
-                    lanes.truncate(1);
-                }
+        let start = |lanes: &mut [Connection], coordinator: &mut Option<Connection>| {
+            patiently(TRIES, cancel, || begin(lanes, coordinator.as_mut(), &streams, how))
+        };
+        match start(&mut lanes, &mut coordinator) {
+            Err(e) if is_busy(&e) && coordinator.is_some() => {
+                eprintln!(
+                    "reading over one connection, to see all rows at one moment: others kept the \
+                     tables locked"
+                );
+                lanes.truncate(1);
+                start(&mut lanes, &mut None)?;
             }
+            started => started?,
         }
         drop(guards);
         // Something may have changed since the first look.
@@ -735,7 +752,8 @@ fn inside(stream: &Stream, window: &Window) -> Result<String> {
         let next = |bound: &mut Bound| {
             if let CursorValue::TimestampMicros { micros, .. } = &mut bound.value {
                 *micros += 1;
-                bound.inclusive = !bound.inclusive;
+                // Nothing comes after the last one.
+                bound.inclusive ^= *micros <= LAST;
             }
         };
         window.lower.iter_mut().filter(|b| !b.inclusive).for_each(next);
@@ -804,6 +822,14 @@ fn split_by(relation: &Relation) -> Option<&Column> {
     columns.filter(|_| !relation.is_view).find(sorted)
 }
 
+/// Numbers that divide the range between the two that a statement selects, if they fit.
+fn even(db: &mut Connection, sql: &str, parts: u32) -> Result<Option<Vec<i64>>> {
+    let ends = db.query(sql, &[])?.into_iter().flatten().flatten();
+    let ends: Vec<i64> = ends.filter_map(|v| v.parse().ok()).collect();
+    let [min, max] = ends[..] else { return Ok(None) };
+    Ok(Some(cuts(min, max, parts)))
+}
+
 /// Conditions that divide a table into about even parts.
 fn ranges(db: &mut Connection, stream: &Stream, wanted: u32) -> Result<Vec<String>> {
     let whole = vec!["1 = 1".to_string()];
@@ -815,15 +841,14 @@ fn ranges(db: &mut Connection, stream: &Stream, wanted: u32) -> Result<Vec<Strin
     // More parts than lanes, so that gaps between the numbers cost little.
     let parts = (u64::from(wanted) * 4).min(rows / PART) as u32;
     let (table, c) = (stream.sql(), quote(&column.name));
-    if column.kind.ends_with("int") {
-        let sql = format!("SELECT CAST(min({c}) AS bigint), CAST(max({c}) AS bigint) FROM {table}");
-        let ends = db.query(&sql, &[])?.into_iter().flatten().flatten();
-        let ends: Vec<i64> = ends.filter_map(|v| v.parse().ok()).collect();
-        if let [min, max] = ends[..] {
-            let borders: Vec<_> = cuts(min, max, parts).iter().map(i64::to_string).collect();
+    if column.kind.ends_with("int") || ["decimal", "numeric"].contains(&&*column.kind) {
+        let sql = format!(
+            "SELECT TRY_CAST(min({c}) AS bigint), TRY_CAST(max({c}) AS bigint) FROM {table}"
+        );
+        if let Some(borders) = even(db, &sql, parts)? {
+            let borders: Vec<_> = borders.iter().map(i64::to_string).collect();
             return Ok(elver_sdk::sql::ranges(&c, &borders));
         }
-        return Ok(whole);
     }
     // The server already knows about 200 values with about as many rows between any two of them.
     let (ty, collation) = (column.ty(), column.collation.as_deref());
@@ -859,6 +884,14 @@ fn ranges(db: &mut Connection, stream: &Stream, wanted: u32) -> Result<Vec<Strin
             before = 0;
         }
         before += rows;
+    }
+    // What comes at even times is told in a few long steps.
+    if borders.len() < 2 && column.kind.starts_with("date") {
+        let second = |f: &str| format!("DATEDIFF_BIG(second, '1970-01-01', {f}({c}))");
+        let sql = format!("SELECT {}, {} FROM {table}", second("min"), second("max"));
+        let times = even(db, &sql, parts)?.unwrap_or_default();
+        let time = |t: i64| format!("CAST('{}' AS {ty})", decode::timestamp(t * 1_000_000));
+        borders = times.into_iter().map(time).collect();
     }
     // Parts only have every row once if their borders ascend for the server.
     let ascend = borders.windows(2).map(|pair| format!("{} < {}", pair[0], pair[1]));

@@ -85,6 +85,11 @@ pub fn is_text(kind: &str) -> bool {
     matches!(kind, "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext")
 }
 
+/// Values that differ may be the same for the server.
+pub fn is_vague(kind: &str) -> bool {
+    is_text(kind) || matches!(kind, "binary" | "varbinary" | "sql_variant")
+}
+
 /// Has more digits of a second than Elver keeps.
 pub fn is_cut(c: &Column, ty: &T) -> bool {
     let finer = matches!(&*c.kind, "time" | "datetime2" | "datetimeoffset") && c.scale > 6;
@@ -115,7 +120,7 @@ pub fn select(c: &Column, ty: &T, name: &str) -> String {
         ("datetime", T::Timestamp { .. }) => format!("CAST({name} AS datetime2(3))"),
         ("smalldatetime", T::Timestamp { .. }) => format!("CAST({name} AS datetime2(0))"),
         ("geometry" | "geography", T::Binary) => format!("{name}.AsBinaryZM()"),
-        ("geometry" | "geography", _) => unicode(format!("{name}.AsTextZM().ToString()"), None),
+        ("geometry" | "geography", _) => unicode(format!("{name}.AsTextZM()"), None),
         ("hierarchyid", _) => unicode(format!("{name}.ToString()"), Some(4000)),
         ("sql_variant", _) => variant(name),
         (_, ty) if *ty != T::Text => name.into(),

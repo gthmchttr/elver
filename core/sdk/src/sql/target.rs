@@ -325,8 +325,10 @@ impl<D: Dialect> Inner<D> {
         let sql = format!(
             "INSERT INTO {table} (\"pipeline\", \"target\", \"run_id\", \"state\", \"chunk\", \
              \"last\", \"rows\", \"seq\", \"committed_at\") \
-             VALUES ($1, $2, $3, $4, {}, '{last}', {}, {seq}, CURRENT_TIMESTAMP)",
-            r.chunk, r.rows
+             VALUES ($1, $2, $3, $4, {}, '{last}', {}, {seq}, {})",
+            r.chunk,
+            r.rows,
+            self.db.now()
         );
         self.db.execute(&sql, &[pipeline, target, &r.run_id, &r.state.to_string()])?;
 

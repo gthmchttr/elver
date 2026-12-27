@@ -1,7 +1,7 @@
 //! What the server knows about its tables.
 
 use crate::connection::{garbled, Connection};
-use elver_sdk::sql::{quote, Table};
+use elver_sdk::sql::Table;
 use elver_sdk::{Error, ErrorClass, Result};
 use std::collections::HashMap;
 
@@ -331,12 +331,17 @@ fn place(places: &HashMap<i64, usize>, row: &mut Row) -> Option<usize> {
     places.get(&number(row)?).copied()
 }
 
-/// A quoted name inside a text, such as for a procedure that takes the name of a table.
-pub fn named(table: &Table) -> String {
-    elver_sdk::sql::literal(&match &table.namespace {
+/// The name of a table as only this server writes it.
+pub fn bracketed(table: &Table) -> String {
+    match &table.namespace {
         Some(schema) => format!("{}.{}", bracket(schema), bracket(&table.name)),
         None => bracket(&table.name),
-    })
+    }
+}
+
+/// The same inside a text, for functions and procedures that take the name of a table.
+pub fn named(table: &Table) -> String {
+    literal(&bracketed(table))
 }
 
 fn bracket(name: &str) -> String {
@@ -346,9 +351,4 @@ fn bracket(name: &str) -> String {
 /// A text in Unicode.
 pub fn literal(text: &str) -> String {
     format!("N{}", elver_sdk::sql::literal(text))
-}
-
-/// The names of `columns`, quoted, after an alias.
-pub fn of(alias: &str, column: &str) -> String {
-    format!("{alias}.{}", quote(column))
 }
