@@ -268,15 +268,16 @@ impl<D: Dialect> Inner<D> {
         self.db.execute(&sql, &[&pipeline, &target, &r.run_id, &r.state.to_string()])?;
 
         // Only the newest receipt is ever continued from, and states can be large. Of the others, a
-        // run may still ask whether they are there.
+        // run may still ask whether they are there, and a replace needs all of its own at the end.
         let sql = format!(
             "UPDATE {table} SET \"state\" = 'null' \
              WHERE {OURS} AND \"seq\" < {seq} AND \"state\" <> 'null'"
         );
         self.db.execute(&sql, &[&pipeline, &target])?;
         let Some(old) = seq.checked_sub(KEPT) else { return Ok(()) };
-        let sql = format!("DELETE FROM {table} WHERE {OURS} AND \"seq\" <= {old}");
-        self.db.execute(&sql, &[&pipeline, &target])
+        let sql =
+            format!("DELETE FROM {table} WHERE {OURS} AND \"seq\" <= {old} AND \"run_id\" <> $3");
+        self.db.execute(&sql, &[&pipeline, &target, &r.run_id])
     }
 
     /// Numbers from a query with one row.
