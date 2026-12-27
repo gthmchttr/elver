@@ -87,17 +87,65 @@ fn tokens(sql: &str, sql_mode: u64) -> Vec<Token> {
     all
 }
 
+/// Where a statement puts a column.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Spot {
+    First,
+    After(String),
+    /// Where it was, or behind all others if it is new.
+    Same,
+}
+
 /// What a statement did to one column.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Touch {
-    Added(String),
+    Added(String, Spot),
     Dropped(String),
     /// It may have another type now.
-    Changed(String),
+    Changed(String, Spot),
     /// Only what it gets by default, or who sees it.
     Default(String),
     /// Every column with text may have another character set now.
     AllText,
+}
+
+impl Touch {
+    /// Does the same to a list of names. `false` if it makes no difference, as if somebody adds a
+    /// column with `IF NOT EXISTS` that is there already.
+    pub fn repeat(&self, names: &mut Vec<String>) -> bool {
+        let find = |names: &[String], name: &str| {
+            names.iter().position(|n| n.to_lowercase() == name.to_lowercase())
+        };
+        let place = |names: &mut Vec<String>, name: String, spot: &Spot| {
+            let at = match spot {
+                Spot::First => Some(0),
+                Spot::After(other) => find(names, other).map(|i| i + 1),
+                Spot::Same => None,
+            };
+            names.insert(at.unwrap_or(names.len()), name);
+        };
+        match self {
+            Self::Added(name, spot) => match find(names, name) {
+                Some(_) => return false,
+                None => place(names, name.clone(), spot),
+            },
+            Self::Dropped(name) => match find(names, name) {
+                Some(i) => drop(names.remove(i)),
+                None => return false,
+            },
+            Self::Changed(name, spot) => match find(names, name) {
+                Some(_) if *spot == Spot::Same => {}
+                Some(i) => {
+                    let name = names.remove(i);
+                    place(names, name, spot);
+                }
+                None => return false,
+            },
+            Self::AllText => {}
+            Self::Default(_) => return false,
+        }
+        true
+    }
 }
 
 /// What a statement did, as far as it matters.
@@ -224,6 +272,17 @@ impl<'a> Parser<'a> {
         let (first, rest) = self.tokens.split_first()?;
         self.tokens = rest;
         first.name()
+    }
+
+    /// Where a column goes, which is at the end of what is said about it.
+    fn spot(&self) -> Spot {
+        match self.tokens {
+            [.., last] if last.is("FIRST") => Spot::First,
+            [.., after, last] if after.is("AFTER") => {
+                last.name().map_or(Spot::Same, |name| Spot::After(name.into()))
+            }
+            _ => Spot::Same,
+        }
     }
 
     fn table(&mut self) -> Option<Named> {
@@ -535,13 +594,13 @@ fn alter(p: &mut Parser) -> Result<Vec<Touch>, &'static str> {
                 let is_key = KEYS.iter().any(|k| part.first().is_some_and(|t| t.is(k)));
                 match part.first().and_then(Token::name) {
                     _ if is_key => return Err(UNKNOWN),
-                    Some(name) => all.push(Touch::Added(name.into())),
+                    Some(name) => all.push(Touch::Added(name.into(), Spot::Same)),
                     None => return Err(UNKNOWN),
                 }
             }
             return Ok(all);
         }
-        return p.name().map(|n| vec![Touch::Added(n.into())]).ok_or(UNKNOWN);
+        return p.name().map(|n| vec![Touch::Added(n.into(), p.spot())]).ok_or(UNKNOWN);
     }
     if p.eat("DROP") {
         if p.eat("PARTITION") {
@@ -560,14 +619,14 @@ fn alter(p: &mut Parser) -> Result<Vec<Touch>, &'static str> {
     if p.eat("MODIFY") {
         p.eat("COLUMN");
         p.eat("IF EXISTS");
-        return p.name().map(|n| vec![Touch::Changed(n.into())]).ok_or(UNKNOWN);
+        return p.name().map(|n| vec![Touch::Changed(n.into(), p.spot())]).ok_or(UNKNOWN);
     }
     if p.eat("CHANGE") {
         p.eat("COLUMN");
         p.eat("IF EXISTS");
         let (old, new) = p.name().zip(p.name()).ok_or(UNKNOWN)?;
         return match old.to_lowercase() == new.to_lowercase() {
-            true => Ok(vec![Touch::Changed(new.into())]),
+            true => Ok(vec![Touch::Changed(new.into(), p.spot())]),
             false => Err(RENAMED),
         };
     }
@@ -719,13 +778,13 @@ mod tests {
                  ADD INDEX (a, c), ALGORITHM = INPLACE, LOCK NONE, ADD (`f` INT, g TEXT)"
             ),
             [
-                Touch::Added(name("a")),
+                Touch::Added(name("a"), Spot::Same),
                 Touch::Dropped(name("b")),
-                Touch::Changed(name("c")),
-                Touch::Changed(name("D")),
+                Touch::Changed(name("c"), Spot::After(name("b"))),
+                Touch::Changed(name("D"), Spot::Same),
                 Touch::Default(name("e")),
-                Touch::Added(name("f")),
-                Touch::Added(name("g")),
+                Touch::Added(name("f"), Spot::Same),
+                Touch::Added(name("g"), Spot::Same),
             ]
         );
         for sql in [
@@ -745,9 +804,12 @@ mod tests {
         }
         assert_eq!(touched("ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4"), [Touch::AllText]);
         // A quoted name is never a keyword.
-        assert_eq!(touched("ALTER TABLE t ADD `INDEX` INT"), [Touch::Added(name("INDEX"))]);
+        assert_eq!(
+            touched("ALTER TABLE t ADD `INDEX` INT"),
+            [Touch::Added(name("INDEX"), Spot::Same)]
+        );
         let strict = seen_as("ALTER TABLE \"t\" MODIFY \"a\" INT", STRICT | ANSI_QUOTES, false);
-        assert_eq!(strict, [Effect::Altered(0, vec![Touch::Changed(name("a"))], true)]);
+        assert_eq!(strict, [Effect::Altered(0, vec![Touch::Changed(name("a"), Spot::Same)], true)]);
         let sql = "ALTER TABLE t ADD a TEXT DEFAULT '\\', DROP b";
         for (mode, count) in [(0, 1), (NO_BACKSLASH_ESCAPES, 2)] {
             let seen = seen_as(sql, mode, false);
@@ -756,6 +818,18 @@ mod tests {
                 "{seen:?}"
             );
         }
+    }
+
+    #[test]
+    fn columns_are_moved_as_the_server_does() {
+        let mut names = ["a", "b", "c"].map(String::from).to_vec();
+        let sql =
+            "ALTER TABLE t DROP b, ADD d INT FIRST, ADD e INT AFTER D, MODIFY a INT AFTER c, \
+                   ADD (f INT), ADD COLUMN IF NOT EXISTS A INT FIRST, DROP IF EXISTS x, \
+                   MODIFY c TEXT, ALTER c SET DEFAULT 'FIRST'";
+        let repeated: Vec<bool> = touched(sql).iter().map(|t| t.repeat(&mut names)).collect();
+        assert_eq!(names, ["d", "e", "c", "a", "f"]);
+        assert_eq!(repeated, [true, true, true, true, true, false, false, true, false]);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::raw;
 use crate::rows::{Cell, Change, Header, Map, Rows, Stored};
 use crate::source::Stream;
 use crate::stored::{self, Ask, Values};
-use crate::wire::{garbled, Connection, Values as Bytes, Version as ServerVersion};
+use crate::wire::{code, garbled, Connection, Values as Bytes, Version as ServerVersion};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::ColumnType as T;
 use elver_sdk::reject::json_object;
@@ -38,8 +38,10 @@ const ASKED: usize = 1000;
 /// A table as rows in the log have it.
 struct Version {
     stream: usize,
-    /// How often the table was changed before, in this part of the log.
+    /// How often its columns were changed before, in this part of the log.
     changed: usize,
+    /// What they were called then.
+    names: Vec<String>,
     map: Map,
 }
 
@@ -71,6 +73,15 @@ struct Prepared {
     spools: Vec<(usize, Spool)>,
 }
 
+/// Something that a statement did to columns.
+struct Touched {
+    touch: Touch,
+    /// How often the columns were changed before.
+    before: usize,
+    /// The server refused values that do not fit.
+    strict: bool,
+}
+
 /// Everything read from the log so far.
 pub struct Log<'a> {
     tracked: &'a [Tracked],
@@ -81,8 +92,10 @@ pub struct Log<'a> {
     versions: Vec<Version>,
     spools: Vec<Spool>,
     /// What statements did to the columns of each table.
-    touched: Vec<Vec<(Touch, bool)>>,
+    touched: Vec<Vec<Touched>>,
     changed: Vec<usize>,
+    /// The names of their columns after that.
+    names: Vec<Vec<String>>,
     open: Option<Open>,
     prepared: HashMap<Vec<u8>, Prepared>,
     /// What starts before this was read before. Only prepared transactions still matter.
@@ -118,6 +131,10 @@ impl<'a> Log<'a> {
             spools: tracked.iter().map(|_| Spool::new()).collect::<Result<_>>()?,
             touched: tracked.iter().map(|_| vec![]).collect(),
             changed: vec![0; tracked.len()],
+            names: tracked
+                .iter()
+                .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+                .collect(),
             open: None,
             prepared: HashMap::new(),
             skip: None,
@@ -309,8 +326,16 @@ impl<'a> Log<'a> {
                     return Err(position_lost(format!("{} {why}", self.tracked[stream].label())));
                 }
                 Effect::Altered(stream, touched, strict) => {
-                    self.changed[stream] += 1;
-                    self.touched[stream].extend(touched.into_iter().map(|t| (t, strict)));
+                    let (before, names) = (self.changed[stream], &mut self.names[stream]);
+                    for touch in touched {
+                        let repeated = touch.repeat(names);
+                        if repeated {
+                            self.changed[stream] = before + 1;
+                        }
+                        if repeated || matches!(touch, Touch::Default(_)) {
+                            self.touched[stream].push(Touched { touch, before, strict });
+                        }
+                    }
                 }
             }
         }
@@ -395,7 +420,8 @@ impl<'a> Log<'a> {
         };
         let is = |t: &Tracked| same(&t.database, &map.database) && same(&t.name, &map.table);
         let version = self.tracked.iter().position(is).map(|stream| {
-            self.versions.push(Version { stream, changed: self.changed[stream], map });
+            let (changed, names) = (self.changed[stream], self.names[stream].clone());
+            self.versions.push(Version { stream, changed, names, map });
             self.versions.len() - 1
         });
         self.tables.insert(number, (body.to_vec(), version));
@@ -415,7 +441,8 @@ impl<'a> Log<'a> {
             // The server gave it the same number and the same types as before the change.
             let Version { map, .. } = &self.versions[version];
             let map = map.clone();
-            self.versions.push(Version { stream, changed: self.changed[stream], map });
+            let (changed, names) = (self.changed[stream], self.names[stream].clone());
+            self.versions.push(Version { stream, changed, names, map });
             version = self.versions.len() - 1;
             if let Some(known) = self.tables.get_mut(&header.table) {
                 known.1 = Some(version);
@@ -524,38 +551,44 @@ fn is_same(old: &Column, new: &Column) -> bool {
     plain(old) == plain(new)
 }
 
+fn is_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// Fails unless the change of the columns left the rows as they were, or can be repeated.
-fn check_columns(was: &Tracked, now: &Tracked, touched: &[(Touch, bool)]) -> Result<()> {
+fn check_columns(
+    was: &Tracked,
+    now: &Tracked,
+    touched: &[Touched],
+    names: &[String],
+) -> Result<()> {
     let name = was.label();
     let lost = |why: String| Err(position_lost(format!("{name} {why}")));
-    if was.key != now.key {
-        return lost(format!("has another key now: {}", now.key.join(", ")));
-    }
     if was.has_history != now.has_history || was.has_undo != now.has_undo {
         return lost("became a table of another kind".into());
     }
-    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
-    let find = |t: &Tracked, name: &str| t.columns.iter().find(|c| same(&c.name, name)).cloned();
-    let of = |column: &str| -> Vec<(&Touch, bool)> {
-        let is = |(touch, _): &&(Touch, bool)| match touch {
-            Touch::Added(n) | Touch::Dropped(n) | Touch::Changed(n) | Touch::Default(n) => {
-                same(n, column)
+    let find = |t: &Tracked, name: &str| t.columns.iter().find(|c| is_name(&c.name, name)).cloned();
+    let of = |column: &str| -> Vec<&Touched> {
+        let is = |t: &&Touched| match &t.touch {
+            Touch::Added(n, _) | Touch::Dropped(n) | Touch::Changed(n, _) | Touch::Default(n) => {
+                is_name(n, column)
             }
             Touch::AllText => find(was, column).is_some_and(|c| c.charset.is_some()),
         };
-        touched.iter().filter(is).map(|(t, strict)| (t, *strict)).collect()
+        touched.iter().filter(is).collect()
     };
-    let mut names: Vec<&String> = was.columns.iter().map(|c| &c.name).collect();
-    names.extend(now.columns.iter().map(|c| &c.name).filter(|n| find(was, n).is_none()));
-    for column in names {
+    let mut columns: Vec<&String> = was.columns.iter().map(|c| &c.name).collect();
+    columns.extend(now.columns.iter().map(|c| &c.name).filter(|n| find(was, n).is_none()));
+    for column in columns {
         let (old, new) = (find(was, column), find(now, column));
-        let steps: Vec<_> =
-            of(column).into_iter().filter(|(t, _)| !matches!(t, Touch::Default(_))).collect();
+        let (defaults, steps): (Vec<_>, Vec<_>) =
+            of(column).into_iter().partition(|t| matches!(t.touch, Touch::Default(_)));
+        let steps: Vec<_> = steps.iter().map(|t| (&t.touch, t.strict)).collect();
         match (old, new, &steps[..]) {
             // Nobody wants it any more.
             (_, None, [.., (Touch::Dropped(_), _)]) => {}
             (Some(old), Some(new), []) if is_same(&old, &new) => {}
-            (Some(old), Some(new), [(Touch::Changed(_) | Touch::AllText, strict)]) => {
+            (Some(old), Some(new), [(Touch::Changed(..) | Touch::AllText, strict)]) => {
                 if old.generated || new.generated {
                     return lost(format!(
                         "had column {column:?} changed, which the server computes, and the log does \
@@ -576,21 +609,16 @@ fn check_columns(was: &Tracked, now: &Tracked, touched: &[(Touch, bool)]) -> Res
                     ));
                 }
             }
-            (None, Some(new), [(Touch::Added(_), _)]) => {
-                let default = of(column).len() > 1 || new.filled || new.generated || !new.nullable;
-                if default {
+            (None, Some(new), [(Touch::Added(..), _)]) => {
+                // One that has no default any more may have had one when it was added.
+                if !defaults.is_empty() || new.filled || new.generated || !new.nullable {
                     return lost(format!(
                         "got column {column:?} with a value, which filled old rows without a trace \
                          in the log"
                     ));
                 }
             }
-            (_, _, []) => {
-                return lost(format!(
-                    "had column {column:?} changed without a trace in the log, by a session that \
-                     had turned it off"
-                ))
-            }
+            (_, _, []) => return Err(unlogged(was)),
             _ => {
                 return lost(format!(
                     "had column {column:?} changed several times, and the log does not say what \
@@ -599,7 +627,19 @@ fn check_columns(was: &Tracked, now: &Tracked, touched: &[(Touch, bool)]) -> Res
             }
         }
     }
-    Ok(())
+    let now = now.columns.iter().map(|c| &c.name);
+    match now.len() == names.len() && now.zip(names).all(|(a, b)| is_name(a, b)) {
+        true => Ok(()),
+        false => Err(unlogged(was)),
+    }
+}
+
+fn unlogged(table: &Tracked) -> Error {
+    position_lost(format!(
+        "{} has other columns than the log says, so somebody changed it in a session that did not \
+         write to the log",
+        table.label()
+    ))
 }
 
 /// The columns of a version, in their order in the log.
@@ -607,65 +647,45 @@ fn columns_of(
     version: &Version,
     was: &Tracked,
     now: &Tracked,
-    last: Option<usize>,
-    server: ServerVersion,
+    touched: &[Touched],
 ) -> Result<Vec<Column>> {
-    let map = &version.map;
-    let name = was.label();
-    let hidden = |t: &Tracked| {
-        // In a table that keeps its old rows, from when until when a row is valid.
-        let ends = t.has_history && !t.columns.iter().any(|c| c.is_end);
-        t.hidden + if ends { 2 } else { 0 }
-    };
-    let fits = |t: &Tracked| t.columns.len() + hidden(t) == map.columns.len();
-    let found = if version.changed == 0 {
-        Some(was)
-    } else if Some(version.changed) == last {
-        Some(now)
-    } else {
-        None
-    };
-    let columns = match (found, &map.names) {
-        (Some(table), _) if fits(table) => table.columns.clone(),
-        (Some(_), _) => {
-            return Err(position_lost(format!(
-            "{name} has other columns in the log than it should, so it was changed by a session \
-                 that had turned the log off"
-        )))
-        }
-        (None, Some(names)) => {
-            let find = |(name, stored): (&String, &Stored)| {
-                let same = |c: &&Column| c.name.to_lowercase() == name.to_lowercase();
-                let fits = |c: &&Column| Values::new(c, &T::Binary, *stored, server).is_some();
-                let all = now.columns.iter().chain(&was.columns);
-                all.filter(same).find(fits).cloned()
+    let column = |name: &String| {
+        let find = |t: &Tracked| t.columns.iter().find(|c| is_name(&c.name, name)).cloned();
+        let (old, new) = (find(was), find(now));
+        // Most change once at most. If this comes later, it still is what it was.
+        let later = |t: &Touched| {
+            let is = match &t.touch {
+                Touch::Changed(n, _) => is_name(n, name),
+                Touch::AllText => old.as_ref().is_some_and(|c| c.charset.is_some()),
+                _ => false,
             };
-            let columns = names
-                .iter()
-                .zip(&map.columns)
-                .map(find)
-                .take(names.len() - hidden(now).min(names.len()));
-            columns.collect::<Option<_>>().ok_or_else(|| {
-                position_lost(format!(
-                    "{name} had columns for a while that it has no more, so rows from then cannot be \
-                     read"
-                ))
-            })?
-        }
-        (None, None) => {
-            return Err(position_lost(format!(
-            "{name} was changed several times, and the log does not say what its columns were in \
-                 between. With SET GLOBAL binlog_row_metadata = 'FULL' it would"
-        )))
-        }
+            is && t.before >= version.changed
+        };
+        let is_old = version.changed == 0 || touched.iter().any(later);
+        let found = if is_old { old.or(new) } else { new.or(old) };
+        // It came and went, so nobody asks for it.
+        found.unwrap_or_else(|| Column { name: name.clone(), ..Column::default() })
     };
-    if let Some(names) = &map.names {
-        let same = |(a, b): (&String, &Column)| a.to_lowercase() == b.name.to_lowercase();
-        if !names.iter().zip(&columns).all(same) {
-            return Err(position_lost(format!("{name} had columns under other names for a while")));
+    let columns: Vec<Column> = version.names.iter().map(column).collect();
+    let hidden = version.map.columns.len().checked_sub(columns.len() + hidden_ends(now));
+    let expected = was.hidden.min(now.hidden)..=was.hidden.max(now.hidden);
+    if !hidden.is_some_and(|hidden| expected.contains(&hidden)) {
+        return Err(unlogged(was));
+    }
+    if let Some(names) = &version.map.names {
+        if !names.iter().zip(&columns).all(|(a, b)| is_name(a, &b.name)) {
+            return Err(unlogged(was));
         }
     }
     Ok(columns)
+}
+
+/// In a table that keeps its old rows: from when until when a row is valid.
+fn hidden_ends(table: &Tracked) -> usize {
+    match table.has_history && !table.columns.iter().any(|c| c.is_end) {
+        true => 2,
+        false => 0,
+    }
 }
 
 /// Everything a lane needs, once the log was read.
@@ -707,10 +727,8 @@ struct Row<'r, 'a> {
 
 /// Values that the server prints, for each column of the lane.
 struct Asked {
-    /// While `true`, questions are collected. Then the answers are used in the same order.
-    collecting: bool,
     questions: Vec<Vec<Vec<u8>>>,
-    answers: Vec<VecDeque<Option<String>>>,
+    answers: Vec<VecDeque<String>>,
 }
 
 #[derive(Default)]
@@ -723,16 +741,19 @@ impl Changes {
     /// `complete` says that the log was read up to the moment that shows `streams`.
     pub fn new(log: Log, streams: Vec<Stream>, complete: bool, db: Connection) -> Result<Self> {
         let now = streams.iter().map(|s| Tracked::new(&s.relation)).collect::<Result<Vec<_>>>()?;
+        for (was, now) in log.tracked.iter().zip(&now).filter(|(was, now)| was.key != now.key) {
+            let (name, key) = (was.label(), now.key.join(", "));
+            return Err(position_lost(format!("{name} has another key now: {key}")));
+        }
         if complete {
-            for ((was, now), touched) in log.tracked.iter().zip(&now).zip(&log.touched) {
-                check_columns(was, now, touched)?;
+            for (i, (was, now)) in log.tracked.iter().zip(&now).enumerate() {
+                check_columns(was, now, &log.touched[i], &log.names[i])?;
             }
         }
         let mut versions = vec![];
         for version in log.versions {
             let i = version.stream;
-            let last = complete.then_some(log.changed[i]);
-            let columns = columns_of(&version, &log.tracked[i], &now[i], last, db.version)?;
+            let columns = columns_of(&version, &log.tracked[i], &now[i], &log.touched[i])?;
             versions.push((version, columns));
         }
         let keys = now.into_iter().map(|t| t.key).collect();
@@ -819,7 +840,6 @@ impl Changes {
         let mut rows = out.rows();
         let mut scratch = Scratch::default();
         let mut asked = Asked {
-            collecting: false,
             questions: outputs.iter().map(|_| vec![]).collect(),
             answers: outputs.iter().map(|_| VecDeque::new()).collect(),
         };
@@ -840,11 +860,9 @@ impl Changes {
             }
             if size > BATCH || ended {
                 cancel.check()?;
-                asked.collecting = true;
                 for record in &batch {
                     each(&lanes, record, &mut |row| collect(&row, &mut asked, &mut scratch))?;
                 }
-                asked.collecting = false;
                 self.ask(&asks, &mut asked)?;
                 for record in &batch {
                     each(&lanes, record, &mut |row| {
@@ -865,22 +883,39 @@ impl Changes {
         let mut db = self.db.lock().map_err(|_| garbled())?;
         for (i, ask) in asks.iter().enumerate() {
             let Some(ask) = ask else { continue };
-            for part in std::mem::take(&mut asked.questions[i]).chunks(ASKED) {
+            let questions = std::mem::take(&mut asked.questions[i]);
+            let mut rest = &questions[..];
+            while !rest.is_empty() {
+                let mut size = 0;
+                let fits = rest.iter().take(ASKED).take_while(|q| {
+                    size += q.len();
+                    size <= BATCH
+                });
+                let (part, more) = rest.split_at(fits.count().max(1));
+                rest = more;
                 let values = String::from_utf8(part.join(&b", "[..])).map_err(|_| garbled())?;
-                let answers: Vec<Option<String>> = match ask {
-                    Ask::Each(..) => db.query(&format!("SELECT {values}"), &[])?.concat(),
-                    Ask::Numbers(ty) => {
-                        let sql = format!(
-                            "SELECT CAST(v AS CHAR) FROM JSON_TABLE('[{values}]', '$[*]' COLUMNS \
-                             (n FOR ORDINALITY, v {ty} PATH '$')) AS t ORDER BY n"
-                        );
-                        db.query(&sql, &[])?.concat()
-                    }
+                let sql = match ask {
+                    Ask::Each(..) => format!("SELECT {values}"),
+                    Ask::Numbers(ty) => format!(
+                        "SELECT CAST(v AS CHAR) FROM JSON_TABLE('[{values}]', '$[*]' COLUMNS \
+                         (n FOR ORDINALITY, v {ty} PATH '$')) AS t ORDER BY n"
+                    ),
                 };
-                if answers.len() != part.len() {
+                let answers = db.query(&sql, &[]).map_err(|e| match code(&e) {
+                    1153 => Error::config(format!(
+                        "a value is too long to have the server convert it to UTF-8. Raise \
+                         max_allowed_packet of the server to more than {} MB",
+                        sql.len() >> 20
+                    )),
+                    _ => e,
+                })?;
+                let answers = answers.into_iter().flatten();
+                let start = asked.answers[i].len();
+                asked.answers[i]
+                    .extend(answers.map(|a| a.ok_or_else(garbled)).collect::<Result<Vec<_>>>()?);
+                if asked.answers[i].len() - start != part.len() {
                     return Err(garbled());
                 }
-                asked.answers[i].extend(answers);
             }
         }
         Ok(())
@@ -995,7 +1030,7 @@ fn send(
         let value = match row.value(i, scratch)? {
             Some((values, _)) if values.ask.is_some() => {
                 answer = asked.answers[i].pop_front().ok_or_else(garbled)?;
-                let mut text = answer.unwrap_or_default().into_bytes();
+                let mut text = answer.into_bytes();
                 std::mem::swap(&mut scratch.value, &mut text);
                 scratch.text.clear();
                 // Zeros in front, which the server leaves out here.

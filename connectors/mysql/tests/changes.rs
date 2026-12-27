@@ -355,3 +355,414 @@ fn every_type_looks_the_same_as_in_a_full_read() {
         assert_eq!(text.rows.len(), expected, "{short}");
     }
 }
+
+/// Text of every character set of the server, whatever its characters are.
+#[test]
+fn every_character_set_is_read_as_the_server_does() {
+    let db = Database::new();
+    let mut client = db.client();
+    let sets: Vec<String> = client
+        .query("SELECT character_set_name FROM information_schema.character_sets ORDER BY 1")
+        .unwrap();
+    assert!(sets.len() > 35, "{sets:?}");
+    let columns: Vec<_> = sets
+        .iter()
+        .filter(|s| *s != "binary")
+        .map(|s| {
+            format!(
+                "c_{s} varchar(900) CHARACTER SET {s}, e_{s} enum('x','ä') CHARACTER SET utf8mb4"
+            )
+        })
+        .collect();
+    client
+        .query_drop(format!(
+            "CREATE TABLE t (id int PRIMARY KEY, {}) ROW_FORMAT=DYNAMIC",
+            columns.join(", ")
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    // Each set takes what it has, and the rest turns into question marks.
+    client.query_drop("SET SESSION sql_mode = ''").unwrap();
+    let mut random = Random(2_463_534_242);
+    let ranges: [(u64, u64); 9] = [
+        (0x20, 0x7f),
+        (0xa0, 0x180),
+        (0x370, 0x530),
+        (0x5d0, 0x5eb),
+        (0xe01, 0xe5c),
+        (0x3041, 0x30ff),
+        (0x4e00, 0x9fa0),
+        (0xac00, 0xd7a4),
+        (0x1f300, 0x1f600),
+    ];
+    for id in 0..40 {
+        let text: String = (0..40)
+            .filter_map(|_| {
+                let (from, to) =
+                    ranges[random.below(if id < 20 { 9 } else { 1 + id % 8 }) as usize];
+                char::from_u32((from + random.below(to - from)) as u32)
+            })
+            .filter(|c| !matches!(c, '\'' | '\\'))
+            .collect();
+        let values: Vec<_> = (1..sets.len()).map(|_| format!("'{text}', 'ä'")).collect();
+        client
+            .query_drop(format!("INSERT IGNORE INTO t VALUES ({id}, {})", values.join(", ")))
+            .unwrap();
+    }
+    assert_eq!(copy.read(None).unwrap().len(), 40);
+    copy.check("text");
+    // All single bytes, for the sets that have only those.
+    for set in ["latin1", "cp1250", "koi8r", "cp850", "latin2", "greek", "hebrew", "tis620"] {
+        let all: String = (1..=255).map(|b| format!("{b:02X}")).collect();
+        let sql = format!("INSERT INTO t (id, c_{set}) SELECT max(id) + 1, _{set} X'{all}' FROM t");
+        client.query_drop(sql).unwrap();
+    }
+    copy.read(None).unwrap();
+    copy.check("bytes");
+}
+
+/// Each change of the table either makes no difference that is not in the log, or is reported.
+#[test]
+fn changes_of_the_table_are_followed_or_reported() {
+    let both_lost = [
+        "TRUNCATE t",
+        "TRUNCATE TABLE t; INSERT INTO t VALUES (1, 1, 'a')",
+        "DROP TABLE t; CREATE TABLE t (id int PRIMARY KEY, n int, v varchar(20))",
+        "ALTER TABLE t ADD COLUMN c int DEFAULT 5",
+        "ALTER TABLE t ADD COLUMN c int NOT NULL",
+        "ALTER TABLE t ADD COLUMN c int DEFAULT 5; ALTER TABLE t ALTER c DROP DEFAULT",
+        "ALTER TABLE t ADD COLUMN c int AS (n + 1) STORED",
+        "ALTER TABLE t ADD COLUMN c int AS (n + 1) VIRTUAL",
+        "ALTER TABLE t ADD COLUMN c int UNIQUE AUTO_INCREMENT",
+        "ALTER TABLE t MODIFY n varchar(20)",
+        "ALTER TABLE t MODIFY n smallint",
+        "ALTER TABLE t MODIFY n int unsigned",
+        "ALTER TABLE t MODIFY v varchar(12)",
+        "ALTER TABLE t MODIFY v varchar(20) CHARACTER SET latin1",
+        "ALTER TABLE t MODIFY n bigint, MODIFY v varchar(5)",
+        "ALTER TABLE t MODIFY n smallint; ALTER TABLE t MODIFY n int",
+        "ALTER TABLE t CHANGE v w varchar(20)",
+        "ALTER TABLE t CHANGE v w varchar(20); ALTER TABLE t CHANGE w v varchar(20)",
+        "ALTER TABLE t RENAME COLUMN v TO w",
+        "ALTER TABLE t ADD c int; UPDATE t SET c = 1; ALTER TABLE t DROP c; ALTER TABLE t ADD c int",
+        "ALTER TABLE t DROP v; ALTER TABLE t ADD v varchar(20)",
+        "ALTER TABLE t DROP v, ADD v varchar(20)",
+        "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (id, v)",
+        "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (n)",
+        "RENAME TABLE t TO u; CREATE TABLE t LIKE u",
+        "ALTER TABLE t RENAME TO u; RENAME TABLE u TO t",
+        "SET sql_log_bin = 0; ALTER TABLE t ADD c int",
+        "SET sql_log_bin = 0; ALTER TABLE t MODIFY n bigint",
+        "SET binlog_row_image = 'MINIMAL'; UPDATE t SET n = 5 WHERE id = 1",
+        "SET binlog_row_image = 'NOBLOB'; ALTER TABLE t MODIFY v text; UPDATE t SET n = 5 WHERE id = 1",
+        "SET binlog_format = 'STATEMENT'; UPDATE t SET n = 5 WHERE id = 1",
+        "CREATE TABLE p (id int PRIMARY KEY); SET foreign_key_checks = 0; \
+         ALTER TABLE t ADD FOREIGN KEY (n) REFERENCES p (id) ON DELETE SET NULL",
+        "ALTER TABLE t PARTITION BY RANGE (id) (PARTITION a VALUES LESS THAN (5), \
+         PARTITION b VALUES LESS THAN MAXVALUE); ALTER TABLE t TRUNCATE PARTITION a",
+        "ALTER TABLE t PARTITION BY RANGE (id) (PARTITION a VALUES LESS THAN (5), \
+         PARTITION b VALUES LESS THAN MAXVALUE); ALTER TABLE t DROP PARTITION a",
+        "ALTER TABLE t PARTITION BY RANGE (id) (PARTITION a VALUES LESS THAN (5), \
+         PARTITION b VALUES LESS THAN MAXVALUE); CREATE TABLE x (id int PRIMARY KEY, n int, \
+         v varchar(20)) CHARACTER SET utf8mb3; ALTER TABLE t EXCHANGE PARTITION a WITH TABLE x",
+    ];
+    let both_followed = [
+        "ALTER TABLE t ADD COLUMN c int; INSERT INTO t VALUES (50, 1, 'x', 5)",
+        "INSERT INTO t VALUES (51, 1, 'x'); ALTER TABLE t ADD COLUMN c int; \
+         UPDATE t SET c = 7 WHERE id = 3",
+        "INSERT INTO t VALUES (51, 1, 'x'); ALTER TABLE t ADD c int AFTER id, ADD d text FIRST; \
+         INSERT INTO t VALUES ('q', 52, 8, 1, 'x')",
+        "INSERT INTO t VALUES (51, 1, 'x'); ALTER TABLE t DROP COLUMN n; INSERT INTO t VALUES (52, 'y')",
+        "INSERT INTO t VALUES (51, 1, 'x'); ALTER TABLE t MODIFY n int AFTER v; \
+         INSERT INTO t VALUES (52, 'y', 2)",
+        "INSERT INTO t VALUES (51, 1, 'x'); ALTER TABLE t MODIFY v varchar(300); \
+         INSERT INTO t VALUES (52, 1, repeat('x', 300))",
+        "INSERT INTO t VALUES (51, 1, 'x'); ALTER TABLE t MODIFY v longtext; \
+         INSERT INTO t VALUES (52, 1, repeat('x', 30000))",
+        "INSERT INTO t VALUES (51, -1, 'x'); ALTER TABLE t MODIFY n bigint NOT NULL; \
+         INSERT INTO t VALUES (52, 10000000000, 'x')",
+        "INSERT INTO t VALUES (51, -1, 'ä'); ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4; \
+         INSERT INTO t VALUES (52, 1, '𝄞')",
+        "ALTER TABLE t ADD a int FIRST; INSERT INTO t VALUES (5, 51, 1, 'x'); \
+         ALTER TABLE t ADD b text AFTER n, MODIFY v varchar(50) FIRST; \
+         INSERT INTO t VALUES ('v', 6, 52, 2, 'b'); ALTER TABLE t DROP n, ADD (c int, d int); \
+         INSERT INTO t VALUES ('v', 7, 53, 'b', 8, 9); ALTER TABLE t DROP c; UPDATE t SET d = 1",
+        "ALTER TABLE t MODIFY n int NOT NULL DEFAULT 3, ALTER v SET DEFAULT 'q'; \
+         INSERT INTO t (id) VALUES (53)",
+        "ALTER TABLE t ADD INDEX i (n), ADD UNIQUE (v), COMMENT 'more'; DROP INDEX i ON t; \
+         CREATE INDEX j ON t (v); UPDATE t SET n = n + 1",
+        "OPTIMIZE TABLE t; ANALYZE TABLE t; ALTER TABLE t FORCE; UPDATE t SET n = 0",
+        "INSERT INTO t VALUES (51, 1, 'x'); ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 3; \
+         INSERT INTO t VALUES (52, 1, 'x'); ALTER TABLE t REMOVE PARTITIONING",
+        "ALTER TABLE t ADD c enum('a', 'b'), ADD d decimal(5, 2), ADD e datetime; \
+         UPDATE t SET c = 'b', d = 1.5, e = '2024-01-02 03:04:05'",
+        "CREATE TABLE x (id int PRIMARY KEY); INSERT INTO x VALUES (1); TRUNCATE x; DROP TABLE x; \
+         DELETE FROM t WHERE id = 2",
+        "CREATE TEMPORARY TABLE t (a int); INSERT INTO t VALUES (1); DROP TEMPORARY TABLE t; \
+         DELETE FROM t WHERE id = 2",
+        "CREATE TABLE x AS SELECT * FROM t; INSERT INTO x SELECT id + 100, n, v FROM t; \
+         INSERT INTO t SELECT id + 100, n, v FROM t",
+        "CREATE TABLE IF NOT EXISTS t (a int); DELETE FROM t WHERE id = 3",
+        "CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET NEW.n = 77; UPDATE t SET v = 'z' WHERE id = 4",
+        "CREATE PROCEDURE pr() INSERT INTO t VALUES (60, 1, 'p'); CALL pr()",
+        "REPLACE INTO t VALUES (1, 100, 'new'); INSERT INTO t VALUES (2, 1, 'x') ON DUPLICATE KEY \
+         UPDATE n = 55; INSERT IGNORE INTO t VALUES (3, 1, 'no')",
+        "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p SELECT id FROM t; \
+         ALTER TABLE t ADD FOREIGN KEY (id) REFERENCES p (id); DELETE FROM t WHERE id = 6",
+        "SET sql_log_bin = 0; ALTER TABLE t COMMENT 'no matter'; SET sql_log_bin = 1; \
+         DELETE FROM t WHERE id = 6",
+    ];
+    let maria_lost = [
+        "CREATE OR REPLACE TABLE t (id int PRIMARY KEY, n int, v varchar(20))",
+        "ALTER TABLE t ADD SYSTEM VERSIONING",
+        "ALTER IGNORE TABLE t ADD UNIQUE (n)",
+    ];
+    let maria_followed = [
+        "ALTER ONLINE TABLE t ADD c int, ALGORITHM=INSTANT; DELETE FROM t WHERE id = 2",
+        "SET STATEMENT lock_wait_timeout = 5 FOR ALTER TABLE t ADD c int; DELETE FROM t WHERE id = 2",
+        "INSERT INTO t VALUES (70, 1, 'x') RETURNING id; DELETE FROM t WHERE id = 2 RETURNING n",
+        "ALTER TABLE t MODIFY n int INVISIBLE; DELETE FROM t WHERE id = 2",
+        "CREATE SEQUENCE s; SELECT nextval(s); INSERT INTO t VALUES (70, nextval(s), 'x')",
+    ];
+    let mysql_followed = [
+        "ALTER TABLE t ALTER COLUMN n SET INVISIBLE; DELETE FROM t WHERE id = 2",
+        "ALTER TABLE t ADD COLUMN c int, ALGORITHM=INSTANT; UPDATE t SET c = 5; \
+         ALTER TABLE t DROP COLUMN c, ALGORITHM=INSTANT; INSERT INTO t VALUES (70, 1, 'x')",
+        "SET binlog_row_value_options = 'PARTIAL_JSON'; ALTER TABLE t ADD j json; \
+         UPDATE t SET j = '{\"a\":[1,2,3],\"b\":\"text that is long enough to be worth it\"}'; \
+         UPDATE t SET j = JSON_SET(j, '$.a[1]', 9), n = 2; UPDATE t SET j = JSON_REMOVE(j, '$.a[0]')",
+        "CREATE INDEX f ON t ((n * 2)); DELETE FROM t WHERE id = 2",
+    ];
+    let (mut lost, mut followed) = (both_lost.to_vec(), both_followed.to_vec());
+    if is_maria() {
+        lost.extend(maria_lost);
+        followed.extend(maria_followed);
+    } else {
+        followed.extend(mysql_followed);
+    }
+    let all = lost.iter().map(|s| (s, false)).chain(followed.iter().map(|s| (s, true)));
+    let mut wrong = vec![];
+    for (sql, followed) in all {
+        let db = Database::new();
+        db.run(
+            "CREATE TABLE t (id int PRIMARY KEY, n int, v varchar(20)) CHARACTER SET utf8mb3;\n\
+             INSERT INTO t SELECT 1, 1, '1abc' UNION SELECT 2, 2, '2abc' UNION SELECT 3, 3, '3abc' \
+             UNION SELECT 4, 4, '4abc' UNION SELECT 5, 5, '5abc' UNION SELECT 6, 6, '6abc'",
+        );
+        let mut copy = Follower::new(&db, "t");
+        copy.read(None).unwrap();
+        let mut client = db.client();
+        for sql in sql.split("; ") {
+            let result = client.query_iter(sql).map(drop);
+            result.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        match copy.read(None) {
+            Err(e) if followed => wrong.push(format!("{sql}: {e}")),
+            // Nor could a new copy be followed.
+            Err(e) if e.message.contains("foreign key") => {
+                assert_eq!(e.class, ErrorClass::Config, "{sql}: {e}")
+            }
+            Err(e) => assert_eq!(e.class, ErrorClass::PositionLost, "{sql}: {e}"),
+            Ok(_) if !followed => wrong.push(format!("{sql}: nobody noticed")),
+            Ok(_) => {
+                // Columns may have come or gone, which the copy only learns with each row.
+                db.run("UPDATE t SET v = concat('z', id)");
+                let read = copy.read(None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert!(!read.is_empty(), "{sql}");
+                copy.check(sql);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An added column shows up in the catalog before it shows up in the log.
+#[test]
+fn a_column_added_while_older_changes_wait_is_followed() {
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY, n int);\nINSERT INTO t VALUES (1, 1)");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    for i in 10..20 {
+        db.run(&format!("INSERT INTO t (id) VALUES ({i})"));
+    }
+    db.run("ALTER TABLE t ADD COLUMN c int;\nINSERT INTO t VALUES (30, 1, 1)");
+    let mut steps = 0;
+    while {
+        copy.read(Some(2)).unwrap();
+        copy.more
+    } {
+        steps += 1;
+    }
+    assert!(steps >= 4, "{steps}");
+    // The copy learns about the column with each row.
+    db.run("UPDATE t SET n = id + 100");
+    copy.read(None).unwrap();
+    copy.check("steps");
+}
+
+/// Every way in which rows are told apart, and keys that change.
+#[test]
+fn keys_of_every_kind_work() {
+    let db = Database::new();
+    db.run(
+        "CREATE TABLE a (x varchar(9), y int, v text, PRIMARY KEY (y, x)) CHARACTER SET utf8mb4;\n\
+         INSERT INTO a VALUES ('a', 1, '1'), ('b', 1, '2'), ('c', 2, '3');\n\
+         CREATE TABLE b (v int, k varbinary(9) NOT NULL, n int, UNIQUE (n), UNIQUE (k));\n\
+         INSERT INTO b VALUES (1, 'a', NULL), (2, 'b', 1);\n\
+         CREATE TABLE c (d decimal(5,2) NOT NULL, t datetime(3) NOT NULL, b bit(3) NOT NULL, \
+             v int, UNIQUE (d, t, b));\n\
+         INSERT INTO c VALUES (1.5, '2024-01-02 03:04:05.678', 5, 1)",
+    );
+    let mut copies: Vec<_> = ["a", "b", "c"].map(|t| Follower::new(&db, t)).into();
+    for copy in &mut copies {
+        copy.read(None).unwrap();
+    }
+    db.run(
+        // Only the case differs, so it is the same key for the server but not for others.
+        "UPDATE a SET x = 'A' WHERE x = 'a';\n\
+         UPDATE a SET y = y + 1 ORDER BY y DESC;\n\
+         UPDATE a SET x = 'z' WHERE x = 'b';\nUPDATE a SET x = 'b' WHERE x = 'c';\n\
+         UPDATE a SET x = 'c' WHERE x = 'z';\nDELETE FROM a WHERE x = 'A';\n\
+         UPDATE b SET k = 'c' WHERE k = 'a';\nUPDATE b SET k = 'a' WHERE k = 'b';\n\
+         UPDATE b SET v = 9 WHERE n IS NULL;\nINSERT INTO b VALUES (5, 'b', NULL);\n\
+         UPDATE c SET d = 2, v = 2;\nUPDATE c SET b = 1, v = 3;\nINSERT INTO c VALUES (0, '0001-01-01', 0, 0)",
+    );
+    for copy in &mut copies {
+        copy.read(None).unwrap();
+        copy.check(&copy.table);
+    }
+    db.run("CREATE TABLE d (n int UNIQUE, v text NOT NULL, UNIQUE (v(10)))");
+    let e = Follower::new(&db, "d").read(None).unwrap_err();
+    assert_eq!(e.class, ErrorClass::Config);
+    assert!(e.message.contains("add a primary key"), "{e}");
+}
+
+/// Nothing of a transaction that was undone is seen, and one that was prepared counts from its end.
+#[test]
+fn transactions_count_when_they_are_decided() {
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY, v int);\nCREATE TABLE u (id int PRIMARY KEY, v int)");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    let mut other = Follower::new(&db, "u");
+    other.read(None).unwrap();
+    db.run(
+        "BEGIN;\nINSERT INTO t VALUES (1, 1);\nROLLBACK;\n\
+         BEGIN;\nINSERT INTO t VALUES (2, 2);\nSAVEPOINT a;\nINSERT INTO t VALUES (3, 3);\n\
+         SAVEPOINT \"b `c\";\nINSERT INTO u VALUES (4, 4);\nROLLBACK TO a;\n\
+         INSERT INTO t VALUES (5, 5);\nCOMMIT",
+    );
+    assert_eq!(copy.read(None).unwrap().len(), 2);
+    copy.check("savepoints");
+
+    let id = |n: u32| format!("'{}{n}', X'00FF', 7", db.name);
+    let xa = |n: u32, sql: &str| {
+        let id = id(n);
+        db.run(&format!("XA START {id};\n{sql};\nXA END {id};\nXA PREPARE {id}"));
+    };
+    let before = copy.position.clone();
+    xa(1, "INSERT INTO t VALUES (10, 1), (11, 1);\nINSERT INTO u VALUES (10, 1);\nUPDATE t SET v = 2 WHERE id = 10");
+    xa(2, "INSERT INTO t VALUES (20, 1)");
+    db.run("INSERT INTO t VALUES (30, 1)");
+    assert_eq!(copy.read(None).unwrap().len(), 1);
+    copy.check("prepared");
+    db.run(&format!("INSERT INTO t VALUES (31, 1);\nXA COMMIT {};\nUPDATE t SET v = 9 WHERE id = 11", id(1)));
+    assert_eq!(copy.read(None).unwrap().len(), 5);
+    copy.check("committed");
+    db.run(&format!("XA ROLLBACK {};\nINSERT INTO t VALUES (32, 1)", id(2)));
+    assert_eq!(copy.read(None).unwrap().len(), 1);
+    copy.check("rolled back");
+    other.read(None).unwrap();
+    other.check("the other table");
+    // All of it at once, and in small steps.
+    for max in [None, Some(1)] {
+        let mut again = Follower::new(&db, "t");
+        again.position = before.clone();
+        again.rows = [2, 5].map(|i| (vec![Cell::Int(i)], vec![Cell::Int(i), Cell::Int(i)])).into();
+        while {
+            again.read(max).unwrap();
+            again.more
+        } {}
+        again.check("at once");
+    }
+    let id = id(3);
+    db.run(&format!("XA START {id};\nINSERT INTO t VALUES (40, 1);\nXA END {id};\nXA COMMIT {id} ONE PHASE"));
+    assert_eq!(copy.read(None).unwrap().len(), 1);
+}
+
+/// One that was prepared before the first copy is waited for, since nobody could tell that it is
+/// missing.
+#[test]
+fn a_prepared_transaction_delays_the_first_copy() {
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY)");
+    let id = format!("'{}'", db.name);
+    db.run(&format!("XA START {id};\nINSERT INTO t VALUES (1);\nXA END {id};\nXA PREPARE {id}"));
+    let e = Follower::new(&db, "t").read(None).unwrap_err();
+    assert_eq!(e.class, ErrorClass::Transient, "{e}");
+    db.run(&format!("XA COMMIT {id}"));
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    assert_eq!(copy.rows.len(), 1);
+}
+
+/// Tables of MariaDB with columns that nobody sees.
+#[test]
+fn tables_with_hidden_columns() {
+    let db = Database::new();
+    if !is_maria() {
+        db.run(
+            "SET SESSION sql_generate_invisible_primary_key = ON;\n\
+             CREATE TABLE t (v int, w int AS (v + 1) VIRTUAL, x int AS (v + 2) STORED);\n\
+             CREATE INDEX f ON t ((v * 2));\nINSERT INTO t (v) VALUES (1), (2)",
+        );
+        let mut copy = Follower::new(&db, "t");
+        copy.read(None).unwrap();
+        db.run("UPDATE t SET v = 5 WHERE v = 1;\nINSERT INTO t (v) VALUES (7);\nDELETE FROM t WHERE v = 2");
+        assert_eq!(copy.read(None).unwrap().len(), 3);
+        copy.check("t");
+        return;
+    }
+    db.run(
+        "CREATE TABLE long_key (id int PRIMARY KEY, v text, w text, UNIQUE (v), UNIQUE (w, v));\n\
+         INSERT INTO long_key VALUES (1, 'a', 'b');\n\
+         CREATE TABLE implicit (id int PRIMARY KEY, v int) WITH SYSTEM VERSIONING;\n\
+         INSERT INTO implicit VALUES (1, 1), (2, 2), (3, 3);\nUPDATE implicit SET v = 7 WHERE id = 2;\n\
+         CREATE TABLE explicit (id int PRIMARY KEY, v int, \
+             a timestamp(6) GENERATED ALWAYS AS ROW START INVISIBLE, \
+             b timestamp(6) GENERATED ALWAYS AS ROW END INVISIBLE, w int, \
+             PERIOD FOR SYSTEM_TIME (a, b)) WITH SYSTEM VERSIONING;\n\
+         INSERT INTO explicit (id, v, w) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);\n\
+         CREATE TABLE numbered (id int PRIMARY KEY, v int, \
+             a bigint unsigned GENERATED ALWAYS AS ROW START, \
+             b bigint unsigned GENERATED ALWAYS AS ROW END, w int, \
+             PERIOD FOR SYSTEM_TIME (a, b)) WITH SYSTEM VERSIONING;\n\
+         INSERT INTO numbered (id, v, w) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)",
+    );
+    let mut copy = Follower::new(&db, "long_key");
+    copy.read(None).unwrap();
+    db.run("INSERT INTO long_key VALUES (2, 'b', 'c');\nUPDATE long_key SET v = 'q' WHERE id = 1");
+    copy.read(None).unwrap();
+    copy.check("long_key");
+    db.run("ALTER TABLE long_key ADD c int;\nINSERT INTO long_key VALUES (3, 'c', 'c', 3);\nALTER TABLE long_key DROP INDEX v;\nUPDATE long_key SET c = 5");
+    copy.read(None).unwrap();
+    copy.check("without one");
+    for table in ["implicit", "explicit", "numbered"] {
+        let mut copy = Follower::new(&db, table);
+        copy.read(None).unwrap_or_else(|e| panic!("{table}: {e}"));
+        assert_eq!(copy.rows.len(), 3);
+        db.run(&format!(
+            "UPDATE {table} SET v = v + 1;\nDELETE FROM {table} WHERE id = 1;\n\
+             UPDATE {table} SET id = 9 WHERE id = 3;\nINSERT INTO {table} (id, v) VALUES (4, 4);\n\
+             REPLACE INTO {table} (id, v) VALUES (2, 22);\nDELETE FROM {table} WHERE id = 4;\n\
+             INSERT INTO {table} (id, v) VALUES (4, 5)"
+        ));
+        copy.read(None).unwrap_or_else(|e| panic!("{table}: {e}"));
+        copy.check(table);
+        db.run(&format!("DELETE HISTORY FROM {table};\nUPDATE {table} SET v = 0 WHERE id = 4"));
+        copy.read(None).unwrap_or_else(|e| panic!("{table}: {e}"));
+        copy.check(table);
+    }
+}
