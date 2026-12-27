@@ -529,7 +529,7 @@ pub fn first_copy((settings, options, tables, cancel): Read) -> Result<Box<dyn S
     clear_slots(&mut db, &hash)?;
 
     let settings = db.same_server();
-    let explain = |e| replication_error(e, &settings.user);
+    let explain = |e| replication_error(e, &settings.server.user);
     let mut replication = Connection::replication(&settings, cancel).map_err(explain)?;
     let _guard = replication.cut_on(cancel)?;
     let (system, timeline) = identify(&mut replication)?;
@@ -606,7 +606,7 @@ impl Snapshot for FirstCopy {
                 "SELECT pg_copy_logical_replication_slot({}, {new}, false)",
                 literal(&temporary)
             );
-            db.batch(&copy).map_err(|e| replication_error(e, &self.view.settings.user))?;
+            db.batch(&copy).map_err(|e| replication_error(e, &self.view.settings.server.user))?;
             slot.1 = None;
             let drop = format!("SELECT pg_drop_replication_slot({})", literal(&temporary));
             slot.0.batch(&drop)?;
@@ -758,7 +758,7 @@ fn follow(
     }
 
     let settings = db.same_server();
-    let explain = |e| replication_error(e, &settings.user);
+    let explain = |e| replication_error(e, &settings.server.user);
     let mut replication = Connection::replication(&settings, cancel).map_err(explain)?;
     let _guard = replication.cut_on(cancel)?;
     let (system, timeline) = identify(&mut replication)?;

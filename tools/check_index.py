@@ -13,8 +13,8 @@ name, and `all`.
 An entry with `stores = true` has tests for object stores (tests/cloud.rs). CI runs them with a server
 from tools/cloud_service.py.
 
-An entry may have a [connector.service] table, for a server its tests need (tools/service.py starts
-it, one job for each version):
+An entry may have [[connector.service]] tables, for servers its tests need (tools/service.py starts
+one of them in each job, and there is a job for each version, so all versions must differ):
 
     image = "postgres"                     Docker image, without a tag
     versions = ["15", "16"]                its tags
@@ -101,6 +101,21 @@ def service_problems(service):
     return errors
 
 
+def all_service_problems(services):
+    if not isinstance(services, list):
+        return ["services must be written as [[connector.service]]"]
+    errors = [problem for service in services for problem in service_problems(service)]
+    if errors:
+        return errors
+    for key, all_of_them in [
+        ("versions", [v for s in services for v in s["versions"]]),
+        ("variable", [s["variable"] for s in services]),
+    ]:
+        if len(set(all_of_them)) < len(all_of_them):
+            errors.append(f"two services have the same {key}")
+    return errors
+
+
 def choice_problems(root, names):
     """The button that starts a release offers what its workflow file lists."""
     path = os.path.join(root, ".github", "workflows", "release.yml")
@@ -149,7 +164,7 @@ def problems(root):
         if entry.get("stores", True) is not True:
             errors.append(f"{where}: stores must be true or left out")
         if "service" in entry:
-            errors += [f"{where}: {p}" for p in service_problems(entry["service"])]
+            errors += [f"{where}: {p}" for p in all_service_problems(entry["service"])]
         if path != f"connectors/{name}":
             errors.append(f"{where}: path must be connectors/{name}, got {path!r}")
         if name not in connector_dirs(root):

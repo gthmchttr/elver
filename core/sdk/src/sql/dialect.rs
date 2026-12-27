@@ -19,6 +19,25 @@ pub struct Stage {
     pub direct: bool,
 }
 
+/// Whether statements that change tables, such as `CREATE` and `ALTER`, belong to a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ddl {
+    InTransaction,
+    /// Each of them commits what is open and then itself, as in MySQL. Core runs them before the
+    /// transaction then, and commits a load that moves no rows with [`Dialect::publish`]. Needs
+    /// [`Dialect::mark`] and [`Dialect::marked`] too.
+    Separate,
+}
+
+/// `new` takes the name `target`. The table that has it now becomes `old`, a name never used before.
+#[derive(Debug, Clone)]
+pub struct Swap {
+    pub new: Table,
+    pub target: Table,
+    /// `None` if there is no such table.
+    pub old: Option<Table>,
+}
+
 /// One connection to a database, and how that database differs from the others.
 ///
 /// The lock, the transaction and the receipts must all live on this connection: if it is lost, the
@@ -78,9 +97,20 @@ pub trait Dialect: Send + 'static {
     fn ignores_case(&self) -> bool {
         false
     }
+    /// The same for the names of tables and namespaces, where the database tells them apart another
+    /// way than those of columns.
+    fn ignores_case_of_tables(&self) -> bool {
+        self.ignores_case()
+    }
 
     // Transactions.
 
+    /// With [`Separate`](Ddl::Separate), these run in the transaction and must not change any
+    /// table: [`append`](Self::append), [`merge`](Self::merge), [`clear`](Self::clear), and writers
+    /// of a direct append.
+    fn ddl(&self) -> Ddl {
+        Ddl::InTransaction
+    }
     /// If [`writer`](Self::writer) already opened a transaction for staging, do nothing.
     fn begin(&mut self) -> Result<()> {
         self.execute("BEGIN", &[])
@@ -99,6 +129,21 @@ pub trait Dialect: Send + 'static {
 
     // Tables.
 
+    /// Makes the table [`RECEIPTS`](super::RECEIPTS). Another may do it with other types, but with
+    /// the same columns and key.
+    fn create_receipts(&mut self, table: &Table) -> Result<()> {
+        let ty = |t| self.type_name(&t);
+        let (text, int, bool) = (ty(ColumnType::Text), ty(ColumnType::Int64), ty(ColumnType::Bool));
+        let sql = format!(
+            "CREATE TABLE {} (\"pipeline\" {text} NOT NULL, \"target\" {text} NOT NULL, \
+             \"run_id\" {text} NOT NULL, \"chunk\" {int} NOT NULL, \"last\" {bool} NOT NULL, \
+             \"rows\" {int} NOT NULL, \"state\" {text} NOT NULL, \"seq\" {int} NOT NULL, \
+             \"committed_at\" TIMESTAMP WITH TIME ZONE NOT NULL, \
+             PRIMARY KEY (\"pipeline\", \"target\", \"run_id\", \"chunk\"))",
+            table.sql()
+        );
+        self.execute(&sql, &[])
+    }
     /// `key` is only given for tables created by a merge, where it is known to be unique. Leave the
     /// primary key out if merging is faster without, or if it would block [`alter`](Self::alter):
     /// DuckDB cannot widen a column that is part of one.
@@ -189,12 +234,40 @@ pub trait Dialect: Send + 'static {
         self.drop_table(target)?;
         self.rename(new, target)
     }
+    /// Only for [`Separate`](Ddl::Separate). Renames all of these tables in one step that happens
+    /// completely or not at all, whatever dies meanwhile: this is the commit of a load. Must fail
+    /// with `CommitUnknown`, unless the database itself said that it did not do it.
+    fn publish(&mut self, _swaps: &[Swap]) -> Result<()> {
+        Err(Error::fatal("this dialect cannot rename tables in one step"))
+    }
+    /// Only for [`Separate`](Ddl::Separate). Writes `token` on a table, such as in its comment,
+    /// instead of an earlier one. It must stay there when the table is renamed, and must not keep it
+    /// from being swapped later.
+    fn mark(&mut self, _table: &Table, _token: &str) -> Result<()> {
+        Err(Error::fatal("this dialect cannot mark tables"))
+    }
+    /// The token on a table, if there is such a table and it has one.
+    fn marked(&mut self, _table: &Table) -> Result<Option<String>> {
+        Err(Error::fatal("this dialect cannot mark tables"))
+    }
     fn clear(&mut self, target: &Table) -> Result<()> {
         self.execute(&format!("DELETE FROM {}", target.sql()), &[])
     }
 
     // Expressions.
 
+    /// Counts `what`: a column, or `*`.
+    fn count_of(&self, what: &str) -> String {
+        format!("count({what})")
+    }
+    /// A number or truth value as text.
+    fn as_text(&self, value: &str) -> String {
+        format!("CAST({value} AS {})", self.type_name(&ColumnType::Text))
+    }
+    /// The `ORDER BY` term that puts the highest first and nulls last.
+    fn newest(&self, value: &str) -> String {
+        format!("{value} DESC NULLS LAST")
+    }
     /// Only called if the types differ, and `to` holds every value of `from`.
     fn cast(&self, value: &str, _from: &ColumnType, to: &ColumnType) -> String {
         format!("CAST({value} AS {})", self.type_name(to))

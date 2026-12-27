@@ -32,7 +32,7 @@ stores = true
 name = "postgres"
 path = "connectors/postgres"
 
-[connector.service]
+[[connector.service]]
 image = "postgres"
 versions = ["15", "16", "17", "18", "19"]
 port = 5432

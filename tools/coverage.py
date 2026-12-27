@@ -70,16 +70,16 @@ def changed(base, head, root=ROOT):
 
 def jobs(names, root=ROOT):
     known = service.services(root)
-    versions = {name: s["versions"][-1] for name, s in known.items() if s}
+    versions = {name: found[0]["versions"][-1] for name, found in known.items() if found}
     return [{"project": name, "version": versions.get(name, ""), **service.store(name, root)} for name in names]
 
 
 def measure(name, root=ROOT):
     if name not in projects(root):
         raise Failed(f"there is no project {name}")
-    wanted = service.services(root).get(name)
-    if wanted and not os.environ.get(wanted["variable"]):
-        raise Failed(f"the tests of {name} need a server: set {wanted['variable']}")
+    variables = [s["variable"] for s in service.services(root).get(name, [])]
+    if variables and not any(map(os.environ.get, variables)):
+        raise Failed(f"the tests of {name} need a server: set {' or '.join(variables)}")
     out = os.path.join(root, RESULTS)
     os.makedirs(out, exist_ok=True)
     # One directory for all would show the tests of core connectors that they do not expect.

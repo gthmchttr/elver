@@ -12,6 +12,7 @@ pub mod lane;
 pub mod reject;
 pub mod rows;
 mod serve;
+pub mod server;
 pub mod sql;
 pub mod traits;
 

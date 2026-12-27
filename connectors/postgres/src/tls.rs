@@ -1,6 +1,7 @@
 //! Encryption, with the meaning every Postgres client gives to `sslmode`.
 
-use crate::settings::{Settings, Tls};
+use crate::settings::Settings;
+use elver_sdk::server::Tls;
 use elver_sdk::{Error, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{verify_server_name, WebPkiServerVerifier};
@@ -23,7 +24,7 @@ pub fn config(settings: &Settings) -> Result<ClientConfig> {
         .map_err(failed)?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
-    let mut config = match &settings.client_cert {
+    let mut config = match &settings.server.client_cert {
         Some((cert, key)) => {
             let key = PrivateKeyDer::from_pem_file(key)
                 .map_err(|e| Error::config(format!("cannot read sslkey {}: {e}", key.display())))?;
@@ -60,12 +61,12 @@ struct Verifier {
 impl Verifier {
     fn new(settings: &Settings, provider: Arc<CryptoProvider>) -> Result<Self> {
         let algorithms = provider.signature_verification_algorithms;
-        let mode = settings.tls;
+        let mode = settings.server.tls;
         if !matches!(mode, Tls::VerifyCa | Tls::VerifyFull) {
             return Ok(Self { mode, chain: None, named: vec![], algorithms });
         }
         let mut roots = RootCertStore::empty();
-        let named = match &settings.root_cert {
+        let named = match &settings.server.root_cert {
             Some(path) => certificates(path, "sslrootcert")?,
             None => vec![],
         };
