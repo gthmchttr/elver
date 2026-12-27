@@ -31,8 +31,8 @@
 //! will commit, a lone append needs no staging. See [`Dialect::direct`].
 //!
 //! **Staging tables** are named after the target and the run, with a random part, so that no name is
-//! ever used twice. Taking the lock drops those of other
-//! runs for the same target; those of other targets belong to someone who may be alive.
+//! ever used twice. Taking the lock drops those of other runs for the same target; those of other
+//! targets belong to someone who may be alive.
 
 mod apply;
 mod dialect;
