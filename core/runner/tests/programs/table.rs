@@ -232,6 +232,10 @@ impl Source for Dir {
                 est_rows: Some(t.rows.len() as u64),
                 est_bytes: None,
                 filter,
+                resume: Resume {
+                    refused: self.fault("forgets").then(|| "it remembers no changes".into()),
+                    note: None,
+                },
             })
         };
         tables.into_iter().map(info).collect()

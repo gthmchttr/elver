@@ -34,6 +34,8 @@ What stays in the connector: how to talk to its system, its types, and its faste
 - Partitions are disjoint, cover everything requested, and are safe to read at the same time.
 - Return `Ok` from `read` only if every row was sent or rejected. Never skip a row silently. Say where a rejected row is, and add its content if `keeps_rejected()`; messages never contain values.
 - A SQL source has the setting `where`: add `Where::setting()`, read it with `config.each(Where::read)`, and put `Where::and` into every statement about the rows: partitions, their ranges and the bounds of the cursor. Call `Where::check` in `open`, before any other use, and in `discover`, which returns `Where::told`; an estimate of all rows is then wrong. Checking must run nothing: see whether the library executes a statement when it prepares several. If reading changes cannot respect it, set `no_resume` and refuse it in `open`.
+- A source that reads changes says in `discover`, as `StreamInfo::resume`, what is missing for that on the server or in a table, and what users must keep in mind, such as how long the server keeps its log. `elver check` and `elver plan` show both before anything is loaded.
+- A source that must keep changes until its lanes ask for them writes them to an `elver_sdk::spool::Spool`, a temporary file.
 - For changes: complete rows only, one sequence per stream, higher means later. A changed key is a delete plus an upsert.
 - If a position is no longer available, fail with `PositionLost`. Never continue from the nearest one.
 - `acknowledge` may be repeated or late, and may carry an older position.

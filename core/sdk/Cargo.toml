@@ -18,10 +18,13 @@ serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
+tempfile = { version = "3", optional = true }
 
 [features]
 # Encrypted connections to a server, see `server::Stream`.
 net = ["dep:rustls", "dep:rustls-native-certs", "dep:socket2"]
+# Changes that wait in a temporary file, see `spool::Spool`.
+spool = ["dep:tempfile"]
 
 [dev-dependencies]
 rusqlite = { version = "0.44.0", features = ["bundled"] }

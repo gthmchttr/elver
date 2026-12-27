@@ -554,7 +554,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -577,6 +576,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

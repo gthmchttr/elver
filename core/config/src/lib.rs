@@ -82,6 +82,11 @@ impl Pipeline {
         settings.into_iter().any(|s| s.get("where").is_some_and(|w| !w.is_null()))
     }
 
+    /// Whether a stream is set to go on where the last read ended.
+    pub fn resumes(&self) -> bool {
+        self.streams.iter().any(|s| s.read == Some(Read::Resume))
+    }
+
     /// The connector for this role.
     pub fn end(&self, role: Role) -> &Endpoint {
         match role {

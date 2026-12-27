@@ -202,11 +202,13 @@ pub(crate) fn plan(
     Ok(Plan { pipeline: pipeline.name.clone(), lanes: lanes.max(1), units: out, names })
 }
 
-/// What is wrong with the filters of the streams that a pipeline loads.
-pub fn wrong_filters(pipeline: &Pipeline, found: &[StreamInfo]) -> Vec<Failure> {
+/// What the source refuses of the streams that a pipeline loads: their filters, and to resume them.
+pub fn refusals(pipeline: &Pipeline, found: &[StreamInfo]) -> Vec<Failure> {
     let streams = expand(&pipeline.streams, found, &Names::default(), &mut vec![]);
-    let wrong = streams.iter().filter_map(|(_, info)| {
-        let why = info.filter.as_ref()?.refused.clone()?;
+    let wrong = streams.iter().filter_map(|(s, info)| {
+        let filter = info.filter.as_ref().and_then(|f| f.refused.as_ref());
+        let resume = info.resume.refused.as_ref().filter(|_| s.read == Some(Read::Resume));
+        let why = filter.or(resume)?.clone();
         Some(Failure::early(Some(&label(&info.id)), Error::config(why)))
     });
     wrong.collect()
@@ -412,7 +414,15 @@ impl Planner<'_> {
         choices.push(choice("read", describe(&read), &why));
         match &read {
             Read::Full => self.source.can(Feature::ReadTable)?,
-            Read::Resume => self.source.can(Feature::Resume)?,
+            Read::Resume => {
+                self.source.can(Feature::Resume)?;
+                if let Some(why) = &info.resume.refused {
+                    return Err(Error::config(why.clone()));
+                }
+                if let Some(note) = &info.resume.note {
+                    choices.push(choice("changes", "since the last load", note));
+                }
+            }
             Read::Cursor { column } => {
                 self.source.can(Feature::ReadTable)?;
                 self.source.can(Feature::Cursor)?;
@@ -819,6 +829,7 @@ mod tests {
             est_rows: None,
             est_bytes: Some(1),
             filter: None,
+            resume: Default::default(),
         }
     }
     fn go(
@@ -1059,6 +1070,28 @@ mod tests {
         assert!(plan.units[0].streams.iter().all(|s| s.read == Read::Resume));
         p.streams[1].read = Some(Read::Full);
         assert!(go(&p, &[], &[], &found).unwrap_err()[0].what.contains("mix"));
+    }
+
+    #[test]
+    fn what_resuming_lacks_is_said_before_the_load() {
+        let mut info = table(id(None, "t"), &["id"]);
+        info.resume.note = Some("kept for a day".into());
+        let mut p = pipeline(vec![wanted(id(None, "t"))]);
+        let shown = |p: &Pipeline, info: &StreamInfo| {
+            let plan = go(p, &[], &[], std::slice::from_ref(info))?;
+            let choices = plan.units[0].streams[0].choices.iter();
+            Ok(choices.filter(|c| c.what == "changes").map(|c| c.why.clone()).collect::<Vec<_>>())
+        };
+        assert!(shown(&p, &info).unwrap().is_empty());
+        p.streams[0].read = Some(Read::Resume);
+        assert_eq!(shown(&p, &info).unwrap(), ["kept for a day"]);
+        info.resume.refused = Some("no log".into());
+        let failed: Result<_, Vec<Failure>> = shown(&p, &info);
+        assert_eq!(failed.unwrap_err()[0].what, "no log");
+        assert_eq!(refusals(&p, std::slice::from_ref(&info))[0].what, "no log");
+        p.streams[0].read = None;
+        shown(&p, &info).unwrap();
+        assert!(refusals(&p, &[info]).is_empty());
     }
 
     #[test]

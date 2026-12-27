@@ -10,7 +10,7 @@ use crate::{
 };
 use elver_config::{Limit, Pipeline, Read};
 use elver_protocol::{Error, ErrorClass, Request, Response, Role, SchemaChange};
-use elver_runner::{wrong_filters, Cancel, Choice, Event, Failure, Plan, Runner, StreamPlan, ALL};
+use elver_runner::{refusals, Cancel, Choice, Event, Failure, Plan, Runner, StreamPlan, ALL};
 use serde_json::{json, Value};
 use std::fmt::Write;
 use std::path::Path;
@@ -31,8 +31,8 @@ pub fn check(
         let role = ends[i].0;
         let connector = Connector::configured(connectors, pipeline, role, cancel)?;
         connector.call(Request::Check)?;
-        if role == Role::Source && pipeline.filters() {
-            check_filters(pipeline, &connector)?;
+        if role == Role::Source && (pipeline.filters() || pipeline.resumes()) {
+            check_streams(pipeline, &connector)?;
         }
         Ok::<_, Error>(connector)
     };
@@ -144,13 +144,14 @@ pub fn check(
     Ok(if code == 0 { Outcome::said(printed) } else { Outcome(code) })
 }
 
-/// Only the database can tell whether a condition is right, and only for the streams it has.
-fn check_filters(pipeline: &Pipeline, source: &Connector) -> elver_protocol::Result<()> {
+/// Only the database can tell whether a condition is right and whether it keeps what resuming needs,
+/// and only for the streams it has.
+fn check_streams(pipeline: &Pipeline, source: &Connector) -> elver_protocol::Result<()> {
     let found = match source.call(Request::Discover)? {
         Response::Streams { streams } => streams,
         other => return source.unexpected(&other),
     };
-    let wrong = wrong_filters(pipeline, &found).into_iter();
+    let wrong = refusals(pipeline, &found).into_iter();
     let wrong: Vec<_> =
         wrong.map(|f| format!("{}: {}", f.stream.unwrap_or_default(), f.what)).collect();
     match wrong.is_empty() {

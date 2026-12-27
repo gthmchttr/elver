@@ -15,7 +15,7 @@ mod store;
 
 pub use failure::{Changed, Failure};
 pub use lanes::LaneDir;
-pub use plan::{wrong_filters, Choice, Plan, StreamPlan, Unit, ALL};
+pub use plan::{refusals, Choice, Plan, StreamPlan, Unit, ALL};
 pub use process::{Cancel, Connector, Patience};
 pub use store::{CommitRecord, RunRecord, Store, StreamRecord};
 

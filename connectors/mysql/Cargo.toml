@@ -14,7 +14,7 @@ publish = false
 unsafe_code = "forbid"
 
 [dependencies]
-elver-sdk = { path = "../../core/sdk", features = ["net"] }
+elver-sdk = { path = "../../core/sdk", features = ["net", "spool"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "hazmat"] }
 itoa = "1"

@@ -20,11 +20,10 @@ use crate::wire::{array, garbled, Connection};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::ColumnType;
 use elver_sdk::rows::{Column as Builder, Rows};
+use elver_sdk::spool::Spool;
 use elver_sdk::sql::{literal, quote};
 use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Reject, Result};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -63,7 +62,7 @@ pub struct Log<'a> {
     /// By table number. `None` for one that nobody asked for.
     current: HashMap<u32, Option<usize>>,
     versions: Vec<Version>,
-    spools: Vec<BufWriter<File>>,
+    spools: Vec<Spool>,
     incomplete: HashMap<(usize, Vec<u8>), Incomplete>,
     /// Changes that lack a value and were followed by another of the same row.
     superseded: HashSet<i64>,
@@ -146,19 +145,13 @@ fn values(packed: &[u8]) -> Result<Vec<Option<&[u8]>>> {
     Ok(all)
 }
 
-fn spool_failed(e: std::io::Error) -> Error {
-    let why = format!("cannot keep changes in the temporary directory: {e}. Set TMPDIR to another");
-    Error::fatal(why)
-}
-
 impl<'a> Log<'a> {
     pub fn new(tracked: &'a [Tracked], sequence: i64) -> Result<Self> {
-        let spool = |_| tempfile::tempfile().map(BufWriter::new).map_err(spool_failed);
         Ok(Self {
             tracked,
             current: HashMap::new(),
             versions: vec![],
-            spools: tracked.iter().map(spool).collect::<Result<_>>()?,
+            spools: tracked.iter().map(|_| Spool::new()).collect::<Result<_>>()?,
             incomplete: HashMap::new(),
             superseded: HashSet::new(),
             sequence,
@@ -410,8 +403,7 @@ impl<'a> Log<'a> {
                 self.superseded.insert(earlier.sequence);
             }
         }
-        let mut record = vec![0; 4];
-        record.extend((version as u32).to_be_bytes());
+        let mut record = (version as u32).to_be_bytes().to_vec();
         record.extend(sequence.to_be_bytes());
         match tuple {
             None => {
@@ -434,9 +426,7 @@ impl<'a> Log<'a> {
                 }
             }
         }
-        let length = u32::try_from(record.len() - 4).map_err(|_| garbled())?;
-        record[..4].copy_from_slice(&length.to_be_bytes());
-        self.spools[stream].write_all(&record).map_err(spool_failed)
+        self.spools[stream].push(&[&record])
     }
 
     /// Does `past` show the last change of every row that lacks a value? Always true if none does.
@@ -548,7 +538,7 @@ impl Past {
 pub struct Changes {
     relations: Vec<Relation>,
     versions: Vec<Version>,
-    spools: Vec<Mutex<File>>,
+    spools: Vec<Mutex<Spool>>,
     superseded: HashSet<i64>,
     /// Converts values as the first copy did.
     db: Mutex<Connection>,
@@ -579,15 +569,10 @@ impl Changes {
         past: Option<Past>,
         db: Connection,
     ) -> Result<Self> {
-        let spool = |w: BufWriter<File>| {
-            let mut file = w.into_inner().map_err(|e| spool_failed(e.into_error()))?;
-            file.rewind().map_err(spool_failed)?;
-            Ok(Mutex::new(file))
-        };
         Ok(Self {
             relations,
             versions: log.versions,
-            spools: log.spools.into_iter().map(spool).collect::<Result<_>>()?,
+            spools: log.spools.into_iter().map(Mutex::new).collect(),
             superseded: log.superseded,
             db: Mutex::new(db),
             past: Mutex::new(past),
@@ -634,18 +619,15 @@ impl Changes {
         let guard = |db: &Connection| db.cut_on(cancel);
         let _db = guard(&*self.db.lock().map_err(|_| garbled())?)?;
         let _past = self.past.lock().map_err(|_| garbled())?.as_ref().map(|p| guard(&p.db));
-        let mut file = self.spools[stream].lock().map_err(|_| garbled())?;
-        let mut spool = BufReader::with_capacity(1 << 20, &mut *file);
+        let mut spool = self.spools[stream].lock().map_err(|_| garbled())?;
+        let mut records = spool.records(0)?;
         let mut rows = out.rows();
-        let (mut batch, mut bytes, mut partial, mut record) = (vec![], 0, vec![], vec![]);
+        let (mut batch, mut bytes, mut partial) = (vec![], 0, vec![]);
         loop {
-            let mut length = [0; 4];
-            let end = spool.fill_buf().map_err(spool_failed)?.is_empty();
-            if !end {
-                spool.read_exact(&mut length).map_err(spool_failed)?;
-                record.resize(u32::from_be_bytes(length) as usize, 0);
-                spool.read_exact(&mut record).map_err(spool_failed)?;
-                let mut m = Message(&record);
+            let record = records.next()?;
+            let end = record.is_none();
+            if let Some(record) = record {
+                let mut m = Message(record);
                 let (version, sequence, kind) = (m.u32()? as usize, m.u64()? as i64, m.byte()?);
                 if kind == b'U' {
                     if !self.superseded.contains(&sequence) {

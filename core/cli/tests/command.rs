@@ -1010,6 +1010,16 @@ fn filters_are_checked_and_shown_before_anything_moves() {
 }
 
 #[test]
+fn whether_changes_can_be_read_is_known_before_anything_moves() {
+    let p = Place::new(9);
+    p.pipeline(0, "streams: [t: { read: resume }]");
+    p.write("a/fault-forgets", "9");
+    has(&p.elver(&["check", "p.yaml"]).code(2).out, &["t: it remembers no changes"]);
+    p.pipeline(0, "streams: [t]");
+    p.elver(&["check", "p.yaml"]).code(0);
+}
+
+#[test]
 fn a_commit_nobody_can_confirm_is_reported_as_unknown() {
     let p = Place::new(9);
     p.fault("b", "commit_exit_after");

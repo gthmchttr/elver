@@ -104,6 +104,7 @@ impl Source for DuckDbSource {
                 est_rows: rows.filter(|_| filter.is_none()),
                 est_bytes: None,
                 filter,
+                resume: Default::default(),
             });
         }
         Ok(found)

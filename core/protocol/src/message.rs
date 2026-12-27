@@ -296,6 +296,25 @@ pub struct StreamInfo {
     pub est_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<Filter>,
+    #[serde(default, skip_serializing_if = "Resume::says_nothing")]
+    pub resume: Resume,
+}
+
+/// What a source knows about [`ReadMode::Resume`] for a stream before it is read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resume {
+    /// Why it is not possible, and what to do about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// What to keep in mind, such as how long the server remembers changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Resume {
+    fn says_nothing(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The settings of a stream say that only some of its rows are read.

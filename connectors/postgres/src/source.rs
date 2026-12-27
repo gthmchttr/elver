@@ -63,6 +63,7 @@ impl Source for PostgresSource {
                 est_rows: r.rows,
                 est_bytes: r.bytes,
                 filter,
+                resume: Default::default(),
             }
         };
         Ok(relations.into_iter().zip(told).map(info).collect())

@@ -359,6 +359,7 @@ impl Source for SqliteSource {
                 est_rows,
                 est_bytes: None,
                 filter,
+                resume: Default::default(),
             });
         }
         if let Some((_, column)) = unused.first() {

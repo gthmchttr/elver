@@ -103,6 +103,7 @@ impl Source for SourceConfig {
             est_rows: Some(self.rows as u64),
             est_bytes: None,
             filter: None,
+            resume: Default::default(),
         }])
     }
     fn open(&self, _: &OpenSpec, _: &Cancel) -> Result<Box<dyn Snapshot>> {
