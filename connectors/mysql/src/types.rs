@@ -95,7 +95,7 @@ fn own(c: &Column) -> T {
     }
 }
 
-fn is_geometry(kind: &str) -> bool {
+pub fn is_geometry(kind: &str) -> bool {
     matches!(
         kind,
         "geometry"
@@ -163,9 +163,19 @@ pub fn name(ty: &T, version: Version, json_as_text: bool) -> String {
     }
 }
 
+/// Whether it is the type that stands for numbers of any size.
+pub fn is_widest(c: &Column) -> bool {
+    c.kind == "decimal" && (c.precision, c.scale) == (Some(NUMERIC.0), Some(NUMERIC.1))
+}
+
+/// Whether its columns need a length of their own to be in an index.
+pub fn is_long(ty: &T) -> bool {
+    matches!(ty, T::Text | T::Binary | T::Json)
+}
+
 /// The type of a new column that is part of an index with these others. Long text cannot be.
 pub fn key_name(ty: &T, others: &[&T], version: Version) -> String {
-    let long = |ty: &T| matches!(ty, T::Text | T::Binary | T::Json);
+    let long = |ty: &T| is_long(ty);
     if !long(ty) {
         return name(ty, version, false);
     }

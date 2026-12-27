@@ -3,10 +3,14 @@
 
 mod catalog;
 mod decode;
+mod encode;
+mod load;
 mod login;
 mod raw;
 mod settings;
+mod sink;
 mod source;
+mod table;
 mod time;
 mod types;
 mod wire;
@@ -53,8 +57,30 @@ impl Connector for MySql {
                  default reject",
             ),
         ]);
+        let mut sink_settings = Settings::list();
+        sink_settings.extend([
+            choice(
+                "bulk",
+                &["auto", "load_data", "insert"],
+                "how rows go in: load_data is the fastest and needs local_infile on the server, \
+                 insert always works; default auto, which takes what the server allows",
+            ),
+            choice(
+                "json_type",
+                &["json", "longtext"],
+                "type of new JSON columns: json is checked and faster to search, but MySQL sorts \
+                 its keys and rounds long numbers; longtext keeps every byte; default json",
+            ),
+            Setting::optional(
+                "lock_timeout",
+                SettingKind::Int,
+                "seconds to wait for others to release the target; default 300",
+            )
+            .between(1, 86_400),
+        ]);
         let capabilities = Capabilities {
             source_settings,
+            sink_settings,
             max_readers: Some(source::LANES as u32),
             default_in_settings: true,
             ..Capabilities::default()
@@ -71,7 +97,18 @@ impl Connector for MySql {
         })?;
         Ok(Box::new(source::MySqlSource { settings: Settings::new(config.all()?)?, options }))
     }
-    fn sink(&self, _config: &Config) -> Result<Box<dyn Sink>> {
-        Err(elver_sdk::Error::fatal("no"))
+    fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
+        let tables = config.each(|c| {
+            Ok(sink::Options {
+                json_as_text: c["json_type"] == "longtext",
+                bulk: match c["bulk"].as_str() {
+                    Some("load_data") => sink::Bulk::LoadData,
+                    Some("insert") => sink::Bulk::Insert,
+                    _ => sink::Bulk::Auto,
+                },
+                lock_timeout: c["lock_timeout"].as_i64().unwrap_or(300),
+            })
+        })?;
+        Ok(Box::new(sink::MySqlSink { settings: Settings::new(config.all()?)?, tables }))
     }
 }

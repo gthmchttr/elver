@@ -408,6 +408,8 @@ impl<D: Dialect> Inner<D> {
         };
         let durable = match load.mode {
             WriteMode::Replace => true,
+            // The connection is busy with the rows, and the target is there.
+            WriteMode::Append if self.direct.is_some() => false,
             // A new table is not worth copying either, see `pending`.
             WriteMode::Append => self.separate() && !self.db.exists(&target)?,
             WriteMode::Merge => false,

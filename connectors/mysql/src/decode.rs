@@ -151,6 +151,8 @@ pub struct Reader {
     pub zero_is_null: bool,
     /// The server has not made sure that it is JSON.
     pub check_json: bool,
+    /// A number whose zeros at the end only fill up the column.
+    pub trim: bool,
 }
 
 impl Reader {
@@ -169,6 +171,10 @@ impl Reader {
                 if self.check_json && !is_json(text) {
                     return Err(NOT_JSON);
                 }
+                let text = match self.trim {
+                    true => text.trim_end_matches('0').trim_end_matches('.'),
+                    false => text,
+                };
                 b.append_value(text);
             }
             (Column::Binary(b), Raw::Bytes(v)) => b.append_value(v),

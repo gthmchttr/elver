@@ -215,8 +215,10 @@ fn numeric(out: &mut Vec<u8>, v: &str) -> Refused {
         return Err("a number that is not written in plain digits, such as NaN");
     }
     if whole.trim_start_matches('0').len() > 35 || fraction.trim_end_matches('0').len() > 30 {
-        return Err("a number with more than 35 digits before or 30 after the point, which is all \
-                    that MySQL keeps");
+        return Err(
+            "a number with more than 35 digits before or 30 after the point, which is all \
+                    that MySQL keeps",
+        );
     }
     out.extend(v.trim_start_matches('+').as_bytes());
     Ok(())

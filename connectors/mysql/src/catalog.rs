@@ -26,6 +26,8 @@ pub struct Column {
     /// The server fills it in if a row does not have it.
     pub filled: bool,
     pub generated: bool,
+    /// The kind of coordinates that MySQL insists on.
+    pub srid: Option<u32>,
     /// A check of the table makes sure that it is JSON, which is how MariaDB has that type.
     pub is_json: bool,
 }
@@ -41,9 +43,13 @@ pub struct Index {
 pub struct Relation {
     pub table: Table,
     pub is_view: bool,
+    /// What the user, or Elver, wrote about it.
+    pub comment: String,
     /// Keeps old versions of its rows, so that it can be read as it was at one moment.
     pub has_snapshots: bool,
     pub columns: Vec<Column>,
+    /// [`ROW`], if there is one.
+    pub row: Option<Column>,
     pub primary_key: Vec<String>,
     pub indexes: Vec<Index>,
     /// About how many.
@@ -132,7 +138,8 @@ fn read(
     };
     let here = of("table_schema", "table_name");
     let sql = format!(
-        "SELECT table_schema, table_name, table_type, engine, table_rows, data_length \
+        "SELECT table_schema, table_name, table_type, engine, table_rows, data_length, \
+         table_comment \
          FROM information_schema.tables WHERE {here} AND table_type IN \
          ('BASE TABLE', 'VIEW', 'SYSTEM VERSIONED') ORDER BY table_schema, table_name"
     );
@@ -149,10 +156,12 @@ fn read(
             is_view,
             has_snapshots: is_view || engine.eq_ignore_ascii_case("InnoDB"),
             columns: vec![],
+            row: None,
             primary_key: vec![],
             indexes: vec![],
             rows: number(&mut row),
             bytes: number(&mut row),
+            comment: text(&mut row),
         });
     }
     if relations.is_empty() {
@@ -163,11 +172,12 @@ fn read(
         places.get(&table).copied()
     };
 
+    let srid = if db.version.is_maria() { "NULL" } else { "srs_id" };
     let sql = format!(
         "SELECT table_schema, table_name, column_name, data_type, column_type, is_nullable, \
          character_set_name, collation_name, numeric_precision, numeric_scale, \
          datetime_precision, column_comment, \
-         column_default IS NOT NULL AND column_default <> 'NULL', extra \
+         column_default IS NOT NULL AND column_default <> 'NULL', extra, {srid} \
          FROM information_schema.columns WHERE {here} \
          ORDER BY table_schema, table_name, ordinal_position"
     );
@@ -190,11 +200,13 @@ fn read(
             ..Column::default()
         };
         let extra = text(&mut row).to_uppercase();
+        column.srid = number(&mut row);
         // `DEFAULT_GENERATED` only means that the default is an expression.
         column.generated = extra.contains(" GENERATED");
         column.filled |= column.generated || extra.contains("AUTO_INCREMENT");
-        if column.name != ROW {
-            relations[i].columns.push(column);
+        match column.name == ROW {
+            true => relations[i].row = Some(column),
+            false => relations[i].columns.push(column),
         }
     }
 

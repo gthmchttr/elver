@@ -65,6 +65,11 @@ impl Version {
         self.flavour == Flavour::MariaDb
     }
 
+    /// Whether a column can be there for those only who ask for it.
+    pub fn hides_columns(self) -> bool {
+        self.is_maria() || self.number >= (8, 0, 23)
+    }
+
     /// From what `@@version` says, as `8.4.13` or `11.4.14-MariaDB-ubu2404`.
     fn read(text: &str) -> Option<Self> {
         let flavour = match text.to_lowercase().contains("mariadb") {
@@ -663,6 +668,16 @@ impl Connection {
                 (Some(row), _) => rows.push(text_row(row, count)?),
                 (None, done) => return Ok((rows, done)),
             }
+        }
+    }
+
+    /// One statement in two parts, which may hold any bytes.
+    pub fn insert(&mut self, head: &[u8], values: &[u8]) -> Result<Done> {
+        self.command(3, &[head, values].concat())?;
+        match self.answer()? {
+            Answer::Done(done) => Ok(done),
+            Answer::WantsData => Err(self.refuse_data()),
+            Answer::Columns(_) => Err(garbled()),
         }
     }
 

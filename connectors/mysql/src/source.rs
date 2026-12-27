@@ -455,6 +455,7 @@ impl View {
             let (column, ty) = stream.column(f.name())?;
             Ok(Reader {
                 zero_is_null: stream.options.zero_is_null,
+                trim: *ty == T::NumericText && types::is_widest(column),
                 check_json: *ty == T::Json && column.kind != "json" && !column.is_json,
             })
         };
@@ -631,6 +632,9 @@ fn inside(stream: &Stream, window: &Window) -> Result<String> {
 fn split_by(relation: &Relation) -> Option<&Column> {
     if relation.is_view {
         return None;
+    }
+    if relation.row.is_some() {
+        return relation.row.as_ref();
     }
     let first = relation.primary_key.first();
     let indexed = relation.indexes.iter().filter(|i| i.unique).filter_map(|i| i.columns.first());
