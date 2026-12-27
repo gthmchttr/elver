@@ -182,9 +182,10 @@ pub fn name(ty: &T) -> String {
         T::Text | T::Json => "nvarchar(max)".into(),
         T::Binary => "varbinary(max)".into(),
         T::Date => "date".into(),
-        T::Time => "time(6)".into(),
+        // The library declares both with seven digits in a bulk load. They take no more space.
+        T::Time => "time(7)".into(),
         T::Timestamp { utc: false } => "datetime2(6)".into(),
-        T::Timestamp { utc: true } => "datetimeoffset(6)".into(),
+        T::Timestamp { utc: true } => "datetimeoffset(7)".into(),
         T::Uuid => "uniqueidentifier".into(),
         T::NumericText => unreachable!("a long number"),
     }

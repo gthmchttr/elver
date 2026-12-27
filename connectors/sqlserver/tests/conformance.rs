@@ -54,9 +54,9 @@ fn name(ty: &T, is_key: bool) -> String {
         T::Binary if is_key => "varbinary(800)",
         T::Binary => "varbinary(max)",
         T::Date => "date",
-        T::Time => "time(6)",
+        T::Time => "time(7)",
         T::Timestamp { utc: false } => "datetime2(6)",
-        T::Timestamp { utc: true } => "datetimeoffset(6)",
+        T::Timestamp { utc: true } => "datetimeoffset(7)",
         T::Uuid => "uniqueidentifier",
     }
     .into()

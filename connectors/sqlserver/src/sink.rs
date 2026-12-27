@@ -676,7 +676,7 @@ impl StageWriter for Lane {
     fn write(&mut self, batch: RecordBatch) -> Result<()> {
         self.cancel.check()?;
         let rows = Rows::new(&batch, &self.schema);
-        self.connection.load(&self.table, batch.num_rows(), |i| rows.row(i))?;
+        self.connection.load(&self.table, &rows)?;
         self.rows += batch.num_rows() as u64;
         Ok(())
     }

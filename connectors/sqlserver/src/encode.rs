@@ -35,6 +35,7 @@ enum Values<'a> {
 
 pub struct Rows<'a> {
     columns: Vec<(Values<'a>, &'a dyn Array, &'a str)>,
+    rows: usize,
 }
 
 impl<'a> Rows<'a> {
@@ -74,7 +75,37 @@ impl<'a> Rows<'a> {
             };
             (values, a, f.name.as_str())
         });
-        Self { columns: columns.collect() }
+        Self { columns: columns.collect(), rows: batch.num_rows() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows
+    }
+
+    pub fn is_null(&self, column: usize, row: usize) -> bool {
+        self.columns[column].1.is_null(row)
+    }
+
+    /// Rows with a value that is too long for the library's bulk load.
+    pub fn long(&self) -> Vec<usize> {
+        let mut long = vec![];
+        for (values, ..) in &self.columns {
+            match values {
+                Values::Text(v) if v.value_data().len() > MOST / 2 => {
+                    long.extend((0..self.rows).filter(|&i| {
+                        v.value_length(i) as usize > MOST / 2
+                            && v.value(i).encode_utf16().count() > MOST / 2
+                    }));
+                }
+                Values::Binary(v) if v.value_data().len() > MOST => {
+                    long.extend((0..self.rows).filter(|&i| v.value_length(i) as usize > MOST));
+                }
+                _ => {}
+            }
+        }
+        long.sort_unstable();
+        long.dedup();
+        long
     }
 
     pub fn row(&self, i: usize) -> Result<TokenRow<'a>> {
@@ -92,6 +123,8 @@ const NOT_FINITE: &str = "SQL Server has no NaN and no infinity";
 const YEAR: &str = "SQL Server has the years 1 to 9999";
 const TOO_LONG: &str = "one value may have at most 2 GB";
 
+/// The most bytes of a value in a bulk load.
+const MOST: usize = 65_535;
 /// Texts have two bytes for most characters.
 const LONGEST: usize = (1 << 30) - 1;
 
@@ -128,11 +161,13 @@ impl<'a> Values<'a> {
             Self::Text(_) | Self::Binary(_) => return Err(TOO_LONG),
             Self::Date(_) if null => D::Date(None),
             Self::Date(v) => D::Date(Some(date(v[i].into())?)),
-            Self::Time(v) => D::Time((!null).then(|| Time::new(v[i] as u64, 6))),
+            Self::Time(v) => D::Time((!null).then(|| Time::new(v[i] as u64 * 10, 7))),
             Self::Timestamp(_) if null => D::DateTime2(None),
-            Self::Timestamp(v) => D::DateTime2(Some(moment(v[i])?)),
+            Self::Timestamp(v) => D::DateTime2(Some(moment(v[i], 6)?)),
             Self::TimestampUtc(_) if null => D::DateTimeOffset(None),
-            Self::TimestampUtc(v) => D::DateTimeOffset(Some(DateTimeOffset::new(moment(v[i])?, 0))),
+            Self::TimestampUtc(v) => {
+                D::DateTimeOffset(Some(DateTimeOffset::new(moment(v[i], 7)?, 0)))
+            }
             Self::Uuid(v) => {
                 let bytes = (!null).then(|| Uuid::from_slice(v.value(i)));
                 D::Guid(bytes.transpose().map_err(|_| "not a UUID")?)
@@ -146,7 +181,9 @@ fn date(days: i64) -> std::result::Result<Date, &'static str> {
     days.map(Date::new).ok_or(YEAR)
 }
 
-fn moment(micros: i64) -> std::result::Result<DateTime2, &'static str> {
-    let time = Time::new(micros.rem_euclid(DAY_MICROS) as u64, 6);
+/// With 6 or 7 digits of a second.
+fn moment(micros: i64, digits: u8) -> std::result::Result<DateTime2, &'static str> {
+    let of_day = micros.rem_euclid(DAY_MICROS) as u64;
+    let time = Time::new(if digits == 7 { of_day * 10 } else { of_day }, digits);
     Ok(DateTime2::new(date(micros.div_euclid(DAY_MICROS))?, time))
 }

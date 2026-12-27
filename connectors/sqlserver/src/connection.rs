@@ -2,6 +2,7 @@
 //! tiberius is asynchronous.
 
 use crate::decode::utf16;
+use crate::encode::Rows;
 use crate::settings::{Settings, SQL_SERVER};
 use crate::wire::{wait, Shared};
 use elver_sdk::cancel::HookGuard;
@@ -12,7 +13,7 @@ use std::net::UdpSocket;
 use std::path::Path;
 use std::time::Duration;
 use tiberius::error::Error as Tds;
-use tiberius::{AuthMethod, Client, ColumnData, Config, QueryItem, SqlBulkCopyOption, TokenRow};
+use tiberius::{AuthMethod, Client, ColumnData, Config, Query, QueryItem, SqlBulkCopyOption};
 
 /// The most that a packet can hold. The server may choose less.
 const PACKET: u32 = 32_767;
@@ -213,48 +214,74 @@ impl Connection {
         Ok(self.query(sql, params)?.into_iter().flatten().next().flatten())
     }
 
-    /// Sends rows into a table, all of them or none. Its columns must be in the same order, and are
-    /// what [`Rows`](crate::encode::Rows) makes of the types of Elver. `table` is as in
-    /// [`bracketed`](crate::catalog::bracketed).
-    pub fn load<'a>(
-        &mut self,
-        table: &str,
-        rows: usize,
-        row: impl Fn(usize) -> Result<TokenRow<'a>>,
-    ) -> Result<()> {
+    /// Adds rows to a table whose columns are in the same order, and have the types that new columns
+    /// get. `table` is as in [`bracketed`](crate::catalog::bracketed). After a failure some may be
+    /// there, and the connection is lost.
+    pub fn load(&mut self, table: &str, rows: &Rows) -> Result<()> {
         self.usable()?;
+        let long = rows.long();
+        let done = self.bulk(table, rows, &long).and_then(|()| self.insert(table, rows, &long));
+        // The server may still wait for more.
+        self.lost |= done.is_err();
+        done
+    }
+
+    fn bulk(&mut self, table: &str, rows: &Rows, without: &[usize]) -> Result<()> {
+        let expected = (rows.len() - without.len()) as u64;
+        if expected == 0 {
+            return Ok(());
+        }
         let options = SqlBulkCopyOption::TableLock | SqlBulkCopyOption::KeepNulls;
         let mut problem = None;
         let done = wait(async {
             let mut load =
                 self.client.bulk_insert_with_options(table, &["*"], options, &[]).await?;
-            for i in 0..rows {
-                match row(i) {
+            for i in (0..rows.len()).filter(|i| without.binary_search(i).is_err()) {
+                match rows.row(i) {
                     Ok(row) => load.send(row).await?,
                     Err(e) => {
                         problem = Some(e);
-                        return Ok(0);
+                        return Ok(expected);
                     }
                 }
             }
             load.finalize().await.map(|done| done.total())
         });
-        if let Some(e) = problem {
-            // The server still waits for the rest, and gets nothing.
-            self.lost = true;
-            return Err(e);
-        }
-        match done {
-            Ok(loaded) if loaded == rows as u64 => Ok(()),
-            Ok(loaded) => {
-                Err(Error::fatal(format!("{rows} rows were sent, but the server has {loaded}")))
+        match (problem, done) {
+            (Some(e), _) => Err(e),
+            (_, Ok(loaded)) if loaded == expected => Ok(()),
+            (_, Ok(loaded)) => {
+                let why = format!("{expected} rows were sent, but the server has {loaded}");
+                Err(Error::fatal(why))
             }
-            Err(e) => {
-                let e = self.failed(e);
-                self.lost = true;
-                Err(e)
+            (_, Err(e)) => Err(self.failed(e)),
+        }
+    }
+
+    /// One by one, in one transaction.
+    fn insert(&mut self, table: &str, rows: &Rows, which: &[usize]) -> Result<()> {
+        if which.is_empty() {
+            return Ok(());
+        }
+        self.batch("BEGIN TRANSACTION")?;
+        for i in which {
+            let mut params = vec![];
+            let values = rows.row(*i)?.into_iter().enumerate().map(|(column, value)| {
+                if rows.is_null(column, *i) {
+                    return "NULL".into();
+                }
+                params.push(value);
+                format!("@P{}", params.len())
+            });
+            let values = values.collect::<Vec<String>>().join(", ");
+            let mut insert = Query::new(format!("INSERT INTO {table} VALUES ({values})"));
+            insert.bind_iter(params);
+            let done = wait(insert.execute(&mut self.client)).map_err(|e| self.failed(e))?;
+            if done.total() != 1 {
+                return Err(garbled());
             }
         }
+        self.batch("COMMIT")
     }
 
     /// Cuts the connection when cancelled. The server then gives up what it is doing, and rolls it
@@ -305,8 +332,10 @@ fn read_error(e: &Tds) -> Error {
             Error::new(classify(e.code(), e.class()), why)
         }
         Tds::Io { kind, .. } => SQL_SERVER.lost((*kind).into()),
-        // Rows that do not fit are the user's.
-        Tds::BulkInput(why) => Error::new(ErrorClass::BadData, why.to_string()),
+        // Its text may have the value.
+        Tds::BulkInput(_) => {
+            Error::new(ErrorClass::BadData, "a value is too long for the key column of the target")
+        }
         Tds::Routing { .. } => Error::config("the server sends us from one address to the next"),
         e => Error::fatal(format!("cannot talk to SQL Server: {e}")),
     }

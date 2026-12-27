@@ -49,8 +49,8 @@ pub fn create_stage(stage: &Stage, target: Option<&Relation>) -> String {
         let limit = there.filter(|_| stage.key.contains(&f.name)).and_then(Column::limit);
         let ty = match (limit, &f.ty) {
             (Some(limit), T::Binary) => format!("varbinary({limit})"),
-            (Some(limit), T::Text | T::Json) => {
-                format!("nvarchar({}) COLLATE {EXACT}", limit.min(4000))
+            (Some(limit @ ..=2000), T::Text | T::Json) => {
+                format!("nvarchar({limit}) COLLATE {EXACT}")
             }
             (Some(limit), ty) if types::is_long(ty) => format!("varchar({limit}) COLLATE {EXACT}"),
             _ if stage.key.contains(&f.name) && f.ty == T::Text => {
