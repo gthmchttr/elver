@@ -5,6 +5,7 @@ use elver_sdk::Result;
 use serde_json::Value;
 
 pub const POSTGRES: System = System {
+    name: "Postgres",
     schemes: &["postgres", "postgresql"],
     port: 5432,
     user: "postgres",

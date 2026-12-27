@@ -16,7 +16,7 @@ Look here before writing any of it again. What two connectors need belongs in on
 |---|---|
 | Any connector | `LaneWriter::rows` for typed rows, `convert` for types, `ColumnType::parse` for types that users write, `reject` for bad rows and their content |
 | A database in one file | `file` for the setting `path` and `Sink::check` |
-| A connector to a database server | `server::System`: the settings `url`, `host`, `user`, `sslmode` and so on, and what they mean. Check certificates as `server::Tls` says; `read` hands over the URL parameters that only your system has |
+| A connector to a database server | `server::System`: the settings `url`, `host`, `user`, `sslmode` and so on, and what they mean. Check certificates as `server::Tls` says; `read` hands over the URL parameters that only your system has. If it speaks its protocol itself, `server::Stream` (feature `net`) is the connection, with hosts, sockets, encryption and cancelling |
 | A SQL source | `sql::Where` for the setting `where`, `sql::Cursor` for what can be a cursor, `sql::condition` for the rows of a window, `sql::not_own` to leave out Elver's own tables, `sql::cuts` and `ranges` for partitions by a number, `sql::quote` and `literal` |
 | A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks, columns that stay nullable. Implement `sql::Dialect`, with `sql::definitions` and `alteration` where its SQL differs, `sql::swap` to replace a table in `append`, `sql::hash` for names that must not change, and `sql::named` or `positional` if parameters are not written `$1` |
 | A source of files | `elver_files::open` for finding, resuming, keys and plans, `cursor` for windows. For text also `source::Format`, which does all the rest |

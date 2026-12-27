@@ -4,21 +4,15 @@
 //! that none offers: rows of a binary `COPY` without a copy or a task switch per row, the logical
 //! replication protocol, and no async runtime. Password hashing comes from `postgres-protocol`.
 
-use crate::settings::{Binding, Settings, Wanted};
-use crate::tls;
+use crate::bind;
+use crate::settings::{Binding, Settings, Wanted, POSTGRES};
 use elver_sdk::cancel::HookGuard;
-use elver_sdk::server::Tls;
+use elver_sdk::server::{Stream, Tls};
 use elver_sdk::sql::literal;
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
 use postgres_protocol::authentication::{md5_hash, sasl};
-use rustls::{ClientConnection, StreamOwned};
-use socket2::{SockRef, TcpKeepalive};
-use std::io::{ErrorKind, Read, Write};
-use std::mem::MaybeUninit;
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::os::unix::net::UnixStream;
+use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Large enough that a system call moves many rows.
@@ -27,113 +21,6 @@ const READ: usize = 256 << 10;
 const OLDEST: u32 = 15;
 
 pub type Rows = Vec<Vec<Option<String>>>;
-
-pub enum Socket {
-    Tcp(TcpStream),
-    Unix(UnixStream),
-}
-
-impl Socket {
-    fn reference(&self) -> SockRef<'_> {
-        match self {
-            Self::Tcp(s) => SockRef::from(s),
-            Self::Unix(s) => SockRef::from(s),
-        }
-    }
-    pub fn try_clone(&self) -> std::io::Result<Self> {
-        Ok(match self {
-            Self::Tcp(s) => Self::Tcp(s.try_clone()?),
-            Self::Unix(s) => Self::Unix(s.try_clone()?),
-        })
-    }
-    /// Ends every blocked call on this connection, in any thread.
-    pub fn close(&self) {
-        let _ = self.reference().shutdown(Shutdown::Both);
-    }
-    /// Something has arrived that was not read yet, or the connection has ended.
-    fn ready(&self) -> bool {
-        let mut byte = [MaybeUninit::uninit()];
-        let flags = peek_flags();
-        match self.reference().recv_with_flags(&mut byte, flags) {
-            Ok(_) => true,
-            Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
-        }
-    }
-}
-
-/// Look, but neither take nor wait. The numbers are the same on Linux and macOS for `MSG_PEEK`, and
-/// differ for `MSG_DONTWAIT`.
-fn peek_flags() -> i32 {
-    const PEEK: i32 = 2;
-    const DONTWAIT: i32 = if cfg!(target_os = "linux") { 0x40 } else { 0x80 };
-    PEEK | DONTWAIT
-}
-
-impl Read for Socket {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Tcp(s) => s.read(buf),
-            Self::Unix(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for Socket {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Tcp(s) => s.write(buf),
-            Self::Unix(s) => s.write(buf),
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-enum Stream {
-    Plain(Socket),
-    Tls(Box<StreamOwned<ClientConnection, Socket>>),
-}
-
-impl Stream {
-    fn socket(&self) -> &Socket {
-        match self {
-            Self::Plain(s) => s,
-            Self::Tls(s) => &s.sock,
-        }
-    }
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf),
-            Self::Tls(s) => s.read(buf),
-        }
-    }
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        match self {
-            Self::Plain(s) => s.write_all(buf),
-            Self::Tls(s) => {
-                s.write_all(buf)?;
-                s.flush()
-            }
-        }
-    }
-    /// Reading would give something at once.
-    fn ready(&mut self) -> bool {
-        match self {
-            Self::Plain(s) => s.ready(),
-            // What arrived may be part of the TLS conversation only.
-            Self::Tls(s) => {
-                let pending = |c: &mut ClientConnection| {
-                    c.process_new_packets()
-                        .map_or(true, |state| state.plaintext_bytes_to_read() > 0)
-                };
-                pending(&mut s.conn)
-                    || (s.sock.ready()
-                        && (s.conn.read_tls(&mut s.sock).is_err() || pending(&mut s.conn)))
-            }
-        }
-    }
-}
 
 /// What it takes to ask the server to stop whatever a connection is doing.
 #[derive(Clone)]
@@ -178,87 +65,28 @@ pub struct Connection {
 }
 
 fn lost(e: std::io::Error) -> Error {
-    let why = match e.kind() {
-        ErrorKind::UnexpectedEof => "the server closed the connection".to_string(),
-        ErrorKind::WouldBlock | ErrorKind::TimedOut => "the server does not answer".to_string(),
-        _ => e.to_string(),
-    };
-    Error::new(ErrorClass::Transient, format!("lost the connection to Postgres: {why}"))
+    POSTGRES.lost(e)
 }
 
 /// Opens a socket and, if wanted, encrypts it.
-fn dial(settings: &Settings, (host, port): &(String, u16)) -> Result<Stream> {
-    let failed = |e: std::io::Error| {
-        let why = format!("cannot connect to Postgres at {host} port {port}: {e}");
-        Error::new(ErrorClass::Transient, why)
-    };
-    if host.starts_with('/') {
-        let path = Path::new(host).join(format!(".s.PGSQL.{port}"));
-        let socket = Socket::Unix(UnixStream::connect(path).map_err(failed)?);
-        socket
-            .reference()
-            .set_read_timeout(Some(settings.server.connect_timeout))
-            .map_err(failed)?;
-        // It never leaves this machine.
-        return Ok(Stream::Plain(socket));
+fn dial(settings: &Settings, host: &(String, u16)) -> Result<Stream> {
+    let server = &settings.server;
+    let directory = Path::new(&host.0).join(format!(".s.PGSQL.{}", host.1));
+    let mut stream = server.connect(host, &directory)?;
+    if server.tls == Tls::Disable || !stream.is_tcp() {
+        return Ok(stream);
     }
-    let mut last = std::io::Error::new(ErrorKind::NotFound, "the name has no address");
-    let mut found = None;
-    for address in (host.as_str(), *port).to_socket_addrs().map_err(failed)? {
-        match TcpStream::connect_timeout(&address, settings.server.connect_timeout) {
-            Ok(socket) => {
-                found = Some(socket);
-                break;
-            }
-            Err(e) => last = e,
-        }
-    }
-    let socket = found.ok_or_else(|| failed(last))?;
-    socket.set_nodelay(true).map_err(failed)?;
-    let mut socket = Socket::Tcp(socket);
-    // Notices a server or a network that has gone without saying so.
-    let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10))
-        .with_retries(3);
-    socket.reference().set_tcp_keepalive(&keepalive).map_err(failed)?;
-    #[cfg(target_os = "linux")]
-    socket.reference().set_tcp_user_timeout(Some(Duration::from_secs(60))).map_err(failed)?;
-    socket.reference().set_read_timeout(Some(settings.server.connect_timeout)).map_err(failed)?;
-
-    if settings.server.tls == Tls::Disable {
-        return Ok(Stream::Plain(socket));
-    }
-    socket.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).map_err(failed)?;
+    let failed = |e| server.unreachable(host, e);
+    stream.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).map_err(failed)?;
     let mut answer = [0];
-    socket.read_exact(&mut answer).map_err(failed)?;
-    if answer[0] != b'S' {
-        if settings.server.tls == Tls::Prefer {
-            return Ok(Stream::Plain(socket));
-        }
-        return Err(Error::config(format!(
-            "the server at {host} does not offer TLS, which sslmode asks for"
-        )));
+    // Nothing may come before the encryption that would seem to belong to it.
+    if stream.read(&mut answer).map_err(failed)? == 0 {
+        return Err(failed(ErrorKind::UnexpectedEof.into()));
     }
-    let name = host.trim_end_matches('.').to_string();
-    let name = rustls::pki_types::ServerName::try_from(name)
-        .map_err(|_| Error::config(format!("{host:?} is not a name that TLS can check")))?;
-    let connection = ClientConnection::new(Arc::new(tls::config(settings)?), name)
-        .map_err(|e| Error::config(format!("TLS cannot be set up: {e}")))?;
-    let mut stream = StreamOwned::new(connection, socket);
-    while stream.conn.is_handshaking() {
-        stream.conn.complete_io(&mut stream.sock).map_err(|e| {
-            let certificate = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
-            match certificate {
-                Some(e) => Error::config(format!(
-                    "no trusted connection to {host}: {e}. Set sslrootcert to the authority that \
-                     signed the server's certificate, or choose another sslmode"
-                )),
-                None => failed(e),
-            }
-        })?;
+    match answer[0] {
+        b'S' => stream.encrypt(server, host, Some(b"postgresql")),
+        _ => server.without_tls(host).map(|()| stream),
     }
-    Ok(Stream::Tls(Box::new(stream)))
 }
 
 impl Connection {
@@ -273,25 +101,11 @@ impl Connection {
     }
 
     fn open_as(settings: &Settings, replication: bool, cancel: &Cancel) -> Result<Self> {
-        let mut problems: Vec<Error> = vec![];
-        for host in &settings.server.hosts {
-            cancel.check()?;
-            match Self::login(settings, host, replication, cancel).and_then(|mut c| {
-                c.check_wanted()?;
-                Ok(c)
-            }) {
-                Ok(connection) => return Ok(connection),
-                Err(e) => problems.push(e),
-            }
-        }
-        // One that may pass says more than one that will not, if another host could still work.
-        let transient = problems.iter().position(|e| e.class == ErrorClass::Transient);
-        let class = transient.map_or(ErrorClass::Config, |_| ErrorClass::Transient);
-        if problems.len() == 1 {
-            return Err(problems.remove(0));
-        }
-        let all: Vec<_> = problems.into_iter().map(|e| e.message).collect();
-        Err(Error::new(class, all.join("; ")))
+        settings.server.first(cancel, |host| {
+            let mut c = Self::login(settings, host, replication, cancel)?;
+            c.check_wanted()?;
+            Ok(c)
+        })
     }
 
     fn login(
@@ -336,8 +150,7 @@ impl Connection {
                 "this server speaks as Postgres {version}; {OLDEST} or newer is needed"
             )));
         }
-        let socket = this.stream.socket();
-        socket.reference().set_read_timeout(None).map_err(lost)?;
+        this.stream.set_read_timeout(None).map_err(lost)?;
         this.set_session()?;
         drop(guard);
         Ok(this)
@@ -456,12 +269,10 @@ impl Connection {
     }
 
     fn certificate_hash(&self) -> Option<Vec<u8>> {
-        match &self.stream {
-            Stream::Tls(s) if self.settings.binding != Binding::Disable => {
-                tls::end_point(s.conn.peer_certificates()?.first()?)
-            }
-            _ => None,
+        if self.settings.binding == Binding::Disable {
+            return None;
         }
+        bind::end_point(self.stream.certificate()?)
     }
 
     /// Makes everything this program sees and does independent of how the server is set up.
@@ -562,8 +373,7 @@ impl Connection {
 
     /// Cuts the connection when cancelled, which ends whatever it is waiting for.
     pub fn cut_on(&self, cancel: &Cancel) -> Result<HookGuard> {
-        let socket = self.stream.socket().try_clone().map_err(lost)?;
-        Ok(cancel.on_cancel(move || socket.close()))
+        self.stream.cut_on(cancel).map_err(lost)
     }
 
     // Messages.
@@ -579,7 +389,7 @@ impl Connection {
 
     fn last_words(&mut self) -> Option<Error> {
         let timeout = Some(Duration::from_secs(1));
-        self.stream.socket().reference().set_read_timeout(timeout).ok()?;
+        self.stream.set_read_timeout(timeout).ok()?;
         loop {
             match self.message().ok()? {
                 (b'E', body) => return Some(server_error(body)),
@@ -802,7 +612,7 @@ impl Drop for Connection {
         if !self.lost {
             let _ = self.stream.write_all(&[b'X', 0, 0, 0, 4]);
         }
-        self.stream.socket().close();
+        self.stream.close();
     }
 }
 

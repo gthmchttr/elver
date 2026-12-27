@@ -1,11 +1,19 @@
 //! What connectors to a database server share: the settings that say how to reach it, as a URL,
-//! separate fields, or both, with the fields winning.
+//! separate fields, or both, with the fields winning. The feature `net` adds [`Stream`], for those
+//! that speak the protocol of their server themselves.
 
 use crate::protocol::settings::{Setting, SettingKind};
 use crate::protocol::{Error, Result};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
+
+#[cfg(feature = "net")]
+mod stream;
+#[cfg(feature = "net")]
+mod tls;
+#[cfg(feature = "net")]
+pub use stream::Stream;
 
 /// The names and meanings are those of Postgres, for every server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +28,8 @@ pub enum Tls {
 
 /// What differs between the systems.
 pub struct System {
+    /// What messages call it.
+    pub name: &'static str,
     /// What a URL may start with, before `://`.
     pub schemes: &'static [&'static str],
     pub port: u16,
@@ -33,6 +43,8 @@ pub struct System {
 /// Never derive `Debug`: it holds the password.
 #[derive(Clone)]
 pub struct Server {
+    /// What messages call the system.
+    pub system: &'static str,
     /// At least one.
     pub hosts: Vec<(String, u16)>,
     /// Empty if none was given.
@@ -90,6 +102,7 @@ impl System {
         mut other: impl FnMut(&str, &str) -> Result<bool>,
     ) -> Result<Server> {
         let mut s = Server {
+            system: self.name,
             hosts: vec![],
             database: String::new(),
             user: String::new(),
@@ -268,6 +281,7 @@ mod tests {
     use serde_json::json;
 
     const TEST: System = System {
+        name: "Test",
         schemes: &["db", "database"],
         port: 7,
         user: "root",
