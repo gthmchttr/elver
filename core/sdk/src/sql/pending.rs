@@ -216,12 +216,14 @@ impl<D: Dialect> Inner<D> {
         if self.db.exists(&table)? {
             return Ok(());
         }
-        let texts = ["owner", "token", "pipeline", "target", "run_id", "state"];
+        let texts = ["owner", "target", "pipeline", "run_id", "token", "state"];
         let texts = texts.map(|name| Field::new(name, ColumnType::Text, false));
         let numbers = ["chunk", "rows"].map(|name| Field::new(name, ColumnType::Int64, false));
         let last = [Field::new("last", ColumnType::Bool, false)];
         let fields = texts.into_iter().chain(numbers).chain(last).collect();
-        let created = self.db.create_table(&table, &Schema { fields }, &[]);
+        // So that pipelines find their own rows without waiting for those of others.
+        let key = ["owner".into(), "target".into()];
+        let created = self.db.create_table(&table, &Schema { fields }, &key);
         // Another pipeline, with other targets, may have been faster.
         if created.is_err() && self.db.exists(&table)? {
             return Ok(());

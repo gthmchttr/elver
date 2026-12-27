@@ -32,6 +32,8 @@ struct Switches {
     publish: Option<bool>,
     /// Says that a stage has this many rows.
     staged: Option<u64>,
+    /// A table that somebody has just dropped.
+    gone: Option<String>,
     locked: Vec<String>,
     /// Every name that a staging table ever had.
     names: HashSet<String>,
@@ -145,6 +147,10 @@ impl Dialect for Sqlite {
             false => Ddl::InTransaction,
         }
     }
+    /// SQLite has no such thing. With separate DDL the key must come before the rows anyway.
+    fn adds_key_later(&self) -> bool {
+        self.ddl() == Ddl::Separate
+    }
     fn publish(&mut self, swaps: &[Swap]) -> Result<()> {
         let mut sql = vec![];
         for Swap { new, target, old } in swaps {
@@ -195,6 +201,9 @@ impl Dialect for Sqlite {
         name.into()
     }
     fn describe(&mut self, table: &Table) -> Result<Option<Schema>> {
+        if self.switches.lock().unwrap().gone.as_ref() == Some(&table.name) {
+            return Ok(None);
+        }
         let sql = "SELECT name, type, CAST(\"notnull\" AS TEXT) FROM pragma_table_info($1)";
         let field = |row: Vec<Option<String>>| {
             let row: Vec<String> = row.into_iter().flatten().collect();
@@ -1568,6 +1577,57 @@ fn a_table_changed_before_its_commit_was_recorded_is_reported() {
     db.sql("DROP TABLE t");
     let target = db.open(&["t", "u"], "r1");
     assert_eq!(target.lookup("r1", 0).unwrap(), [None, None]);
+}
+
+#[test]
+fn a_chunk_is_never_renamed_into_place_twice() {
+    let db = Db::with(Switches { separate: true, swap: true, ..Switches::default() });
+    db.load("r1", &simple(Replace), &[json!([1, "a"])]).unwrap();
+    let before = db.everything();
+    let e = db.load("r1", &simple(Replace), &[json!([1, "b"])]).unwrap_err();
+    assert!(e.class == ErrorClass::BadData && e.message.contains("already committed"), "{e}");
+    assert_eq!(db.everything(), before);
+}
+
+#[test]
+fn a_new_table_has_its_key_before_its_rows() {
+    let db = Db::with(Switches { separate: true, ..Switches::default() });
+    db.load("r1", &simple(Merge), &[json!([1, "a"]), json!([1, "b"])]).unwrap();
+    assert_eq!(db.table("t"), ["1 b"]);
+    assert_eq!(db.rows("SELECT name FROM pragma_table_info('t') WHERE pk > 0"), ["id"]);
+}
+
+#[test]
+fn a_direct_append_never_commits_without_its_receipt() {
+    let db = Db::with(Switches { separate: true, direct: true, ..Switches::default() });
+    db.load("r1", &simple(Append), &[json!([1, "a"])]).unwrap();
+    let loads = [simple(Append), StreamLoad { errors: true, ..simple(Append) }];
+    let target = db.open(&["t", "u"], "r2");
+    prepare(&target, &loads).unwrap();
+    let mut lane = target.writer(slot(0, 0, 0), &Cancel::default()).unwrap();
+    lane.write(batch(&convert::to_arrow(&loads[0].schema), &[json!([2, "b"])])).unwrap();
+    lane.finish().unwrap();
+    // To make it again would commit the rows that are in the other one by now.
+    db.set(|s| s.gone = Some("u".into()));
+    let e = commit(&target, 0, true, &[1, 0]).unwrap_err();
+    assert!(e.class == ErrorClass::Transient && e.message.contains("table u"), "{e}");
+    assert_eq!(db.table("t"), ["1 a"]);
+}
+
+#[test]
+fn a_replace_does_not_guess_where_its_first_chunk_is() {
+    let db = Db::new();
+    let (l, target) = (simple(Replace), db.open(&["t"], "r1"));
+    prepare(&target, std::slice::from_ref(&l)).unwrap();
+    let n = write(&target, slot(0, 0, 0), &l, &[json!([1, "a"])]).unwrap();
+    commit(&target, 0, false, &[n]).unwrap();
+    drop(target);
+    let table = db.staging().remove(0);
+    db.sql(&format!("CREATE TABLE {} AS SELECT * FROM {table}", quote(&format!("{table}x"))));
+    let target = db.open(&["t"], "r1");
+    assert!(db.staging().is_empty());
+    prepare(&target, std::slice::from_ref(&l)).unwrap();
+    assert!(commit(&target, 1, true, &[0]).unwrap_err().message.contains("start it again"));
 }
 
 #[test]
