@@ -266,12 +266,12 @@ impl<D: Dialect> Inner<D> {
         let state = r.state.to_string();
         let params = [&self.pipeline, &self.places[i].label, &r.run_id, &state];
         self.db.execute(&sql, &params.map(|p| p.as_str()))?;
-        self.forget(&table, i)
+        self.forget(&table, i, &r.run_id)
     }
 
     /// Only the newest receipt is ever continued from, and states can be large. Of the others, a
-    /// run may still ask whether they are there.
-    fn forget(&mut self, table: &str, i: usize) -> Result<()> {
+    /// run may still ask whether they are there, and a replace needs all of its own at the end.
+    fn forget(&mut self, table: &str, i: usize, run_id: &str) -> Result<()> {
         let ours = "\"pipeline\" = $1 AND \"target\" = $2";
         let newest = format!("(SELECT max(\"seq\") FROM {table} WHERE {ours})");
         let params = [&*self.pipeline.clone(), &*self.places[i].label.clone()];
@@ -280,7 +280,8 @@ impl<D: Dialect> Inner<D> {
              WHERE {ours} AND \"seq\" < {newest} AND \"state\" <> 'null'"
         );
         self.db.execute(&sql, &params)?;
-        let old = format!("{ours} AND \"seq\" <= {newest} - {KEPT}");
+        let old = format!("{ours} AND \"seq\" <= {newest} - {KEPT} AND \"run_id\" <> $3");
+        let params = [params[0], params[1], run_id];
         self.db.execute(&format!("DELETE FROM {table} WHERE {old}"), &params)
     }
 

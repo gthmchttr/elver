@@ -952,6 +952,21 @@ fn a_chunked_replace_appears_only_at_the_end() {
 }
 
 #[test]
+fn a_replace_may_have_more_chunks_than_receipts_are_kept() {
+    let db = Db::new();
+    let (l, target) = (simple(Replace), db.open(&["t"], "r1"));
+    prepare(&target, std::slice::from_ref(&l)).unwrap();
+    for chunk in 0..=120 {
+        write(&target, slot(0, 0, chunk), &l, &[json!([chunk, "a"])]).unwrap();
+        commit(&target, chunk, chunk == 120, &[1]).unwrap();
+    }
+    assert_eq!(db.table("t").len(), 121);
+    drop(target);
+    db.load("r2", &l, &[]).unwrap();
+    assert_eq!(db.rows("SELECT count(*) FROM _etl_commits"), ["100"]);
+}
+
+#[test]
 fn a_chunk_lost_from_a_replace_is_noticed() {
     let db = Db::new();
     let (l, target) = (simple(Replace), db.open(&["t"], "r1"));
