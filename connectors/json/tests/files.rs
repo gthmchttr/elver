@@ -358,6 +358,18 @@ fn compressed_files_and_folders() {
     }
 }
 
+/// So small for its rows that an estimate from its size says that it has none.
+#[test]
+fn a_file_that_compresses_very_well_is_not_empty() {
+    let dir = tempdir().unwrap();
+    let rows = format!("{{\"a\": \"{}\"}}\n", "x".repeat(1 << 20)).repeat(3);
+    let small = zstd::bulk::compress(rows.as_bytes(), 3).unwrap();
+    put(&dir.path().join("t.json.zst"), &small).unwrap();
+    // Fewer than there are, as otherwise they are counted.
+    let config = json!({"path": dir.path(), "sample_rows": 2});
+    assert_eq!(read_with(config, "t", 4, 0).unwrap().rows.len(), 3);
+}
+
 /// New keys in new files become new columns, and old ones keep their types.
 #[test]
 fn a_position_keeps_the_columns() {

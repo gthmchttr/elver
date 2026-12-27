@@ -134,11 +134,12 @@ impl Opened {
         Part::new(&self.entry.name, self.file.clone(), self.compression, range, size, head)
     }
 
-    /// How many rows the file may have, if there are `rows` in the first `bytes`.
+    /// How many rows the file may have, if there are `rows` in the first `bytes`. Never less.
     pub fn estimate(&self, rows: u64, bytes: u64) -> u64 {
         // Compressed text is about a quarter of its size.
         let factor = if self.compression == Compression::None { 1 } else { 4 };
-        (rows as f64 * (self.entry.size * factor) as f64 / bytes.max(1) as f64) as u64
+        let all = rows as f64 * (self.entry.size * factor) as f64 / bytes.max(1) as f64;
+        rows.max(all as u64)
     }
 }
 
