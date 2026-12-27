@@ -82,7 +82,7 @@ Append, replace, merge with deletes, schema changes, loads in chunks and several
 These servers end a transaction whenever a table is made or changed. So a load does all of that first, and commits in one of two ways:
 
 - **In one transaction**, with the state and the receipt.
-- **By one `RENAME TABLE`**, for a new table and a replace. New tables get their rows under another name, and all of them take their places at once. A mark in the comment of the table, `Loaded by Elver ...`, proves that it happened. If Elver or the server stops in between, the next run finds out what was committed.
+- **By one `RENAME TABLE`**, for a new table and a replace. New tables get their rows under another name, and all of them take their places at once. A mark in the comment of the table, `Loaded by Elver ...`, proves that it happened. The receipt waits in `_etl_pending` until then. If Elver or the server stops in between, the next run finds out what was committed.
 
 Details:
 
@@ -111,7 +111,7 @@ Details:
 
 - Texts are `utf8mb4` and differ if any of their bytes do: `a`, `A` and `á` are three keys.
 - An index takes 3072 bytes, so a text in a key may have at most 768 characters, and fewer if the key has several.
-- A table without a key gets the hidden column `_elver_row`, which numbers the rows. `SELECT *` does not show it. InnoDB needs one to load in parallel, and servers need one to replicate quickly.
+- A table without a key gets the hidden column `_elver_row`, which numbers the rows. `SELECT *` does not show it. InnoDB needs one to load in parallel, and servers need one to replicate quickly. MariaDB numbers the rows of one connection at a time, so new tables without a key load faster there with `innodb_autoinc_lock_mode = 2`.
 
 ## Building and testing
 
