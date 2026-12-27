@@ -187,6 +187,7 @@ fn fake<T: Send + 'static>(
     let settings = Settings::new(&json!({ "url": url })).unwrap();
     let server = std::thread::spawn(move || {
         let stream = listener.accept().unwrap().0;
+        stream.set_nodelay(true).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut fake = Fake { stream, sequence: 0, heard: vec![], said: vec![] };
         let done = serve(&mut fake);
@@ -493,4 +494,85 @@ fn only_the_zero_after_a_nonce_is_taken_off() {
         unterminated(&mut nonce);
         assert_eq!(nonce.len(), left);
     }
+}
+
+// The binary log.
+
+/// A file of the log, event by event.
+fn events() -> Vec<Vec<u8>> {
+    let file = include_bytes!("../../tests/logs/mysql.binlog");
+    let (mut at, mut events) = (4, vec![]);
+    while at < file.len() {
+        let size = u32::from_le_bytes(file[at + 9..at + 13].try_into().unwrap()) as usize;
+        events.push(file[at..at + size].to_vec());
+        at += size;
+    }
+    events
+}
+
+/// Reads a log that a server sends as these messages. Says how many events came, and where the
+/// log ends.
+fn dump(messages: Vec<Vec<u8>>) -> Result<(usize, crate::binlog::Place)> {
+    use crate::binlog::{Dump, From, Place};
+    let (settings, server) = fake(move |fake| {
+        fake.log_in();
+        fake.receive();
+        fake.send(OK);
+        fake.receive();
+        messages.iter().for_each(|m| fake.send(m));
+    });
+    let place = Place { file: "log.000001".into(), offset: 4 };
+    let count = std::panic::catch_unwind(|| {
+        let mut dump = Dump::open(&settings, From::Place(&place), &Cancel::default())?;
+        let mut count = 0;
+        while dump.next(&mut |_, _| {
+            count += 1;
+            Ok(())
+        })? {}
+        Ok((count, dump.place.clone()))
+    });
+    server.join().unwrap();
+    count.expect("a panic")
+}
+
+#[test]
+fn a_log_is_read_whole_or_not_at_all() {
+    const DONE: &[u8] = &[0xfe, 0, 0, 0, 0];
+    let messages = |events: &[Vec<u8>]| -> Vec<Vec<u8>> {
+        let sent = events.iter().map(|e| [&[0][..], e].concat());
+        sent.chain([DONE.to_vec()]).collect()
+    };
+    let events = events();
+    let (count, place) = dump(messages(&events)).unwrap();
+    assert!(count > events.len(), "{count} with those that were compressed");
+    // The last event names the next file.
+    assert_ne!(place.file, "log.000001");
+
+    let without_last = messages(&events[..events.len() - 1]);
+    let end = dump(without_last).unwrap().1.offset;
+    assert_eq!(end, 4 + events[..events.len() - 1].iter().map(|e| e.len() as u64).sum::<u64>());
+
+    // Any changed byte behind the first event is noticed by its checksum.
+    for (i, event) in events.iter().enumerate().skip(1) {
+        for at in [0, 4, 5, 9, 13, 17, 19, event.len() / 2, event.len() - 1] {
+            let mut events = events.clone();
+            events[i][at] ^= 0x41;
+            assert!(dump(messages(&events)).is_err(), "event {i}, byte {at}");
+        }
+        let mut events = events.clone();
+        events[i].truncate(event.len() - 1);
+        assert!(dump(messages(&events)).is_err(), "event {i} is cut");
+    }
+
+    // The server goes away, says why it cannot go on, or lost changes itself.
+    let cut = messages(&events)[..5].to_vec();
+    assert_eq!(dump(cut).unwrap_err().class, ErrorClass::Transient);
+    let gone = [vec![0xff], 1236u16.to_le_bytes().to_vec(), b"#HY000gone".to_vec()].concat();
+    assert_eq!(dump(vec![gone]).unwrap_err().class, ErrorClass::PositionLost);
+    let mut incident = [&[0; 4][..], &[26, 1, 0, 0, 0], &26u32.to_le_bytes(), &[0; 6]].concat();
+    incident.extend([1, 0, 0]);
+    let sum = crc32fast::hash(&incident);
+    incident.extend(sum.to_le_bytes());
+    let e = dump(messages(&[events[0].clone(), incident])).unwrap_err();
+    assert_eq!(e.class, ErrorClass::PositionLost, "{e}");
 }

@@ -463,7 +463,8 @@ pub fn unpacked(packed: i64, micros: i64) -> Moment {
 }
 
 pub fn unpacked_time(packed: i64) -> i64 {
-    let (clock, micros) = (packed.abs() >> 24, packed.abs() & 0xff_ffff);
+    let all = packed.checked_abs().unwrap_or(0);
+    let (clock, micros) = (all >> 24, all & 0xff_ffff);
     let seconds = ((clock >> 12) * 60 + (clock >> 6 & 63)) * 60 + (clock & 63);
     packed.signum() * (seconds * 1_000_000 + micros)
 }
@@ -621,5 +622,66 @@ pub fn is_forever(cell: &Cell) -> bool {
         }
         Cell::Value(v) => v.len() == 8 && v.iter().all(|b| *b == 0xff),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A value as it would be read as text.
+    fn text(column: &str, stored: (u8, u16), bytes: &[u8]) -> Result<String> {
+        let kind = column.split(['(', ' ']).next().unwrap();
+        let column = serde_json::json!({ "name": "c", "kind": kind, "ty": column });
+        let column: Column = serde_json::from_value(column).unwrap();
+        let stored = Stored { ty: stored.0, meta: stored.1 };
+        let version = Version::read("8.4.0").unwrap();
+        let values = Values::new(&column, &T::Text, stored, version).unwrap();
+        let (mut scratch, mut out) = (vec![], vec![]);
+        let raw = values.read(bytes, &mut scratch)?;
+        values.text(raw, &mut out)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn times_of_old_tables() {
+        let bytes = |n: i64, size: usize| n.to_le_bytes()[..size].to_vec();
+        for (kind, ty, value, expected) in [
+            ("time", ty::OLD_TIME, bytes(-8_385_959, 3), "-838:59:59"),
+            ("time", ty::OLD_TIME, bytes(10_203, 3), "01:02:03"),
+            ("datetime", ty::OLD_DATETIME, bytes(20_240_229_235_959, 8), "2024-02-29 23:59:59"),
+            ("datetime", ty::OLD_DATETIME, bytes(0, 8), "0000-00-00 00:00:00"),
+            ("timestamp", ty::OLD_TIMESTAMP, bytes(1_700_000_000, 4), "2023-11-14 22:13:20"),
+            ("timestamp", ty::OLD_TIMESTAMP, bytes(0, 4), "0000-00-00 00:00:00"),
+        ] {
+            assert_eq!(text(kind, (ty, 0), &value).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn names_that_the_table_lacks_are_refused() {
+        let names = "enum('a','it''s','b\\\\n')";
+        assert_eq!(text(names, (ty::ENUM, 0x100), &[2]).unwrap(), "it's");
+        assert_eq!(text(names, (ty::ENUM, 0x100), &[3]).unwrap(), "b\\n");
+        assert_eq!(text(names, (ty::ENUM, 0x100), &[0]).unwrap(), "");
+        assert!(text(names, (ty::ENUM, 0x100), &[4]).is_err());
+        assert_eq!(text("set('a','b')", (ty::SET, 0x100), &[3]).unwrap(), "a,b");
+        assert!(text("set('a','b')", (ty::SET, 0x100), &[4]).is_err());
+    }
+
+    #[test]
+    fn a_compressed_value_is_as_long_as_it_says() {
+        use std::io::Write;
+        let mut zlib = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
+        zlib.write_all(&[b'x'; 1000]).unwrap();
+        let packed = zlib.finish().unwrap();
+        let value = |length: u16| [&[0x82][..], &length.to_be_bytes(), &packed].concat();
+        let read = |bytes: &[u8]| text("varchar(9)", (ty::VARCHAR_COMPRESSED, 2000), bytes);
+        assert_eq!(read(&value(1000)).unwrap().len(), 1000);
+        assert_eq!(read(b"\0plain").unwrap(), "plain");
+        assert_eq!(read(b"").unwrap(), "");
+        for bad in [value(999), value(1001), vec![0x82, 1], vec![0x42, 0, 1], vec![0x87]] {
+            assert!(read(&bad).is_err(), "{:?}", &bad[..2.min(bad.len())]);
+        }
     }
 }

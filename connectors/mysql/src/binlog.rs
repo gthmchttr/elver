@@ -403,7 +403,7 @@ fn number(from: &mut dyn Read) -> Result<u64> {
 
 /// Takes the events of a transaction out of the one event that MySQL compressed them into, without
 /// holding more than one of them.
-fn unpack(from: &mut dyn Read, take: &mut dyn FnMut(Event) -> Result<()>) -> Result<()> {
+pub fn unpack(from: &mut dyn Read, take: &mut dyn FnMut(Event) -> Result<()>) -> Result<()> {
     let (mut size, mut compressed) = (0, true);
     loop {
         let field = number(from)?;

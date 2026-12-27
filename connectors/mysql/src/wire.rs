@@ -71,7 +71,7 @@ impl Version {
     }
 
     /// From what `@@version` says, as `8.4.13` or `11.4.14-MariaDB-ubu2404`.
-    fn read(text: &str) -> Option<Self> {
+    pub fn read(text: &str) -> Option<Self> {
         let flavour = match text.to_lowercase().contains("mariadb") {
             true => Flavour::MariaDb,
             false => Flavour::MySql,

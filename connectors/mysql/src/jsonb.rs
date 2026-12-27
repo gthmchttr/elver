@@ -27,8 +27,8 @@ pub enum Json<'a> {
 }
 
 struct Reader {
-    /// Values that may still be read. Parts of a damaged document may contain each other, which
-    /// would make it endless.
+    /// Bytes that may still be read. Parts of a damaged document may contain each other, which would
+    /// make it endless.
     left: usize,
 }
 
@@ -57,8 +57,13 @@ pub fn read(bytes: &[u8]) -> Result<Json<'_>> {
 }
 
 impl Reader {
+    fn charge<'a>(&mut self, bytes: &'a [u8]) -> Result<&'a [u8]> {
+        self.left = self.left.checked_sub(bytes.len()).ok_or_else(garbled)?;
+        Ok(bytes)
+    }
+
     fn value<'a>(&mut self, ty: u8, bytes: &'a [u8], depth: usize) -> Result<Json<'a>> {
-        self.left = self.left.checked_sub(1).ok_or_else(garbled)?;
+        self.charge(&[ty])?;
         Ok(match ty {
             0..=3 => self.container(ty, bytes, depth.checked_sub(1).ok_or_else(garbled)?)?,
             4 => match at(bytes, 0)? {
@@ -74,10 +79,10 @@ impl Reader {
             9 => Json::Int(i64::from_le_bytes(at(bytes, 0)?)),
             10 => Json::Unsigned(u64::from_le_bytes(at(bytes, 0)?)),
             11 => Json::Double(f64::from_le_bytes(at(bytes, 0)?)),
-            12 => Json::Text(sized(bytes)?.0),
+            12 => Json::Text(self.charge(sized(bytes)?.0)?),
             15 => {
                 let [ty] = at(bytes, 0)?;
-                Json::Other(ty, sized(&bytes[1..])?.0)
+                Json::Other(ty, self.charge(sized(&bytes[1..])?.0)?)
             }
             _ => return Err(garbled()),
         })
@@ -101,24 +106,27 @@ impl Reader {
         if values + count * (1 + width) > size {
             return Err(garbled());
         }
-        let mut value = |i: usize| {
+        let value = |all: &mut Self, i: usize| {
             let place = values + i * (1 + width);
             let ty = bytes[place];
             // Small ones are in place of where they would be.
             let here = matches!(ty, 4..=6) || (large && matches!(ty, 7 | 8));
             let place = if here { place + 1 } else { number(place + 1)? };
-            self.value(ty, bytes.get(place..).ok_or_else(garbled)?, depth)
+            all.value(ty, bytes.get(place..).ok_or_else(garbled)?, depth)
         };
         if !is_object {
-            return Ok(Json::Array((0..count).map(value).collect::<Result<_>>()?));
+            return Ok(Json::Array((0..count).map(|i| value(self, i)).collect::<Result<_>>()?));
         }
         let key = |i: usize| {
             let place = keys + i * (width + 2);
             let (start, length) = (number(place)?, u16::from_le_bytes(at(bytes, place + width)?));
-            let key = bytes.get(start..).and_then(|b| b.get(..length.into()));
-            key.map(Cow::Borrowed).ok_or_else(garbled)
+            bytes.get(start..).and_then(|b| b.get(..length.into())).ok_or_else(garbled)
         };
-        Ok(Json::Object((0..count).map(|i| Ok((key(i)?, value(i)?))).collect::<Result<_>>()?))
+        let mut member = |i: usize| {
+            let key = self.charge(key(i)?)?;
+            Ok((Cow::Borrowed(key), value(self, i)?))
+        };
+        Ok(Json::Object((0..count).map(&mut member).collect::<Result<_>>()?))
     }
 }
 
@@ -137,7 +145,7 @@ impl Step<'_> {
     fn place(&self, length: usize) -> std::result::Result<usize, usize> {
         match self {
             Self::Place(i) if *i < length => Ok(*i),
-            Self::Last(i) => length.checked_sub(i + 1).ok_or(0),
+            Self::Last(i) => length.checked_sub(*i).and_then(|n| n.checked_sub(1)).ok_or(0),
             _ => Err(length),
         }
     }
@@ -379,5 +387,109 @@ fn base64(bytes: &[u8], out: &mut Vec<u8>) {
         for i in 0..4 {
             out.push(if i <= three.len() { DIGITS[all >> (18 - 6 * i) & 63] } else { b'=' });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn printed(document: &Json) -> String {
+        let mut out = vec![];
+        print(document, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn numbers_look_as_the_server_prints_them() {
+        for (value, text) in [
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (1.0, "1.0"),
+            (0.1, "0.1"),
+            (123.456, "123.456"),
+            (1e14, "100000000000000.0"),
+            (1e15, "1e15"),
+            (-1.5e300, "-1.5e300"),
+            (1e-15, "0.000000000000001"),
+            (1e-16, "1e-16"),
+        ] {
+            assert_eq!(printed(&Json::Double(value)), text);
+        }
+        assert_eq!(printed(&Json::Text(b"\"\\\n\x01")), r#""\"\\\n\u0001""#);
+        assert_eq!(printed(&Json::Other(252, b"abcd")), r#""base64:type252:YWJjZA==""#);
+        // Moments that no server writes.
+        for ty in [10, 11, 12] {
+            for value in [i64::MIN, -1, i64::MAX] {
+                printed(&Json::Other(ty, &value.to_le_bytes()));
+            }
+        }
+        assert!(print(&Json::Other(246, &[1]), &mut vec![]).is_err());
+        assert!(print(&Json::Other(246, &[5, 9, 0]), &mut vec![]).is_err());
+    }
+
+    /// An operation, a path and maybe a value.
+    fn step(operation: u8, path: &str, value: Option<&[u8]>) -> Vec<u8> {
+        let sized = |b: &[u8]| [&[b.len() as u8], b].concat();
+        [vec![operation], sized(path.as_bytes()), value.map(sized).unwrap_or_default()].concat()
+    }
+
+    #[test]
+    fn parts_change_only_where_they_are() {
+        let start = || {
+            let items = vec![Json::Int(1), Json::Int(2), Json::Int(3)];
+            Json::Object(vec![
+                (Cow::Borrowed(b"a"), Json::Array(items)),
+                (Cow::Borrowed(b"k y"), Json::Null),
+            ])
+        };
+        let seven = &[5, 7, 0][..];
+        for (step, expected) in [
+            (step(0, "$.a[1]", Some(seven)), r#"{"a": [1, 7, 3], "k y": null}"#),
+            (step(0, "$.a[last]", Some(seven)), r#"{"a": [1, 2, 7], "k y": null}"#),
+            (step(1, "$.a[last-1]", Some(seven)), r#"{"a": [1, 7, 2, 3], "k y": null}"#),
+            (step(1, "$.a[9]", Some(seven)), r#"{"a": [1, 2, 3, 7], "k y": null}"#),
+            (step(2, "$.a[0]", None), r#"{"a": [2, 3], "k y": null}"#),
+            (step(2, r#"$."k y""#, None), r#"{"a": [1, 2, 3]}"#),
+            (step(1, "$.b", Some(seven)), r#"{"a": [1, 2, 3], "b": 7, "k y": null}"#),
+            (step(0, "$", Some(seven)), "7"),
+        ] {
+            let mut document = start();
+            change(&mut document, &step).unwrap();
+            assert_eq!(printed(&document), expected);
+        }
+        for step in [
+            step(0, "$.b", Some(seven)),
+            step(1, "$.a", Some(seven)),
+            step(2, "$.a[3]", None),
+            step(2, "$.a[last-3]", None),
+            step(2, "$.a[last-18446744073709551615]", None),
+            step(2, "$.a[18446744073709551616]", None),
+            step(2, "$.a.b", None),
+            step(2, "$.b.c", None),
+            step(2, "$", None),
+            step(2, "$.a[", None),
+            step(2, "$.\"a", None),
+            step(2, "a", None),
+            step(3, "$.a", None),
+            vec![0, 200],
+        ] {
+            change(&mut start(), &step).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_document_cannot_be_larger_than_its_bytes() {
+        // Every member of this array is the same long text.
+        let (count, text) = (1000u16, 5000u16);
+        let place = 4 + count * 3;
+        let mut bytes = vec![2];
+        bytes.extend([count.to_le_bytes(), (place + 2 + text).to_le_bytes()].concat());
+        (0..count).for_each(|_| bytes.extend([&[12][..], &place.to_le_bytes()].concat()));
+        bytes.extend([(text & 0x7f) as u8 | 0x80, (text >> 7) as u8]);
+        bytes.resize(bytes.len() + usize::from(text), b'x');
+        assert!(read(&bytes).is_err());
+        // An array that contains itself.
+        assert!(read(&[2, 1, 0, 7, 0, 2, 0, 0]).is_err());
     }
 }
