@@ -19,7 +19,7 @@ use elver_sdk::protocol::settings::{Setting, SettingKind};
 use elver_sdk::protocol::Capabilities;
 use elver_sdk::sql::Where;
 use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
-use settings::Settings;
+use settings::{Settings, POSTGRES};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -36,7 +36,7 @@ impl Connector for Postgres {
         env!("CARGO_PKG_VERSION")
     }
     fn capabilities(&self) -> Capabilities {
-        let mut source_settings = settings::connection();
+        let mut source_settings = POSTGRES.settings();
         source_settings.extend([
             Where::setting(),
             Setting::optional(
@@ -52,7 +52,7 @@ impl Connector for Postgres {
                  destination; by default that is an error",
             ),
         ]);
-        let mut sink_settings = settings::connection();
+        let mut sink_settings = POSTGRES.settings();
         sink_settings.extend([
             Setting::optional(
                 "json_type",

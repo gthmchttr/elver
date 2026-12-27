@@ -4,9 +4,10 @@
 //! that none offers: rows of a binary `COPY` without a copy or a task switch per row, the logical
 //! replication protocol, and no async runtime. Password hashing comes from `postgres-protocol`.
 
-use crate::settings::{Binding, Settings, Tls, Wanted};
+use crate::settings::{Binding, Settings, Wanted};
 use crate::tls;
 use elver_sdk::cancel::HookGuard;
+use elver_sdk::server::Tls;
 use elver_sdk::sql::literal;
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
 use postgres_protocol::authentication::{md5_hash, sasl};
@@ -194,14 +195,17 @@ fn dial(settings: &Settings, (host, port): &(String, u16)) -> Result<Stream> {
     if host.starts_with('/') {
         let path = Path::new(host).join(format!(".s.PGSQL.{port}"));
         let socket = Socket::Unix(UnixStream::connect(path).map_err(failed)?);
-        socket.reference().set_read_timeout(Some(settings.connect_timeout)).map_err(failed)?;
+        socket
+            .reference()
+            .set_read_timeout(Some(settings.server.connect_timeout))
+            .map_err(failed)?;
         // It never leaves this machine.
         return Ok(Stream::Plain(socket));
     }
     let mut last = std::io::Error::new(ErrorKind::NotFound, "the name has no address");
     let mut found = None;
     for address in (host.as_str(), *port).to_socket_addrs().map_err(failed)? {
-        match TcpStream::connect_timeout(&address, settings.connect_timeout) {
+        match TcpStream::connect_timeout(&address, settings.server.connect_timeout) {
             Ok(socket) => {
                 found = Some(socket);
                 break;
@@ -220,16 +224,16 @@ fn dial(settings: &Settings, (host, port): &(String, u16)) -> Result<Stream> {
     socket.reference().set_tcp_keepalive(&keepalive).map_err(failed)?;
     #[cfg(target_os = "linux")]
     socket.reference().set_tcp_user_timeout(Some(Duration::from_secs(60))).map_err(failed)?;
-    socket.reference().set_read_timeout(Some(settings.connect_timeout)).map_err(failed)?;
+    socket.reference().set_read_timeout(Some(settings.server.connect_timeout)).map_err(failed)?;
 
-    if settings.tls == Tls::Disable {
+    if settings.server.tls == Tls::Disable {
         return Ok(Stream::Plain(socket));
     }
     socket.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).map_err(failed)?;
     let mut answer = [0];
     socket.read_exact(&mut answer).map_err(failed)?;
     if answer[0] != b'S' {
-        if settings.tls == Tls::Prefer {
+        if settings.server.tls == Tls::Prefer {
             return Ok(Stream::Plain(socket));
         }
         return Err(Error::config(format!(
@@ -270,7 +274,7 @@ impl Connection {
 
     fn open_as(settings: &Settings, replication: bool, cancel: &Cancel) -> Result<Self> {
         let mut problems: Vec<Error> = vec![];
-        for host in &settings.hosts {
+        for host in &settings.server.hosts {
             cancel.check()?;
             match Self::login(settings, host, replication, cancel).and_then(|mut c| {
                 c.check_wanted()?;
@@ -310,8 +314,8 @@ impl Connection {
         };
         let mut startup = 196_608u32.to_be_bytes().to_vec();
         let mut parameters = vec![
-            ("user", settings.user.as_str()),
-            ("database", &settings.database),
+            ("user", settings.server.user.as_str()),
+            ("database", &settings.server.database),
             ("application_name", &settings.application),
             ("client_encoding", "UTF8"),
         ];
@@ -341,8 +345,8 @@ impl Connection {
 
     fn authenticate(&mut self) -> Result<()> {
         let mut scram: Option<sasl::ScramSha256> = None;
-        let user = self.settings.user.clone();
-        let password = self.settings.password.clone();
+        let user = self.settings.server.user.clone();
+        let password = self.settings.server.password.clone();
         let need = || {
             let why = format!("the server asks for the password of user {user:?}; set `password`");
             password.as_deref().ok_or_else(|| Error::config(why))
@@ -540,7 +544,10 @@ impl Connection {
 
     /// Settings for more connections to the very same server.
     pub fn same_server(&self) -> Settings {
-        Settings { hosts: vec![self.host.clone()], wanted: Wanted::Any, ..self.settings.clone() }
+        let mut same = self.settings.clone();
+        same.server.hosts = vec![self.host.clone()];
+        same.wanted = Wanted::Any;
+        same
     }
 
     pub fn canceller(&self) -> Canceller {
