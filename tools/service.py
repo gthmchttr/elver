@@ -28,22 +28,25 @@ class Failed(Exception):
 def services(root=ROOT):
     with open(os.path.join(root, "connectors", "index.toml"), "rb") as f:
         index = tomllib.load(f)
-    return {c["name"]: c.get("service") for c in index.get("connector", [])}
+    return {c["name"]: c.get("service", []) for c in index.get("connector", [])}
 
 
 def matrix(names, root=ROOT):
     known = services(root)
     jobs = []
     for name in names:
-        service = known.get(name)
-        versions = service["versions"] if service else [""]
+        versions = [v for s in known.get(name, []) for v in s["versions"]] or [""]
         jobs += [{"connector": name, "version": v} for v in versions]
     return jobs
 
 
+def on_macos(found):
+    return next((s for s in found if "macos" in s), None)
+
+
 def matrix_macos(names, root=ROOT):
     known = services(root)
-    return [{"connector": n} for n in names if not known.get(n) or "macos" in known[n]]
+    return [{"connector": n} for n in names if not known.get(n) or on_macos(known[n])]
 
 
 def tell(service):
@@ -52,7 +55,7 @@ def tell(service):
 
 
 def start_macos(name, root=ROOT):
-    service = services(root)[name]
+    service = on_macos(services(root)[name])
     if service:
         script = os.path.join(root, service["macos"])
         subprocess.run([script, str(service["port"]), *service.get("args", [])], check=True)
@@ -70,8 +73,8 @@ def docker_run(service, version):
 def start(name, version, root=ROOT, attempts=90, pause=1.0):
     if not version:
         return
-    service = services(root)[name]
-    if version not in service["versions"]:
+    service = next((s for s in services(root)[name] if version in s["versions"]), None)
+    if not service:
         raise Failed(f"{name} lists no version {version}")
     subprocess.run(docker_run(service, version), check=True)
     ready = ["docker", "exec", CONTAINER, *service["ready"]]

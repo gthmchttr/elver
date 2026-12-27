@@ -191,7 +191,7 @@ by hand with the seed it printed.
 Add to its entry in `connectors/index.toml`; CI and the nightly run get one job for each version:
 
 ```toml
-[connector.service]
+[[connector.service]]
 image = "postgres"
 versions = ["15", "16", "17", "18", "19"]
 port = 5432
@@ -203,8 +203,14 @@ macos = "tools/postgres-macos.sh"
 args = ["-c", "wal_level=logical", "-c", "max_connections=300", "-c", "max_replication_slots=60", "-c", "max_wal_senders=60"]
 ```
 
+Tests that run against several servers, as MySQL and MariaDB, have a `[[connector.service]]` for each.
+A job starts one of them, found by its version, so no two may have the same one; each has a
+`variable` of its own, and only that of the running server is set. Coverage is measured with the
+newest version of the first.
+
 On macOS there is no Docker. `macos` names a script in `tools/` that starts one version there, as
 `tools/postgres-macos.sh` does with Homebrew; without it, the connector has no tests on macOS.
+With several services, the first that has a script is used.
 
 The server is started by `tools/service.py` rather than a workflow's `services:`, which cannot pass
 `args` to it.

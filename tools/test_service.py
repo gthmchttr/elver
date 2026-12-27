@@ -21,7 +21,7 @@ path = "connectors/csv"
 name = "postgres"
 path = "connectors/postgres"
 
-[connector.service]
+[[connector.service]]
 image = "postgres"
 versions = ["15", "19"]
 port = 5432
@@ -30,6 +30,18 @@ url = "postgres://postgres:secret@127.0.0.1:5432"
 ready = ["pg_isready", "-h", "127.0.0.1"]
 environment = { POSTGRES_PASSWORD = "secret" }
 args = ["-c", "wal_level=logical"]
+"""
+
+
+# Another server for the same connector.
+OTHER = """
+[[connector.service]]
+image = "other"
+versions = ["8"]
+port = 3306
+variable = "ELVER_TEST_OTHER"
+url = "other://127.0.0.1"
+ready = ["true"]
 """
 
 
@@ -80,6 +92,22 @@ class Index(unittest.TestCase):
              {"connector": "postgres", "version": "19"}],
         )
         self.assertEqual(service.matrix([], self.root), [])
+        self.index(POSTGRES + OTHER)
+        jobs = service.matrix(["postgres"], self.root)
+        self.assertEqual([j["version"] for j in jobs], ["15", "19", "8"])
+        self.assertEqual(check_index.problems(self.root), [])
+
+    def test_services_of_a_connector_can_be_told_apart(self):
+        for text, message in [
+            (POSTGRES + OTHER.replace('"8"', '"19"'), "same versions"),
+            (POSTGRES + OTHER.replace("_OTHER", "_POSTGRES"), "same variable"),
+            (POSTGRES + OTHER.replace("port = 3306\n", ""), "lacks ['port']"),
+            (POSTGRES.replace("[[connector.service]]", "[connector.service]"), "must be written as"),
+        ]:
+            with self.subTest(message=message):
+                self.index(text)
+                [problem] = check_index.problems(self.root)
+                self.assertIn(message, problem)
 
     def start(self, docker, version="19", attempts=3):
         """Runs `start` with a docker that is a shell script. Returns its calls and $GITHUB_ENV."""
@@ -108,6 +136,14 @@ class Index(unittest.TestCase):
         self.assertEqual(self.environment,
                          "ELVER_TEST_POSTGRES=postgres://postgres:secret@127.0.0.1:5432\n")
 
+    def test_the_version_says_which_server_to_start(self):
+        self.index(POSTGRES + OTHER)
+        self.start("exit 0", version="8")
+        self.assertTrue(self.calls[0].endswith("--publish 127.0.0.1:3306:3306 other:8"), self.calls)
+        self.assertEqual(self.environment, "ELVER_TEST_OTHER=other://127.0.0.1\n")
+        with self.assertRaisesRegex(service.Failed, "lists no version 9"):
+            self.start("exit 0", version="9")
+
     def test_a_server_that_never_answers_fails(self):
         with self.assertRaisesRegex(service.Failed, "did not become ready"):
             self.start('[ "$1" != exec ] || exit 1')
@@ -116,7 +152,7 @@ class Index(unittest.TestCase):
 
     def test_on_a_mac_a_script_starts_it(self):
         self.assertEqual(service.matrix_macos(["csv", "postgres"], self.root), [{"connector": "csv"}])
-        self.index(POSTGRES + 'macos = "tools/pg.sh"\n')
+        self.index(POSTGRES + 'macos = "tools/pg.sh"\n' + OTHER)
         self.assertEqual(check_index.problems(self.root), [])
         self.assertEqual(service.matrix_macos(["postgres"], self.root), [{"connector": "postgres"}])
         root = pathlib.Path(self.root)
@@ -133,8 +169,8 @@ class Index(unittest.TestCase):
 
     def test_the_real_servers_have_their_scripts(self):
         for name, found in service.services().items():
-            if found and "macos" in found:
-                self.assertTrue(os.access(os.path.join(service.ROOT, found["macos"]), os.X_OK), name)
+            for script in [s["macos"] for s in found if "macos" in s]:
+                self.assertTrue(os.access(os.path.join(service.ROOT, script), os.X_OK), name)
 
     def test_no_version_starts_nothing(self):
         self.start("exit 1", version="")

@@ -21,7 +21,7 @@ path = "connectors/csv"
 name = "postgres"
 path = "connectors/postgres"
 
-[connector.service]
+[[connector.service]]
 versions = ["15", "19"]
 variable = "ELVER_TEST_POSTGRES"
 """
