@@ -320,8 +320,6 @@ fn conformance() {
 /// The same for servers that allow no `LOAD DATA LOCAL`.
 #[test]
 fn conformance_with_insert() {
-    let only = ["sink", "append", "replace", "merge", "deletes", "alter", "chunks", "commit"];
-    let options = Options { only: only.map(Into::into).to_vec(), ..Options::default() };
-    conformance::run(&System(json!({"json_type": "longtext", "bulk": "insert"})), &options)
-        .assert();
+    let system = System(json!({"json_type": "longtext", "bulk": "insert"}));
+    conformance::run(&system, &Options::default()).assert();
 }

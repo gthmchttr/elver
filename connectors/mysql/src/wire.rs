@@ -429,7 +429,7 @@ impl Connection {
             "SET NAMES utf8mb4, sql_mode = 'ANSI_QUOTES,STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES,\
              NO_AUTO_VALUE_ON_ZERO', time_zone = '+00:00', autocommit = 1, lc_messages = 'en_US', \
              sql_safe_updates = 0, sql_select_limit = DEFAULT, sql_notes = 1, \
-             max_sort_length = 8192, max_error_count = 64, net_read_timeout = {FOREVER}, net_write_timeout = {FOREVER}, \
+             max_sort_length = 8192, net_read_timeout = {FOREVER}, net_write_timeout = {FOREVER}, \
              wait_timeout = {FOREVER}, {own}"
         ))?;
         Ok(())
