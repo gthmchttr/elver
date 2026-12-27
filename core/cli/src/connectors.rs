@@ -2,6 +2,7 @@
 
 use crate::ui::{clean, Ui};
 use elver_config::{Names, Pipeline};
+use elver_protocol::storage::Address;
 use elver_protocol::*;
 use elver_runner::{Cancel, Changed, Failure, Patience};
 use std::io::{BufRead, BufReader};
@@ -207,8 +208,13 @@ impl Scrub {
             match v {
                 // Names of types are in many messages, and hide nothing.
                 _ if name == "types" => {}
-                // Files are what messages are about. An address in the wrong place is not one.
+                // Files are what messages are about. The address of a database is not one, and the
+                // query of a web address may have a login.
                 serde_json::Value::String(s) if name == "path" && !s.contains("://") => {}
+                serde_json::Value::String(s) if name == "path" && Address::parse(s).is_ok() => {
+                    let query = Address::parse(s).ok().and_then(|a| a.query);
+                    out.extend(query.map(|q| (q, format!("<{name}>"))));
+                }
                 serde_json::Value::String(s) => {
                     out.push((s.clone(), format!("<{name}>")));
                     // As it looks in messages that quote it.
@@ -289,6 +295,9 @@ impl Connector {
     ) -> Result<Self> {
         let side = if role == Role::Source { "source" } else { "destination" };
         let connector = Self::start(connectors, side, &pipeline.end(role).connector, cancel)?;
+        if let Some(storage) = pipeline.storage_for(connector.capabilities()) {
+            connector.call(storage)?;
+        }
         connector.call(pipeline.configure(role, &Names::default()))?;
         Ok(connector)
     }
@@ -325,6 +334,15 @@ mod tests {
             serde_json::json!({"path": "pg://ann:hunter2@db/x", "user": "hunter2", "host": "swordfish"}),
         );
         assert_eq!(s.apply("cannot open pg://ann:hunter2@db/x"), "cannot open <path>");
+        let of = |path: &str| scrub(serde_json::json!({"path": path}));
+        let bucket = "nothing at s3://lake/in.csv";
+        assert_eq!(of("s3://lake/in.csv").apply(bucket), bucket);
+        let web = of("https://x.org/in.csv?sheet=hunter2");
+        assert_eq!(
+            web.apply("https://x.org/in.csv?sheet=hunter2 is"),
+            "https://x.org/in.csv?<path> is"
+        );
+        assert_eq!(of("s3://ann:hunter2@lake").apply("no s3://ann:hunter2@lake"), "no <path>");
         assert_eq!(s.apply("xhunter2x and swordfish@db"), "x<user>x and <host>@db");
     }
 

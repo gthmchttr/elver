@@ -199,8 +199,21 @@ impl Connector {
         patience: &Patience,
     ) -> Result<Self> {
         let connector = Self::of(runner, role, pipeline, patience)?;
-        connector.call(pipeline.configure(role, names), patience)?;
+        connector.configure(role, pipeline, names, patience)?;
         Ok(connector)
+    }
+
+    pub(crate) fn configure(
+        &self,
+        role: Role,
+        pipeline: &Pipeline,
+        names: &Names,
+        patience: &Patience,
+    ) -> Result<()> {
+        if let Some(storage) = pipeline.storage_for(self.capabilities()) {
+            self.call(storage, patience)?;
+        }
+        self.call(pipeline.configure(role, names), patience).map(drop)
     }
 
     pub fn info(&self) -> &ConnectorInfo {

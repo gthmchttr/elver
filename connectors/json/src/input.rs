@@ -387,7 +387,7 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
 /// written as an escape, so there is no doubt.
 pub fn next_line(part: &Part, at: u64, cancel: &Cancel) -> Result<u64> {
     debug_assert!(part.compression == Compression::None);
-    let mut from = elver_files::input::At { file: &*part.file, at, end: part.range.end };
+    let mut from = elver_files::input::At { file: &part.file, at, end: part.range.end };
     let mut buf = vec![0; 64 << 10];
     let mut at = at;
     loop {
@@ -411,7 +411,6 @@ mod tests {
     use elver_files::input::Head;
     use std::io::Write;
     use std::ops::Range;
-    use std::sync::Arc;
 
     struct Random(u64);
     impl Random {
@@ -427,7 +426,7 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(content).unwrap();
         let size = content.len() as u64;
-        Part::new("t", Arc::new(file), Compression::None, range, size, Head::default())
+        Part::new("t", file.into(), Compression::None, range, size, Head::default())
     }
 
     /// Every record's place, problem and values.

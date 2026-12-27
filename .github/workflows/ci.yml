@@ -38,7 +38,9 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, rust: stable }
-          - { os: ubuntu-latest, rust: "1.89" } # oldest supported
+          # The oldest supported. What works with files needs 1.95, as object_store does.
+          - { os: ubuntu-latest, rust: "1.89", crates: "--workspace --exclude elver-cloud --exclude elver-files --exclude elver-testkit-cloud" }
+          - { os: ubuntu-latest, rust: "1.95", crates: "--package elver-cloud --package elver-files --package elver-testkit-cloud" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -47,9 +49,28 @@ jobs:
       - run: rustup toolchain install ${{ matrix.rust }} --profile minimal && rustup default ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with: { workspaces: core }
-      - run: cargo test --locked
+      - run: cargo test --locked ${{ matrix.crates }}
       - name: Repeat crash tests to catch races
+        if: matrix.rust != '1.95'
         run: for _ in $(seq 25); do cargo test --locked -q -p elver-testkit --test faults --test scenarios || exit 1; done
+
+  # Cloud storage on servers that speak like the clouds.
+  cloud:
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [rustfs, minio, azurite]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: core }
+      - run: python3 ../tools/cloud_service.py start ${{ matrix.server }}
+      - run: cargo test --locked --package elver-cloud --lib live
+        env: { ELVER_TEST_CLOUD_ROUNDS: "50" }
 
   dependencies:
     runs-on: ubuntu-latest
@@ -104,6 +125,9 @@ jobs:
       - name: Start the server its tests need
         if: matrix.version != ''
         run: python3 tools/service.py start "$PROJECT" "$VERSION"
+      - name: Start the object store its tests need
+        if: matrix.store != ''
+        run: python3 tools/cloud_service.py start ${{ matrix.store }}
       - run: python3 tools/coverage.py measure "$PROJECT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -130,7 +154,7 @@ jobs:
   # The one check branch protection needs to require.
   ci-ok:
     if: always()
-    needs: [lint, test, dependencies, coverage-plan, measure, coverage]
+    needs: [lint, test, cloud, dependencies, coverage-plan, measure, coverage]
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: . } }
     steps:
@@ -138,7 +162,7 @@ jobs:
       # Only if there was nothing to measure may measuring have been skipped.
       - run: |
           jq -en '(env.RESULTS | fromjson | map_values(.result)) as $r
-            | ($r | length) == 6 and ($r | to_entries | all(.value == "success"
+            | ($r | length) == 7 and ($r | to_entries | all(.value == "success"
                 or (.value == "skipped" and env.JOBS == "[]" and (.key == "measure" or .key == "coverage"))))'
         env:
           RESULTS: ${{ toJSON(needs) }}

@@ -324,6 +324,7 @@ fn load(mode: WriteMode, fields: &[(&str, ColumnType, bool)], key: &[&str]) -> S
         alter: vec![],
         dedup_cursor: None,
         errors: false,
+        chunks: false,
     }
 }
 

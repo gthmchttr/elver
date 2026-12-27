@@ -78,7 +78,11 @@ static SECRETS: Mutex<Vec<String>> = Mutex::new(vec![]);
 
 fn remember_secrets(settings: &[Setting], config: &Value) {
     let secret = settings.iter().filter(|s| s.secret).filter_map(|s| config[&s.name].as_str());
-    SECRETS.lock().unwrap().extend(secret.filter(|s| !s.is_empty()).map(String::from));
+    remember(secret.map(String::from));
+}
+
+fn remember(secrets: impl IntoIterator<Item = String>) {
+    SECRETS.lock().unwrap().extend(secrets.into_iter().filter(|s| !s.is_empty()));
 }
 
 fn redact(mut message: String) -> String {
@@ -192,6 +196,7 @@ struct Session<'a> {
     connector: &'a dyn Connector,
     capabilities: Capabilities,
     cancel: Cancel,
+    storage: Storage,
     source: Option<Box<dyn Source>>,
     sink: Option<Box<dyn Sink>>,
     reading: Option<Reading>,
@@ -209,6 +214,7 @@ impl<'a> Session<'a> {
             connector,
             capabilities: connector.capabilities(),
             cancel,
+            storage: Storage::default(),
             source: None,
             sink: None,
             reading: None,
@@ -245,6 +251,11 @@ impl<'a> Session<'a> {
                     .ok_or_else(|| Error::config("incompatible protocol version"))?,
                 capabilities: self.capabilities.clone(),
             }),
+            Request::Storage { storage } => {
+                remember(storage.secrets());
+                self.storage = storage;
+                Response::Ok
+            }
             Request::Configure { role, config, streams } => {
                 let caps = &self.capabilities;
                 let (feature, accepted) = match role {
@@ -255,6 +266,7 @@ impl<'a> Session<'a> {
                 remember_secrets(accepted, &config);
                 streams.iter().for_each(|s| remember_secrets(accepted, &s.settings));
                 let config = Config::new(accepted, config, streams)?;
+                let config = config.with_storage(self.storage.clone());
                 let config = match role {
                     Role::Saved => {
                         self.capabilities.require(Feature::Source)?;

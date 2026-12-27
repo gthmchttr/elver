@@ -59,6 +59,7 @@ pub fn keep(sink: &Client, lanes: &Path, stream: &str) -> Result<Row> {
         dedup_cursor: None,
         alter: vec![],
         errors: true,
+        chunks: false,
     };
     sink.call(Request::Prepare { streams: vec![load] })?;
     let cell = |field: &Field| match (&field.name[..], &field.ty) {
@@ -110,7 +111,16 @@ impl Both<'_> {
                 alter.retain(|c| !matches!(c, SchemaChange::AllowNull { .. }));
             }
             let (schema, errors) = (schema.clone(), i == 1);
-            Ok(StreamLoad { schema, mode, key, changes: false, alter, dedup_cursor: None, errors })
+            Ok(StreamLoad {
+                schema,
+                mode,
+                key,
+                changes: false,
+                alter,
+                dedup_cursor: None,
+                errors,
+                chunks: false,
+            })
         };
         let key = |mode, key: Vec<String>| if mode == WriteMode::Merge { key } else { vec![] };
         let schema = errors_schema();

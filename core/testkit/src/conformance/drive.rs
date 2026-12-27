@@ -2,6 +2,7 @@
 
 use super::{ensure, Ctx, Harness, MARK};
 use crate::data::{Row, TableDef};
+use crate::driver::configure;
 use crate::peer::{Capture, Feed};
 use elver_protocol::{client::Client, *};
 use serde_json::{json, Value};
@@ -45,14 +46,14 @@ impl Conn {
     pub fn source_with(ctx: &Ctx, streams: Vec<StreamSettings>) -> Result<Self> {
         let conn = Self::spawn(ctx)?;
         let config = ctx.sandbox.source_settings();
-        conn.call(Request::Configure { role: Role::Source, config, streams })?;
+        configure(|r| conn.call(r), Role::Source, config, streams)?;
         Ok(conn)
     }
 
     pub fn sink(ctx: &Ctx) -> Result<Self> {
         let conn = Self::spawn(ctx)?;
         let config = ctx.sandbox.sink_settings();
-        conn.call(Request::Configure { role: Role::Sink, config, streams: vec![] })?;
+        configure(|r| conn.call(r), Role::Sink, config, vec![])?;
         Ok(conn)
     }
 
@@ -156,6 +157,7 @@ pub fn prepare(sink: &Conn, puts: &[Put], status: &[TargetStatus]) -> Result<()>
             alter,
             dedup_cursor: put.dedup.clone(),
             errors: false,
+            chunks: true,
         });
     }
     sink.call(Request::Prepare { streams: loads }).map(drop)

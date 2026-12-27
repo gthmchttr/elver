@@ -90,7 +90,7 @@ If a file changes while it is read, the load fails and nothing is committed.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a folder or a file on this machine; may hold `{stream}`, `{schema}`, `{table}` |
+| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}` |
 | `partition_by` | | columns that get folders, see below |
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
 | `compression` | `zstd` | `zstd`, `snappy`, `gzip`, `lz4` or `none`, for the columns inside the file |
@@ -167,8 +167,26 @@ use less.
 When a load adds a column, older files do not have it. Elver and DuckDB (with `union_by_name`) read
 such files together; other programs may need to be told.
 
+## In a cloud or on the web (beta)
+
+`path` may also be `s3://bucket/folder`, `gs://bucket/folder` or `az://container/folder`, to read and to
+write, with everything described here. RustFS and MinIO work as well. A file at an `https://` address can
+be read.
+
+```yaml
+from: { parquet: { path: "https://example.com/orders.parquet" } }
+to:   { parquet: { path: s3://acme-lake/orders } }
+storage:
+  s3://acme-lake: { region: eu-central-1 }
+```
+
+Keys, servers and what is different there are described under
+[`storage`](../../docs/pipeline-file.md#storage-files-in-a-cloud-or-on-the-web-beta). Mainly: the files of
+a load do not appear in one step for other programs if there are several.
+
 ## Development
 
 ```sh
 cargo test --locked
+python3 ../../tools/cloud_service.py start rustfs   # prints what to set, for tests/cloud.rs
 ```

@@ -8,7 +8,7 @@ use elver_protocol::{client::Client, *};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,19 @@ pub fn content(path: &Path) -> std::io::Result<String> {
         _ => std::io::BufReader::new(file).read_to_string(&mut out)?,
     };
     Ok(out)
+}
+
+/// Compresses a file whose name ends like this, if it says so.
+pub fn packed(ending: &str, content: &[u8]) -> std::io::Result<Vec<u8>> {
+    if ending.ends_with(".gz") {
+        let mut out = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        out.write_all(content)?;
+        return out.finish();
+    }
+    match ending.ends_with(".zst") {
+        true => zstd::bulk::compress(content, 1),
+        false => Ok(content.to_vec()),
+    }
 }
 
 /// The visible files and folders in a folder, by name.
@@ -111,11 +124,48 @@ pub trait Format: Sync {
     }
 }
 
+/// A folder of an object store, reached without any code of the connector.
+pub trait Bucket: Send + Sync {
+    /// Like `s3://bucket/some/folder`.
+    fn url(&self) -> String;
+    /// How to reach it, as in a pipeline file.
+    fn storage(&self) -> Value;
+    fn put(&self, name: &str, content: &[u8]) -> Result<()>;
+    fn delete(&self, name: &str) -> Result<()>;
+    /// All objects whose names begin like this, and their versions.
+    fn list(&self, start: &str) -> Result<BTreeMap<String, String>>;
+    /// The visible files in a folder that is a target, as they were before or after a commit. The
+    /// state beside them says which of them are just becoming visible.
+    fn settled(&self, folder: &str) -> Result<BTreeMap<String, String>>;
+    /// `None` if it is gone.
+    fn get(&self, name: &str) -> Result<Option<Vec<u8>>>;
+}
+
+/// Copies the files of a target in a store to a folder on this machine, all as they were at one
+/// moment.
+pub fn fetch(bucket: &dyn Bucket, folder: &str, to: &Path) -> Result<()> {
+    let start = format!("{folder}/");
+    loop {
+        let before = bucket.settled(folder)?;
+        let _ = fs::remove_dir_all(to);
+        for name in before.keys() {
+            if let Some(content) = bucket.get(name)? {
+                put(&to.join(&name[start.len()..]), &content)?;
+            }
+        }
+        if bucket.settled(folder)? == before {
+            return Ok(());
+        }
+    }
+}
+
 /// The conformance harness of a connector for files.
 pub struct FileHarness<F> {
     /// Usually `env!("CARGO_BIN_EXE_…")`.
     pub program: &'static str,
     pub format: F,
+    /// Where the files are, if they are not on this machine.
+    pub bucket: Option<std::sync::Arc<dyn Bucket>>,
 }
 
 impl<F: Format + Clone + 'static> Harness for FileHarness<F> {
@@ -125,6 +175,9 @@ impl<F: Format + Clone + 'static> Harness for FileHarness<F> {
     fn sandbox(&self, dir: &Path) -> Result<Box<dyn Sandbox>> {
         Ok(Box::new(Folders {
             format: self.format.clone(),
+            // Each sandbox has a folder of its own, whose name nobody else has.
+            bucket: self.bucket.clone().map(|b| (b, dir.to_string_lossy().replace(['/', '.'], ""))),
+            dir: dir.into(),
             source: dir.join("in"),
             sink: dir.join("out"),
             seeded: Mutex::default(),
@@ -136,6 +189,9 @@ impl<F: Format + Clone + 'static> Harness for FileHarness<F> {
 /// Each source table is a folder of files, and so is each target.
 struct Folders<F> {
     format: F,
+    /// And the folder in there. What is in the one here is the same.
+    bucket: Option<(std::sync::Arc<dyn Bucket>, String)>,
+    dir: PathBuf,
     source: PathBuf,
     sink: PathBuf,
     seeded: Mutex<Seeded>,
@@ -156,8 +212,39 @@ impl<F: Format> Folders<F> {
         let n = self.next.fetch_add(1, SeqCst);
         let name = format!("{n:05}.{}", self.format.extension());
         let path = self.source.join(&table.name).join(name);
-        put(&path, content)?;
+        self.put(&path, content)?;
         Ok(path)
+    }
+
+    fn name_of(&self, path: &Path, folder: &str) -> String {
+        let inside = path.strip_prefix(&self.dir).expect("a file of ours");
+        format!("{folder}/{}", inside.display())
+    }
+
+    fn put(&self, path: &Path, content: &[u8]) -> Result<()> {
+        put(path, content)?;
+        match &self.bucket {
+            Some((bucket, folder)) => bucket.put(&self.name_of(path, folder), content),
+            None => Ok(()),
+        }
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        fs::remove_file(path)?;
+        match &self.bucket {
+            Some((bucket, folder)) => bucket.delete(&self.name_of(path, folder)),
+            None => Ok(()),
+        }
+    }
+
+    /// The setting for a folder here.
+    fn place(&self, path: &Path, settings: &mut Value) {
+        settings["path"] = json!(path);
+        if let Some((bucket, folder)) = &self.bucket {
+            let url = format!("{}/{}", bucket.url(), self.name_of(path, folder));
+            settings["path"] = url.into();
+            settings["storage"] = bucket.storage();
+        }
     }
 
     fn add(&self, table: &TableDef, rows: &[Row]) -> Result<()> {
@@ -175,7 +262,7 @@ impl<F: Format> Folders<F> {
     }
 
     fn replace(&self, table: &TableDef, path: PathBuf, rows: Vec<Row>) -> Result<()> {
-        put(&path, &self.format.encode(table, &rows)?)?;
+        self.put(&path, &self.format.encode(table, &rows)?)?;
         self.seeded.lock().unwrap().files.insert(path, rows);
         Ok(())
     }
@@ -191,7 +278,7 @@ impl<F: Format> Folders<F> {
             if self.format.changes_in_place() {
                 self.replace(table, path, rows)?;
             } else {
-                fs::remove_file(&path)?;
+                self.remove(&path)?;
                 self.seeded.lock().unwrap().files.remove(&path);
                 self.add(table, &rows)?;
             }
@@ -203,7 +290,8 @@ impl<F: Format> Folders<F> {
 impl<F: Format> Sandbox for Folders<F> {
     fn source_settings(&self) -> Value {
         let seeded = self.seeded.lock().unwrap();
-        let mut settings = json!({"path": self.source, "key": seeded.keys});
+        let mut settings = json!({"key": seeded.keys});
+        self.place(&self.source, &mut settings);
         if self.format.needs_types() {
             settings["types"] = seeded.types.clone().into();
         }
@@ -211,7 +299,7 @@ impl<F: Format> Sandbox for Folders<F> {
     }
     fn sink_settings(&self) -> Value {
         let mut settings = self.format.sink_settings();
-        settings["path"] = json!(self.sink);
+        self.place(&self.sink, &mut settings);
         settings
     }
     fn seed(&self, table: &TableDef, rows: &[Row]) -> Result<()> {
@@ -242,6 +330,9 @@ impl<F: Format> Sandbox for Folders<F> {
     }
     fn read_target(&self, table: &TableDef) -> Result<Option<Vec<Row>>> {
         let folder = self.sink.join(&table.name);
+        if let Some((bucket, own)) = &self.bucket {
+            fetch(&**bucket, &self.name_of(&folder, own), &folder)?;
+        }
         // A reader that opens one file after the other must notice if the folder is swapped.
         loop {
             let look =
@@ -259,6 +350,9 @@ impl<F: Format> Sandbox for Folders<F> {
                 return rows.map(Some);
             }
         }
+    }
+    fn keeps_old_content(&self) -> bool {
+        self.bucket.is_none()
     }
     fn corrupt(&self, table: &TableDef) -> Result<Staged> {
         self.new_file(table, &self.format.corrupt(table)?)?;

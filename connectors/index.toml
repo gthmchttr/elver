@@ -8,6 +8,7 @@
 [[connector]]
 name = "csv"
 path = "connectors/csv"
+stores = true
 
 [[connector]]
 name = "duckdb"
@@ -20,10 +21,12 @@ path = "connectors/sqlite"
 [[connector]]
 name = "json"
 path = "connectors/json"
+stores = true
 
 [[connector]]
 name = "parquet"
 path = "connectors/parquet"
+stores = true
 
 [[connector]]
 name = "postgres"

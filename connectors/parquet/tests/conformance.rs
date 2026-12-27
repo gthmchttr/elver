@@ -8,7 +8,7 @@ use elver_testkit::files::{FileHarness, Format};
 
 fn conforms_with(format: impl Format + Clone + 'static) {
     let program = env!("CARGO_BIN_EXE_elver-connector-parquet");
-    conformance::run(&FileHarness { program, format }, &Options::default()).assert();
+    conformance::run(&FileHarness { program, format, bucket: None }, &Options::default()).assert();
 }
 
 #[test]

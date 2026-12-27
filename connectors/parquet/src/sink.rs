@@ -2,7 +2,9 @@
 
 use crate::config::ENDINGS;
 use crate::failed;
-use elver_files::sink::{self, Part};
+use crate::input::Input;
+use elver_files::out::Out;
+use elver_files::sink::{self, Input as From, Part};
 use elver_files::write::Target;
 use elver_sdk::arrow::array::{new_null_array, ArrayRef};
 use elver_sdk::arrow::compute::{cast_with_options, CastOptions};
@@ -19,8 +21,6 @@ use parquet::column::writer::ColumnCloseResult;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
-use std::fs::File;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// A lane holds an encoded row group in memory until it is complete.
@@ -55,7 +55,7 @@ impl sink::Format for Format {
         ".parquet"
     }
 
-    fn begin(&self, out: File, part: Part) -> Result<Body> {
+    fn begin(&self, out: Out, part: Part) -> Result<Body> {
         let schema = arrow(part.fields);
         let properties = WriterProperties::builder()
             .set_compression(self.compression)
@@ -71,15 +71,17 @@ impl sink::Format for Format {
     }
 
     /// Copies the row groups as they are.
-    fn join(&self, parts: &[PathBuf], whole: &mut File) -> Result<()> {
-        let mut out = None;
-        for path in parts {
-            let at = |e: Error| e.context(path.display());
-            let part = File::open(path).map_err(|e| at(e.into()))?;
+    fn join(&self, parts: &[From], whole: Out) -> Result<()> {
+        let (mut out, mut whole) = (None, Some(whole));
+        for From { name, file, size } in parts {
+            let at = |e: Error| e.context(name);
+            let part = Input::look(file.clone(), *size);
+            part.fetch().map_err(at)?;
             let metadata = ParquetMetaDataReader::new()
                 .with_page_index_policy(PageIndexPolicy::Optional)
                 .parse_and_finish(&part)
-                .map_err(|e| at(failed(e)))?;
+                .map_err(|e| at(part.failed().unwrap_or_else(|| failed(e))))?;
+            let part = Input::all(file.clone(), *size);
             let file = metadata.file_metadata();
             let out = match &mut out {
                 Some(out) => out,
@@ -89,7 +91,7 @@ impl sink::Format for Format {
                         .set_key_value_metadata(file.key_value_metadata().cloned())
                         .build();
                     let schema = file.schema_descr().root_schema_ptr();
-                    let to = whole.try_clone()?;
+                    let to = whole.take().ok_or_else(|| Error::fatal("lost the file"))?;
                     let new = SerializedFileWriter::new(to, schema, Arc::new(properties));
                     none.insert(new.map_err(failed)?)
                 }
@@ -106,7 +108,8 @@ impl sink::Format for Format {
                         column_index: index.and_then(|p| p.column_index(i, c)).cloned(),
                         offset_index: index.and_then(|p| p.offset_index(i, c)).cloned(),
                     };
-                    to.append_column(&part, close).map_err(|e| at(failed(e)))?;
+                    let added = to.append_column(&part, close);
+                    added.map_err(|e| at(part.failed().unwrap_or_else(|| failed(e))))?;
                 }
                 to.close().map_err(failed)?;
             }
@@ -125,7 +128,7 @@ pub struct Body {
     limits: (usize, usize),
     groups: ArrowRowGroupWriterFactory,
     /// And whether its end is written.
-    file: Mutex<(SerializedFileWriter<File>, bool)>,
+    file: Mutex<(SerializedFileWriter<Out>, bool)>,
 }
 
 impl sink::Body for Body {

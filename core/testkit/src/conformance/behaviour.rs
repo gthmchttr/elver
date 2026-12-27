@@ -3,6 +3,7 @@
 use super::drive::{self, read_spec, Conn, LIMIT};
 use super::values::{many, pairs};
 use super::{ensure, Case, CheckResult, Ctx, Done, MARK};
+use crate::driver::configure;
 use crate::peer::{Capture, Feed};
 use elver_protocol::*;
 use serde_json::{json, Value};
@@ -167,7 +168,7 @@ impl Drop for Raw {
 fn raw(ctx: &Ctx, role: Role, config: Value) -> Result<Raw> {
     let mut raw = Raw::spawn(ctx)?;
     raw.call(Request::Hello { protocol: PROTOCOL })?;
-    raw.call(Request::Configure { role, config, streams: vec![] })?;
+    configure(|r| raw.call(r), role, config, vec![])?;
     raw.call(Request::Check)?;
     Ok(raw)
 }
@@ -210,7 +211,7 @@ fn own_settings(ctx: &Ctx, role: Role, known: &[Setting], config: Value) -> Chec
     let configure = |settings: Value| {
         let streams = vec![StreamSettings { stream: drive::stream_id("own"), settings }];
         let conn = Conn::spawn(ctx)?;
-        conn.call(Request::Configure { role, config: config.clone(), streams }).map(drop)
+        configure(|r| conn.call(r), role, config.clone(), streams).map(drop)
     };
     configure(json!({}))?;
     for setting in known {
@@ -260,8 +261,8 @@ fn secrets(ctx: &Ctx, role: Role) -> CheckResult {
     let mut errors = vec![];
     for config in [wrong, config.clone()] {
         let conn = Conn::spawn(ctx)?;
+        errors.extend(configure(|r| conn.call(r), role, config, vec![]).err());
         let requests = [
-            Request::Configure { role, config, streams: vec![] },
             Request::Check,
             match role {
                 Role::Source => Request::Discover,

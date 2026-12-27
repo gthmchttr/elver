@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       connectors: ${{ steps.plan.outputs.connectors }}
+      stores: ${{ steps.plan.outputs.stores }}
       coverage: ${{ steps.plan.outputs.coverage }}
       manifests: ${{ steps.plan.outputs.manifests }}
       seed: ${{ steps.plan.outputs.seed }}
@@ -45,6 +46,7 @@ jobs:
           {
             echo "seed=$seed"
             echo "connectors=$(python3 tools/service.py matrix "$names")"
+            echo "stores=$(python3 tools/service.py stores "$names")"
             echo "coverage=$(python3 tools/coverage.py jobs)"
             echo "manifests=$(jq -cn --argjson names "$names" '["core/Cargo.toml"] + [$names[] | "connectors/\(.)/Cargo.toml"]')"
           } >> "$GITHUB_OUTPUT"
@@ -73,6 +75,30 @@ jobs:
           echo "Conformance seed: $ELVER_CONFORMANCE_SEED"
           cd "connectors/$CONNECTOR"
           cargo test --release --locked --test conformance -- --nocapture
+
+  # The file connectors on every server that speaks like a cloud.
+  stores:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.stores) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python3 tools/cloud_service.py start ${{ matrix.store }}
+      - name: Conformance with 200 crash rounds
+        env:
+          CONNECTOR: ${{ matrix.connector }}
+          ELVER_CONFORMANCE_ROUNDS: "200"
+          ELVER_CONFORMANCE_SEED: ${{ needs.plan.outputs.seed }}
+        run: |
+          echo "Conformance seed: $ELVER_CONFORMANCE_SEED"
+          cd "connectors/$CONNECTOR"
+          cargo test --release --locked --test cloud -- --nocapture
 
   macos:
     uses: ./.github/workflows/macos.yml
@@ -124,6 +150,8 @@ jobs:
       - run: tools/get-cargo-llvm-cov.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - if: matrix.version != ''
         run: python3 tools/service.py start "$PROJECT" "$VERSION"
+      - if: matrix.store != ''
+        run: python3 tools/cloud_service.py start ${{ matrix.store }}
       - run: python3 tools/coverage.py measure "$PROJECT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -163,7 +191,7 @@ jobs:
   # The only job that may write, and it runs none of the project's dependencies.
   report:
     if: ${{ !cancelled() }}
-    needs: [plan, conformance, macos, newest-core, newest, measure, coverage, advisories]
+    needs: [plan, conformance, stores, macos, newest-core, newest, measure, coverage, advisories]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -94,6 +94,11 @@ pub trait Sandbox: Sync {
     /// `None` if there is no such target. It must fail if the target lacks one of the columns or
     /// has others. May be called while the sink is committing.
     fn read_target(&self, table: &TableDef) -> Result<Option<Vec<Row>>>;
+    /// Whether a source can go on reading what was there when it began after it changed. Otherwise
+    /// it has to fail, and the run is tried again.
+    fn keeps_old_content(&self) -> bool {
+        true
+    }
     /// Adds a row the source cannot represent (text in a number column, a torn line).
     fn corrupt(&self, table: &TableDef) -> Result<Staged>;
     /// Makes positions handed out before this call unusable: trim the log, expire the token.

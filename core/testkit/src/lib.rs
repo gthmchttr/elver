@@ -116,6 +116,7 @@ impl Load<'_> {
                 alter,
                 dedup_cursor: None,
                 errors: false,
+                chunks: false,
             });
         }
         self.sink.call(Request::Prepare { streams: loads })?;

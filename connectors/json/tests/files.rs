@@ -131,7 +131,7 @@ fn a_value_that_breaks_the_inferred_type_is_a_bad_row() {
         (0..200).for_each(|_| line(usual));
         line(odd);
         line(usual);
-        let e = parse(&text, json!({"sample_rows": 50})).err().expect(odd);
+        let e = parse(&text, json!({"sample_rows": 50})).expect_err(odd);
         assert_eq!(e.class, ErrorClass::BadRows, "{odd}: {e}");
         assert!(e.message.starts_with("t.json, line 201, column \"odd one\": "), "{e}");
         assert!(!e.message.contains(odd), "the value is in the message: {e}");
@@ -255,7 +255,7 @@ fn records_that_are_no_rows() {
         ("{\"a\": \"\t\"}", "control character"),
         ("{\"a\": [1,]}", "a value is expected"),
     ] {
-        let e = parse(format!("{good}\n{line}\n{good}"), json!({})).err().expect(line);
+        let e = parse(format!("{good}\n{line}\n{good}"), json!({})).expect_err(line);
         assert_eq!(e.class, ErrorClass::BadRows, "{e}");
         assert!(e.message.starts_with("t.json, line 3: ") && e.message.contains(why), "{e}");
     }
@@ -276,7 +276,7 @@ fn records_that_are_no_rows() {
         ("[]", "no columns"),
         ("{}\n", "no columns"),
     ] {
-        let e = parse(text, json!({})).err().expect(text);
+        let e = parse(text, json!({})).expect_err(text);
         assert!(e.message.contains(part), "{e}");
     }
 }

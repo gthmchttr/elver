@@ -4,6 +4,7 @@
 //! - [`settings`]: the settings every one of them has.
 //! - [`list`]: which files make up which stream.
 //! - [`layout`]: names in paths, and folders for rows with a value in common.
+//! - [`handle`]: an open file, here or in an object store.
 //! - [`input`]: reading a file or a part of it, whatever it is compressed with.
 //! - [`open`]: one consistent view of many files, and resuming.
 //! - [`source`]: reading formats made of rows, in lanes, with cursors.
@@ -15,13 +16,17 @@
 //! `sink` and `errors` are what a [`Connector`](elver_sdk::Connector) returns.
 
 pub mod cursor;
+pub mod handle;
 pub mod input;
 pub mod layout;
 pub mod list;
 pub mod open;
+pub mod out;
+mod remote;
 pub mod settings;
 pub mod sink;
 pub mod source;
+mod store;
 pub mod text;
 mod tree;
 pub mod value;
@@ -31,7 +36,8 @@ use elver_sdk::protocol::{Capabilities, Feature, Setting};
 
 /// What every connector for files can do, and why not the rest.
 pub fn capabilities(source_settings: Vec<Setting>, sink_settings: Vec<Setting>) -> Capabilities {
-    Capabilities { source_settings, sink_settings, ..Capabilities::default() }
+    let storage = true;
+    Capabilities { source_settings, sink_settings, storage, ..Capabilities::default() }
         .limit(Feature::Merge, "files have no keys, so a row cannot be found and changed")
         .limit(Feature::Deletes, "files have no keys, so a row cannot be found and removed")
         .limit(

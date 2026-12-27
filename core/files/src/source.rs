@@ -1,6 +1,7 @@
 //! Reading: which columns there are, one consistent view of the files, and their rows.
 
 use crate::cursor::{self, Key};
+use crate::handle::Handle;
 use crate::input::{Compression, Head, Part};
 use crate::list::{given_columns, Entry};
 use crate::open::{self, Looked as _, HELD};
@@ -13,9 +14,8 @@ use elver_sdk::{ByStream, Cancel, LaneWriter, Raw, Reject, Snapshot, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Smaller pieces are not worth a lane.
 const MIN_PIECE: u64 = 1 << 20;
@@ -106,7 +106,7 @@ pub trait Row {
 }
 
 /// What is known about the type of a column.
-pub trait Guess: Default {
+pub trait Guess: Default + Send {
     /// Keeps only what fits the values of both.
     fn join(&mut self, other: &Self);
     fn ty(&self) -> ColumnType;
@@ -115,21 +115,33 @@ pub trait Guess: Default {
 /// A file that was just opened.
 pub struct Opened {
     pub entry: Entry,
-    pub file: Arc<File>,
+    pub file: Handle,
     pub compression: Compression,
+    /// 0 if it is not known.
+    size: u64,
 }
 
 impl Opened {
-    fn new(entry: Entry) -> Result<Self> {
-        let file = Arc::new(entry.open()?);
+    fn new(entry: Entry, cancel: &Cancel) -> Result<Self> {
+        let file = entry.open(cancel)?;
+        let size = file.size(entry.size);
         let compression = Compression::of(&file).map_err(|e| e.context(&entry.name))?;
-        Ok(Self { entry, file, compression })
+        Ok(Self { entry, file, compression, size })
+    }
+
+    /// Where the content ends, if that is known.
+    fn end(&self) -> u64 {
+        let known = self.compression == Compression::None && self.file.knows_size();
+        if known {
+            self.size
+        } else {
+            u64::MAX
+        }
     }
 
     /// Everything after `head`.
     pub fn after(&self, head: Head) -> Part {
-        let size = self.entry.size;
-        let end = if self.compression == Compression::None { size } else { u64::MAX };
+        let (size, end) = (self.size, self.end());
         let range = head.bytes.min(end)..end;
         Part::new(&self.entry.name, self.file.clone(), self.compression, range, size, head)
     }
@@ -138,7 +150,7 @@ impl Opened {
     pub fn estimate(&self, rows: u64, bytes: u64) -> u64 {
         // Compressed text is about a quarter of its size.
         let factor = if self.compression == Compression::None { 1 } else { 4 };
-        let all = rows as f64 * (self.entry.size * factor) as f64 / bytes.max(1) as f64;
+        let all = rows as f64 * (self.size * factor) as f64 / bytes.max(1) as f64;
         rows.max(all as u64)
     }
 }
@@ -160,11 +172,14 @@ pub struct Files<F>(pub ByStream<Reading<F>>);
 /// A file of an open view.
 struct ViewFile {
     entry: Entry,
-    held: Option<Arc<File>>,
+    size: u64,
+    held: Option<Handle>,
     compression: Compression,
     head: Head,
     /// Cannot be split.
     whole: bool,
+    /// Where it ends, if that is known.
+    end: u64,
     /// Fields in every row.
     width: usize,
     /// For each column of the stream, which field it is here, if any.
@@ -194,7 +209,7 @@ impl<F: Format> Files<F> {
     fn view(
         Reading { find: config, format }: &Reading<F>,
         mut stream: open::Wanted<'_>,
-        held: &mut usize,
+        held: &AtomicUsize,
         cancel: &Cancel,
     ) -> Result<ViewStream> {
         let entries = std::mem::take(&mut stream.entries);
@@ -209,10 +224,30 @@ impl<F: Format> Files<F> {
         let mut found = vec![];
         let given = given_columns(&entries, config.infer_types);
         let mut inside = HashSet::new();
-        for entry in entries {
-            let opened = Opened::new(entry)?;
+        let looked = open::each(config, &entries, |entry| {
+            cancel.check()?;
+            let opened = Opened::new(entry.clone(), cancel)?;
             let looked = format.look(&opened, sample, cancel)?;
-            let Some(names) = looked.columns else { continue };
+            let Some(columns) = looked.columns else { return Ok(None) };
+            let (end, only_whole) = (opened.end(), opened.file.only_whole());
+            let Opened { entry, file, compression, size } = opened;
+            let open = held.fetch_add(1, Relaxed) + 1;
+            let file = ViewFile {
+                entry,
+                size,
+                held: file.worth_keeping(open, HELD).then_some(file),
+                compression,
+                head: looked.head,
+                whole: looked.whole || compression != Compression::None || only_whole,
+                end,
+                width: columns.len(),
+                fields: vec![],
+                given: vec![],
+                rows: looked.rows,
+            };
+            Ok(Some((file, columns)))
+        })?;
+        for (file, names) in looked.into_iter().flatten() {
             let mut mine = vec![];
             for (name, guess) in names {
                 let i = *at.entry(name.clone()).or_insert_with(|| {
@@ -223,19 +258,7 @@ impl<F: Format> Files<F> {
                 inside.insert(name.clone());
                 mine.push(name);
             }
-            *held += 1;
-            let Opened { entry, file, compression } = opened;
-            files.push(ViewFile {
-                entry,
-                held: (*held <= HELD).then_some(file),
-                compression,
-                head: looked.head,
-                whole: looked.whole || compression != Compression::None,
-                width: mine.len(),
-                fields: vec![],
-                given: vec![],
-                rows: looked.rows,
-            });
+            files.push(file);
             found.push(mine);
         }
         for (name, _) in &given {
@@ -306,31 +329,31 @@ impl open::Looked for ViewFile {
     fn rows(&self) -> u64 {
         self.rows
     }
-    fn held(&self) -> Option<&Arc<File>> {
+    fn held(&self) -> Option<&Handle> {
         self.held.as_ref()
     }
 }
 
 impl<F: Format> Source for Files<F> {
-    fn check(&self, _: &Cancel) -> Result<()> {
-        let streams = open::streams(&self.0, F::NAME, F::ENDINGS)?;
-        streams.values().flatten().take(1).try_for_each(|f| f.open().map(drop))
+    fn check(&self, cancel: &Cancel) -> Result<()> {
+        let streams = open::streams(&self.0, F::NAME, F::ENDINGS, cancel)?;
+        streams.values().flatten().take(1).try_for_each(|f| f.check(cancel))
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
-        open::discover(&self.0, F::NAME, F::ENDINGS, |stream, read| {
-            Self::view(read, stream, &mut HELD.clone(), cancel)
+        open::discover(&self.0, F::NAME, F::ENDINGS, cancel, |stream, read| {
+            Self::view(read, stream, &HELD.into(), cancel)
         })
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
-        let mut held = 0;
+        let held = AtomicUsize::new(0);
         let (streams, end) =
             open::open(&self.0, F::NAME, F::ENDINGS, spec, cancel, |stream, read| {
                 if stream.first {
-                    held = 0;
+                    held.store(0, Relaxed);
                 }
-                Self::view(read, stream, &mut held, cancel)
+                Self::view(read, stream, &held, cancel)
             })?;
         let format = |s: &ViewStream| Ok(self.0.of(&s.id)?.format.clone());
         let formats = streams.iter().map(format).collect::<Result<_>>()?;
@@ -374,11 +397,11 @@ impl<F: Format> Work<'_, F> {
         let columns = &self.stream.schema.fields;
         for Piece(file, start, end) in pieces {
             let file = &self.stream.files[*file];
-            let handle = file.open()?;
+            let handle = file.open(self.cancel)?;
             let ViewFile { entry, compression, head, width, .. } = file;
             let range = *start..*end;
             let part =
-                Part::new(&entry.name, handle.clone(), *compression, range, entry.size, *head);
+                Part::new(&entry.name, handle.clone(), *compression, range, file.size, *head);
             self.format.rows(&part, *width, columns, self.cancel, |row| each(file, &part, row))?;
             entry.verify(&handle)?;
         }
@@ -454,22 +477,19 @@ impl<F: Format> View<F> {
     fn pieces(&self, stream: usize, lanes: u32) -> Result<Vec<Vec<Piece>>> {
         let lanes = u64::from(lanes.max(1));
         let files = &self.streams[stream].files;
-        let total: u64 = files.iter().map(|f| f.entry.size).sum();
+        let total: u64 = files.iter().map(|f| f.size).sum();
         let size = total.div_ceil(lanes).max(MIN_PIECE);
         let mut pieces = vec![];
         for (i, file) in files.iter().enumerate() {
-            let entry = &file.entry;
             if file.whole {
                 // A compressed file has more in it than its size.
-                let plain = file.compression == Compression::None;
-                let end = if plain { entry.size } else { u64::MAX };
-                pieces.push((entry.size, Piece(i, file.head.bytes, end)));
+                pieces.push((file.size, Piece(i, file.head.bytes, file.end)));
                 continue;
             }
-            let range = file.head.bytes.min(entry.size)..entry.size;
+            let range = file.head.bytes.min(file.size)..file.size;
             let n = (range.end - range.start).div_ceil(size).min(lanes);
-            let (entry, compression) = (entry.clone(), file.compression);
-            let opened = Opened { entry, file: file.open()?, compression };
+            let (entry, compression, size) = (file.entry.clone(), file.compression, file.size);
+            let opened = Opened { entry, file: file.open(&self.cancel)?, compression, size };
             let cuts = self.formats[stream].split(&opened, range, n, &self.cancel);
             let cuts = cuts.map_err(|e| e.context(&file.entry.name))?;
             pieces.extend(cuts.into_iter().map(|r| (r.end - r.start, Piece(i, r.start, r.end))));

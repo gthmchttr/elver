@@ -18,8 +18,22 @@ const PATIENCE: Duration = Duration::from_secs(60);
 pub fn start(program: &str, role: Role, config: &Value, own: &[(&str, Value)]) -> Result<Client> {
     let client = Client::spawn(Command::new(program), PATIENCE)?;
     let own = own.iter().map(|(s, v)| StreamSettings { stream: stream(s), settings: v.clone() });
-    client.call(Request::Configure { role, config: config.clone(), streams: own.collect() })?;
+    configure(|r| client.call(r), role, config.clone(), own.collect())?;
     Ok(client)
+}
+
+/// In `config`, `storage` stands for the section of that name in a pipeline file.
+pub fn configure(
+    mut call: impl FnMut(Request) -> Result<Response>,
+    role: Role,
+    mut config: Value,
+    streams: Vec<StreamSettings>,
+) -> Result<Response> {
+    if let Some(storage) = config.as_object_mut().and_then(|c| c.remove("storage")) {
+        let storage = serde_json::from_value(storage).expect("a storage section");
+        call(Request::Storage { storage })?;
+    }
+    call(Request::Configure { role, config, streams })
 }
 
 /// A stream without a namespace.
@@ -153,6 +167,7 @@ pub fn finish(source: &Client) -> Result<ReadEnd> {
 }
 
 /// A whole read of one stream.
+#[derive(Debug)]
 pub struct Got {
     pub schema: Schema,
     pub rows: Vec<Row>,
@@ -247,6 +262,7 @@ pub fn stream_load(table: &TableDef, mode: WriteMode, status: &TargetStatus) -> 
         alter,
         dedup_cursor: None,
         errors: false,
+        chunks: true,
     })
 }
 
@@ -266,8 +282,19 @@ impl Loader {
         Ok((Self { client: sink, run, lanes, partitions: Default::default() }, status))
     }
 
+    /// For any number of chunks.
     pub fn prepare(&self, table: &TableDef, mode: WriteMode, status: &TargetStatus) -> Result<()> {
-        let streams = vec![stream_load(table, mode, status)?];
+        self.prepare_for(table, mode, status, true)
+    }
+
+    fn prepare_for(
+        &self,
+        table: &TableDef,
+        mode: WriteMode,
+        status: &TargetStatus,
+        chunks: bool,
+    ) -> Result<()> {
+        let streams = vec![StreamLoad { chunks, ..stream_load(table, mode, status)? }];
         self.client.call(Request::Prepare { streams }).map(drop)
     }
 
@@ -307,7 +334,7 @@ pub fn load(
     rows: &[Row],
 ) -> Result<()> {
     let (loader, status) = Loader::lock(sink, &table.name, run)?;
-    loader.prepare(table, mode, &status)?;
+    loader.prepare_for(table, mode, &status, false)?;
     loader.write(table, 0, rows)?;
     loader.commit(0, true, rows.len())
 }

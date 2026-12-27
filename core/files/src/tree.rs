@@ -2,13 +2,15 @@
 //! whenever one is full. Lanes share them, so that there are not more than needed.
 
 use crate::layout::{folder, By, Part as Of};
+use crate::out::Out;
 use crate::settings::{uncompressed, Compress};
-use crate::sink::{flush, Body, Context, Format, Lane, Part};
+use crate::sink::{flush, Body, Context, Format, Lane, Part, Staged};
 use crate::write::{Cells, Target as Column};
+use elver_cloud::{parallel, Held as Locked};
 use elver_sdk::arrow::array::{Array, ArrayRef, UInt32Array};
 use elver_sdk::arrow::compute::{concat_batches, take_record_batch};
 use elver_sdk::arrow::record_batch::RecordBatch;
-use elver_sdk::{Error, ErrorClass, Result, StageWriter};
+use elver_sdk::{Cancel, Error, ErrorClass, Result, StageWriter};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -22,6 +24,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// and each lane keeps rows for each of its own in memory.
 const OPEN: usize = 256;
 const OPEN_IN_LANE: usize = 32;
+/// The same for a store, where each has a part of its upload in memory too.
+const OPEN_FAR: usize = 32;
+const OPEN_IN_LANE_FAR: usize = 8;
+/// Files that are written or completed at once there, mostly by waiting.
+const AT_ONCE_FAR: usize = 16;
 /// With more folders than that, rows wait until there are so many bytes of them. Otherwise every
 /// batch would have a few rows for each folder, and each few rows would become a file.
 const WAITING: usize = 256 << 20;
@@ -37,6 +44,8 @@ pub struct Names {
     pub ending: &'static str,
     pub endings: &'static [&'static str],
     pub compression: Compress,
+    /// Makes sure that no name is ever used twice, where that matters.
+    pub unique: String,
 }
 
 impl Names {
@@ -46,26 +55,47 @@ impl Names {
             Compress::Gzip => ".gz",
             Compress::Zstd => ".zst",
         };
-        format!("{}-{number:06}{}{compressed}", self.stream, self.ending)
+        format!("{}-{number:06}{}{}{compressed}", self.stream, self.unique, self.ending)
     }
 
     /// The number in the name of a file this connector wrote.
     pub fn number_of(&self, file: &str) -> Option<u64> {
         let rest = file.strip_prefix(&self.stream)?.strip_prefix('-')?;
-        let digits = rest.find('.')?;
-        self.endings.contains(&uncompressed(&rest[digits..])).then_some(())?;
-        rest[..digits].parse().ok()
+        let (name, ending) = rest.split_at(rest.find('.')?);
+        self.endings.contains(&uncompressed(ending)).then_some(())?;
+        let (digits, unique) = name.split_once('-').unwrap_or((name, "0"));
+        unique.bytes().all(|b| b.is_ascii_hexdigit()).then_some(())?;
+        digits.parse().ok()
     }
+}
+
+/// Where files are written, before they count.
+pub enum Home {
+    Disk {
+        root: PathBuf,
+        /// The folder they are added to.
+        joins: Option<PathBuf>,
+    },
+    Store(Far),
+}
+
+pub struct Far {
+    pub held: Arc<Locked>,
+    /// For errors.
+    pub name: String,
+    /// What the names of all files begin with.
+    pub prefix: String,
+    /// The only file there is, if there is just one new one, which then changes in one step.
+    pub takes_place: Option<String>,
+    pub max_bytes: u64,
+    pub cancel: Cancel,
 }
 
 /// What decides about the files.
 pub struct Plan<F> {
     pub format: F,
     pub names: Names,
-    /// Where all files go.
-    pub root: PathBuf,
-    /// The folder they are added to.
-    pub joins: Option<PathBuf>,
+    pub home: Home,
     /// The number of the newest file.
     pub number: Arc<AtomicU64>,
     /// With all columns.
@@ -98,14 +128,14 @@ struct Shelf<B> {
     /// By folder, relative to the root.
     open: HashMap<String, Arc<Shared<B>>>,
     clock: u64,
-    /// Finished ones, relative to the root.
-    done: Vec<PathBuf>,
+    done: Vec<Staged>,
     names: Listed,
 }
 
 struct Shared<B> {
+    /// Relative to the root.
     path: PathBuf,
-    file: File,
+    file: Out,
     body: Arc<B>,
     usage: Mutex<Usage>,
 }
@@ -157,7 +187,9 @@ impl<F: Format> Tree<F> {
         let left = |c: &str| part.fields.iter().any(|f| f.name == c);
         let columns = plan.part.fields.iter().zip(&plan.part.columns);
         part.columns = columns.filter(|(f, _)| left(&f.name)).map(|(_, c)| c.clone()).collect();
-        fs::create_dir_all(&plan.root).at(&plan.root)?;
+        if let Home::Disk { root, .. } = &plan.home {
+            fs::create_dir_all(root).at(root)?;
+        }
         let shelf = Mutex::new(Shelf {
             open: HashMap::new(),
             clock: 0,
@@ -175,14 +207,42 @@ impl<F: Format> Tree<F> {
 
     /// Errors name only the root, as folders are named after values.
     fn failed<T>(&self, result: Result<T>) -> Result<T> {
-        result.map_err(|e| e.context(self.plan.root.display()))
+        result.map_err(|e| match &self.plan.home {
+            Home::Disk { root, .. } => e.context(root.display()),
+            Home::Store(far) => e.context(&far.name),
+        })
+    }
+
+    /// Files that are written at once, by all lanes and by one.
+    fn limits(&self) -> (usize, usize) {
+        match self.plan.home {
+            Home::Disk { .. } => (OPEN, OPEN_IN_LANE),
+            Home::Store(_) => (OPEN_FAR, OPEN_IN_LANE_FAR),
+        }
+    }
+
+    /// Calls `each` for all items, several at a time.
+    fn side_by_side<T: Sync>(
+        &self,
+        items: &[T],
+        each: impl Fn(&T) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let threads = match self.plan.home {
+            Home::Disk { .. } => std::thread::available_parallelism().map_or(2, usize::from),
+            Home::Store(_) => AT_ONCE_FAR,
+        };
+        parallel::each(items, threads, each).map(drop)
     }
 
     /// Refuses a folder that the file system takes for one with another name. On most Macs `v=IN` is
     /// `v=in`, and its rows would come back with the wrong value.
-    fn distinct(&self, inside: &str, names: &mut Listed) -> Result<()> {
-        let root = &self.plan.root;
-        for base in std::iter::once(root).chain(&self.plan.joins) {
+    fn distinct(
+        root: &PathBuf,
+        joins: Option<&PathBuf>,
+        inside: &str,
+        names: &mut Listed,
+    ) -> Result<()> {
+        for base in std::iter::once(root).chain(joins) {
             let mut folder = base.clone();
             for part in inside.split('/').filter(|p| !p.is_empty()) {
                 let there = match names.entry(folder.clone()) {
@@ -203,16 +263,32 @@ impl<F: Format> Tree<F> {
     }
 
     fn create(&self, inside: &str, part: &Part, names: &mut Listed) -> Result<Shared<F::Body>> {
-        self.distinct(inside, names)?;
-        let root = &self.plan.root;
-        let folder = root.join(inside);
-        fs::create_dir_all(&folder).at(root)?;
-        let number = self.plan.number.fetch_add(1, SeqCst) + 1;
-        let path = folder.join(self.plan.names.numbered(number));
-        // A format may look at what it wrote.
-        let mut how = OpenOptions::new();
-        let file = how.create(true).truncate(true).read(true).write(true).open(&path).at(root)?;
-        let body = self.failed(self.plan.format.begin(file.try_clone().at(root)?, part.clone()))?;
+        let named = || {
+            let number = self.plan.number.fetch_add(1, SeqCst) + 1;
+            Path::new(inside).join(self.plan.names.numbered(number))
+        };
+        let (path, file) = match &self.plan.home {
+            Home::Disk { root, joins } => {
+                Self::distinct(root, joins.as_ref(), inside, names)?;
+                fs::create_dir_all(root.join(inside)).at(root)?;
+                let path = named();
+                // A format may look at what it wrote.
+                let mut how = OpenOptions::new();
+                how.create(true).truncate(true).read(true).write(true);
+                (path.clone(), Out::Disk(how.open(root.join(path)).at(root)?))
+            }
+            Home::Store(far) => {
+                let (path, takes_place) = match &far.takes_place {
+                    Some(old) => (old.into(), true),
+                    None => (named(), false),
+                };
+                let key = format!("{}{}", far.prefix, path.display());
+                let upload = far.held.upload(&key, takes_place, far.max_bytes, &far.cancel);
+                (path, Out::upload(upload))
+            }
+        };
+        let out = self.failed(file.try_clone().map_err(Error::from))?;
+        let body = self.failed(file.explain(self.plan.format.begin(out, part.clone())))?;
         Ok(Shared { path, file, body: Arc::new(body), usage: Mutex::default() })
     }
 
@@ -235,7 +311,7 @@ impl<F: Format> Tree<F> {
         // Its lanes end a full one. Any other has to go if there are too many.
         shelf.open.remove(inside);
         let mut old = None;
-        if shelf.open.len() >= OPEN {
+        if shelf.open.len() >= self.limits().0 {
             let oldest = shelf.open.iter().min_by_key(|(_, f)| hold(&f.usage).since);
             if let Some(name) = oldest.map(|(name, _)| name.clone()) {
                 old = shelf.open.remove(&name);
@@ -264,22 +340,17 @@ impl<F: Format> Tree<F> {
         if !usage.full || usage.lanes > 0 || usage.ended {
             return Ok(());
         }
-        let root = &self.plan.root;
-        let size = self.failed(file.body.end(true))?;
-        flush(&file.file).at(root)?;
-        if file.file.metadata().at(root)?.len() != size {
-            let why = "refusing to commit: a staged file does not have the size that was written";
-            return Err(Error::fatal(why));
-        }
+        let size = self.failed(file.file.explain(file.body.end(true)))?;
+        let ready = self.failed(file.file.complete(size))?;
         usage.ended = true;
         drop(usage);
-        hold(&self.shelf).done.push(file.path.strip_prefix(root).unwrap_or(&file.path).into());
+        hold(&self.shelf).done.push(Staged { path: file.path.clone(), ready });
         Ok(())
     }
 
     /// Completes all files, of which there is at least one, so that the columns are known without
-    /// any rows. They are relative to the root.
-    pub fn complete(self: &Arc<Self>) -> Result<Vec<PathBuf>> {
+    /// any rows.
+    pub fn complete(self: &Arc<Self>) -> Result<Vec<Staged>> {
         let rest = std::mem::take(&mut *hold(&self.waiting));
         self.write_all(rest.0)?;
         let mut shelf = hold(&self.shelf);
@@ -291,13 +362,15 @@ impl<F: Format> Tree<F> {
         // They stay until all are done, in case this is tried again.
         let open: Vec<_> = shelf.open.values().cloned().collect();
         drop(shelf);
-        side_by_side(&open, |file| {
+        self.side_by_side(&open, |file| {
             hold(&file.usage).full = true;
             self.end(file)
         })?;
         let mut shelf = hold(&self.shelf);
         shelf.open.clear();
-        sync_folders(&self.plan.root)?;
+        if let Home::Disk { root, .. } = &self.plan.home {
+            sync_folders(root)?;
+        }
         Ok(shelf.done.clone())
     }
 
@@ -310,7 +383,7 @@ impl<F: Format> Tree<F> {
         let mut groups = self.divide(&batch)?;
         drop(batch);
         groups.sort_by(|a, b| a.0.cmp(&b.0));
-        side_by_side(&groups, |(inside, rows)| {
+        self.side_by_side(&groups, |(inside, rows)| {
             let mut writer = self.writer();
             writer.finished = true;
             writer.put(inside, rows)?;
@@ -395,26 +468,6 @@ fn size_of_rows(batch: &RecordBatch) -> usize {
     batch.columns().iter().map(size).sum()
 }
 
-/// Calls `each` for all items, several at a time.
-fn side_by_side<T: Sync>(items: &[T], each: impl Fn(&T) -> Result<()> + Sync) -> Result<()> {
-    let threads = std::thread::available_parallelism().map_or(2, usize::from).min(items.len());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let work = || -> Result<()> {
-            while let Some(item) = items.get(next.fetch_add(1, SeqCst)) {
-                each(item)?;
-            }
-            Ok(())
-        };
-        let all: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        let done = all.into_iter().map(|t| {
-            t.join()
-                .unwrap_or_else(|_| Err(Error::fatal("writing files side by side failed badly")))
-        });
-        done.collect::<Result<Vec<_>>>().map(drop)
-    })
-}
-
 /// How much of `2026-01-31 10:30:00Z` says which part of the time it is. The year may be longer.
 fn cut(part: Of, shown: &[u8]) -> usize {
     let date = shown.iter().position(|b| *b == b' ').unwrap_or(shown.len());
@@ -468,14 +521,14 @@ impl<F: Format> Writer<F> {
         let mut at = 0;
         while at < batch.num_rows() {
             if !self.held.contains_key(inside) {
-                if self.held.len() >= OPEN_IN_LANE {
+                if self.held.len() >= tree.limits().1 {
                     let oldest = self.held.iter().min_by_key(|(_, h)| h.since);
                     if let Some(name) = oldest.map(|(name, _)| name.clone()) {
                         self.release(&name)?;
                     }
                 }
                 let file = tree.borrow(inside)?;
-                let lane = tree.failed(file.body.lane())?;
+                let lane = tree.failed(file.file.explain(file.body.lane()))?;
                 self.held.insert(inside.into(), Held { file, lane, since: 0 });
             }
             let Some(held) = self.held.get_mut(inside) else { continue };
@@ -486,7 +539,8 @@ impl<F: Format> Writer<F> {
                 self.release(inside)?;
                 continue;
             }
-            tree.failed(held.lane.write(&batch.slice(at, rows)))?;
+            let written = held.lane.write(&batch.slice(at, rows));
+            tree.failed(held.file.file.explain(written))?;
             at += rows;
             if tree.plan.max_bytes < u64::MAX && held.file.body.size() >= tree.plan.max_bytes {
                 hold(&held.file.usage).full = true;
@@ -501,7 +555,7 @@ impl<F: Format> Writer<F> {
             return Ok(None);
         }
         let groups = self.tree.divide(batch)?;
-        if groups.len() > OPEN_IN_LANE {
+        if groups.len() > self.tree.limits().1 {
             self.tree.many.store(true, SeqCst);
             return Ok(None);
         }
@@ -510,7 +564,8 @@ impl<F: Format> Writer<F> {
 
     fn release(&mut self, inside: &str) -> Result<()> {
         let Some(mut held) = self.held.remove(inside) else { return Ok(()) };
-        self.tree.failed(held.lane.finish())?;
+        let finished = held.lane.finish();
+        self.tree.failed(held.file.file.explain(finished))?;
         self.tree.give_back(&held.file)
     }
 }

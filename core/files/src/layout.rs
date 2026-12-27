@@ -2,6 +2,7 @@
 //! common.
 
 use crate::settings::uncompressed;
+use elver_cloud::Address;
 use elver_sdk::protocol::{ColumnType, Field, StreamId};
 use elver_sdk::{Error, Result};
 use std::path::PathBuf;
@@ -9,17 +10,17 @@ use std::path::PathBuf;
 /// What Hive, Spark and DuckDB call the folder of rows without a value.
 pub const NULL: &str = "__HIVE_DEFAULT_PARTITION__";
 
-/// Files are local. Anything else would silently become a folder called `s3:`.
-pub fn local(path: &str) -> Result<()> {
-    let Some((scheme, _)) = path.split_once("://") else { return Ok(()) };
+/// `None` for a path on this machine. Anything else would silently become a folder called `s3:`.
+pub fn address(path: &str) -> Result<Option<Address>> {
+    let Some((scheme, _)) = path.split_once("://") else { return Ok(None) };
     let plain = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
     if scheme.len() < 2 || !scheme.chars().all(plain) {
-        return Ok(());
+        return Ok(None);
     }
-    Err(Error::config(match scheme {
-        "file" => "leave file:// out of the path".into(),
-        _ => format!("path is {scheme}://, but only files on this machine are supported"),
-    }))
+    if scheme == "file" {
+        return Err(Error::config("leave file:// out of the path"));
+    }
+    Address::parse(path).map(Some).map_err(|e| e.context("path"))
 }
 
 /// A name as one file name. Different names must stay different.
@@ -51,7 +52,6 @@ impl Template {
     pub const NAMES: [&'static str; 3] = ["{stream}", "{schema}", "{table}"];
 
     pub fn new(path: &str) -> Result<Self> {
-        local(path)?;
         let mut rest = path;
         while let Some(start) = rest.find('{') {
             rest = &rest[start..];
@@ -222,7 +222,7 @@ fn escape(text: &str) -> String {
     out
 }
 
-fn unescape(text: &str) -> Option<String> {
+pub(crate) fn unescape(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let (mut out, mut i) = (Vec::with_capacity(bytes.len()), 0);
     while i < bytes.len() {
@@ -269,15 +269,18 @@ mod tests {
     fn paths_that_mean_something_else_are_refused() {
         for (path, why) in [
             ("out/{date}/x", "path has {date}, which is not one of {stream}"),
-            ("s3://bucket/lake", "path is s3://, but only files on this machine"),
             ("file:///tmp/x", "leave file:// out"),
+            ("ftp://host/x", "path: unknown kind of address"),
         ] {
-            let e = Template::new(path).unwrap_err();
+            let e = address(path).and_then(|_| Template::new(path)).unwrap_err();
             assert!(e.message.contains(why), "{e}");
         }
         for path in ["out/a{b", "C://x", "a b://c", "out"] {
             assert!(Template::new(path).is_ok(), "{path}");
+            assert_eq!(address(path).unwrap(), None);
         }
+        let s3 = address("s3://bucket/lake/").unwrap().unwrap();
+        assert_eq!((&*s3.bucket, &*s3.key), ("bucket", "lake"));
     }
 
     #[test]

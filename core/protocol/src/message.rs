@@ -1,4 +1,4 @@
-use crate::{lane_schema, Error, Result, Schema, SchemaChange, Setting};
+use crate::{lane_schema, Error, Result, Schema, SchemaChange, Setting, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -35,6 +35,11 @@ pub struct ResponseEnvelope {
 pub enum Request {
     Hello {
         protocol: Version,
+    },
+    /// How to reach object stores. Comes before `Configure`, and only to a connector that
+    /// [uses it](Capabilities::storage).
+    Storage {
+        storage: Storage,
     },
     Configure {
         role: Role,
@@ -252,6 +257,9 @@ pub struct Capabilities {
     /// As a sink it has no namespaces, so they become a part of the name.
     #[serde(default)]
     pub flat: bool,
+    /// Paths may lead to object stores, which `storage` in a pipeline file describes.
+    #[serde(default)]
+    pub storage: bool,
     pub limits: Vec<Limit>,
 }
 
@@ -487,6 +495,9 @@ pub struct StreamLoad {
     pub dedup_cursor: Option<String>,
     /// These are the rejected rows of other streams, which arrive after all of theirs.
     pub errors: bool,
+    /// The load may be committed in several chunks.
+    #[serde(default)]
+    pub chunks: bool,
 }
 
 impl StreamLoad {
@@ -619,6 +630,7 @@ mod tests {
             alter: vec![],
             dedup_cursor: None,
             errors: false,
+            chunks: false,
         };
         let e = load(WriteMode::Merge, false, &["id"]).check(&csv).unwrap_err();
         assert_eq!(e.message, "cannot merge: files have no keys");

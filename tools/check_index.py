@@ -10,6 +10,9 @@ point at such a directory.
 The choices of .github/workflows/release.yml must be `elver`, these connectors by
 name, and `all`.
 
+An entry with `stores = true` has tests for object stores (tests/cloud.rs). CI runs them with a server
+from tools/cloud_service.py.
+
 An entry may have a [connector.service] table, for a server its tests need (tools/service.py starts
 it, one job for each version):
 
@@ -129,7 +132,7 @@ def problems(root):
         where = f"index.toml entry {i}"
         name = entry.get("name")
         path = entry.get("path")
-        extra = set(entry) - {"name", "path", "service"}
+        extra = set(entry) - {"name", "path", "service", "stores"}
         if extra:
             errors.append(f"{where}: unknown keys {sorted(extra)}")
         if not isinstance(name, str) or not NAME.match(name):
@@ -143,6 +146,8 @@ def problems(root):
             errors.append(f"{where}: listed twice")
             continue
         seen[name] = path
+        if entry.get("stores", True) is not True:
+            errors.append(f"{where}: stores must be true or left out")
         if "service" in entry:
             errors += [f"{where}: {p}" for p in service_problems(entry["service"])]
         if path != f"connectors/{name}":

@@ -7,7 +7,7 @@ description = "Reads and writes Parquet files"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-rust-version = "1.89"
+rust-version = "1.95"
 publish = false
 
 [lints.rust]
@@ -29,7 +29,9 @@ opt-level = 1
 opt-level = 1
 
 [dev-dependencies]
+elver-cloud = { path = "../../core/cloud" }
 elver-testkit = { path = "../../core/testkit" }
+elver-testkit-cloud = { path = "../../core/testkit-cloud" }
 tempfile = "3.27.0"
 
 [profile.release]

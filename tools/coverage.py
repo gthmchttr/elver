@@ -18,7 +18,7 @@ Needs cargo-llvm-cov (tools/get-cargo-llvm-cov.sh) and `rustup component add llv
 - A change of a connector asks for that connector. A change of core asks for core, and for two
   connectors that between them use most of what is there for connectors. The nightly run measures
   everything, so it is what notices a core that only the tests of some other connector covered.
-- Tests never count, neither as run nor as missing: core/testkit, tests/ and what follows
+- Tests never count, neither as run nor as missing: core/testkit*, tests/ and what follows
   `#[cfg(test)]`. Build scripts are not measured.
 """
 
@@ -35,12 +35,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS = os.path.join("target", "coverage")
 FLOOR = 90
 # The crates of core that connectors are built from.
-SHARED = "elver-files,elver-protocol,elver-sdk"
+SHARED = "elver-cloud,elver-files,elver-protocol,elver-sdk"
 # Those that run most of core, without a server. The shared code for files is most of it.
 WITH_CORE = ("csv", "json")
 # A change of how it is measured asks for everything.
 MEASURING = ("tools/coverage.py", "tools/service.py", "tools/get-cargo-llvm-cov.sh", ".github/workflows/ci.yml")
-SOURCE = re.compile(r"(core/(?!testkit/)[^/]+|connectors/[^/]+)/src/.+\.rs")
+SOURCE = re.compile(r"(core/(?!testkit)[^/]+|connectors/[^/]+)/src/.+\.rs")
 
 
 class Failed(Exception):
@@ -71,7 +71,7 @@ def changed(base, head, root=ROOT):
 def jobs(names, root=ROOT):
     known = service.services(root)
     versions = {name: s["versions"][-1] for name, s in known.items() if s}
-    return [{"project": name, "version": versions.get(name, "")} for name in names]
+    return [{"project": name, "version": versions.get(name, ""), **service.store(name, root)} for name in names]
 
 
 def measure(name, root=ROOT):
@@ -109,6 +109,19 @@ def test_lines(text):
     return found
 
 
+def only_tests(name, root=ROOT):
+    """Whether `#[cfg(test)]` stands before the `mod` that adds this file."""
+    folder, file = os.path.split(name)
+    item = re.compile(rf"^#\[cfg\(test\)\]\n(pub(\(crate\))? )?mod {file.removesuffix('.rs')};$", re.M)
+    for parent in [f"{folder}/lib.rs", f"{folder}/main.rs", f"{folder}/mod.rs", f"{folder}.rs"]:
+        path = os.path.join(root, parent)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                if item.search(f.read()):
+                    return True
+    return False
+
+
 def read(path, root=ROOT):
     """{file: {line: times run}} of one lcov file, for the code that counts."""
     files, lines = {}, None
@@ -141,6 +154,7 @@ def merge(directory, root=ROOT, names=None):
             into = total.setdefault(file, {})
             for number, count in lines.items():
                 into[number] = max(into.get(number, 0), count)
+    total = {file: lines for file, lines in total.items() if not only_tests(file, root)}
     for file, lines in total.items():
         with open(os.path.join(root, file), encoding="utf-8") as f:
             for number in test_lines(f.read()):

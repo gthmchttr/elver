@@ -3,6 +3,8 @@
 
     service.py matrix NAMES         JSON list of jobs for the JSON list of connector names: one per
                                     connector, or one per server version
+    service.py stores NAMES         JSON list of jobs for the tests with object stores: one per connector
+                                    that has them, and server of cloud_service.py
     service.py start NAME VERSION   start that server, wait until it answers, and put its address
                                     into $GITHUB_ENV (VERSION may be empty: nothing to start)
     service.py matrix-macos NAMES   JSON list of jobs on macOS, which has no Docker: one per connector
@@ -17,6 +19,8 @@ import sys
 import time
 import tomllib
 
+import cloud_service
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONTAINER = "elver-test-service"
 
@@ -25,10 +29,22 @@ class Failed(Exception):
     pass
 
 
-def services(root=ROOT):
+def entries(root=ROOT):
     with open(os.path.join(root, "connectors", "index.toml"), "rb") as f:
-        index = tomllib.load(f)
-    return {c["name"]: c.get("service") for c in index.get("connector", [])}
+        return tomllib.load(f).get("connector", [])
+
+
+def services(root=ROOT):
+    return {c["name"]: c.get("service") for c in entries(root)}
+
+
+def store(name, root=ROOT):
+    """What a job says about the object store that this connector's tests get."""
+    return {"store": "rustfs"} if any(c["name"] == name and "stores" in c for c in entries(root)) else {}
+
+
+def stores(names, root=ROOT):
+    return [{"connector": n, "store": s} for n in names if store(n, root) for s in cloud_service.SERVERS]
 
 
 def matrix(names, root=ROOT):
@@ -37,7 +53,7 @@ def matrix(names, root=ROOT):
     for name in names:
         service = known.get(name)
         versions = service["versions"] if service else [""]
-        jobs += [{"connector": name, "version": v} for v in versions]
+        jobs += [{"connector": name, "version": v, **store(name, root)} for v in versions]
     return jobs
 
 
@@ -89,6 +105,8 @@ def main(argv):
     try:
         if len(argv) == 3 and argv[1] == "matrix":
             print(json.dumps(matrix(json.loads(argv[2])), separators=(",", ":")))
+        elif len(argv) == 3 and argv[1] == "stores":
+            print(json.dumps(stores(json.loads(argv[2])), separators=(",", ":")))
         elif len(argv) == 3 and argv[1] == "matrix-macos":
             print(json.dumps(matrix_macos(json.loads(argv[2])), separators=(",", ":")))
         elif len(argv) == 3 and argv[1] == "start-macos":

@@ -2,7 +2,9 @@
 
 use crate::config::{Nanoseconds, ENDINGS};
 use crate::convert::{column_type, common, convert, Converted};
+use crate::input::Input;
 use elver_files::cursor::{self, Key};
+use elver_files::handle::Handle;
 use elver_files::list::{given_columns, Entry};
 use elver_files::open::{self, Looked as _, HELD};
 use elver_files::settings::Reading;
@@ -22,13 +24,10 @@ use parquet::arrow::ProjectionMask;
 use parquet::basic::Type as Physical;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::PageIndexPolicy;
-use parquet::file::reader::{ChunkReader, Length};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
-use std::io::{BufReader, Read};
-use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 const NAME: &str = "Parquet";
@@ -39,43 +38,6 @@ const BATCH_BYTES: u64 = 4 << 20;
 const BATCH_ROWS: u64 = 64 << 10;
 
 pub struct Parquet(pub ByStream<Reading<Nanoseconds>>);
-
-/// A file that several lanes read at once. They cannot share a position in it.
-struct Shared(Arc<File>, u64);
-
-struct From(Arc<File>, u64);
-
-impl Read for From {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.0.read_at(out, self.1)?;
-        self.1 += n as u64;
-        Ok(n)
-    }
-}
-
-impl Length for Shared {
-    fn len(&self) -> u64 {
-        self.1
-    }
-}
-
-impl ChunkReader for Shared {
-    type T = BufReader<From>;
-
-    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        Ok(BufReader::new(From(self.0.clone(), start)))
-    }
-
-    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
-        let inside = start.checked_add(length as u64).is_some_and(|end| end <= self.1);
-        if !inside {
-            return Err(ParquetError::EOF("it ends too early".into()));
-        }
-        let mut out = vec![0; length];
-        self.0.read_exact_at(&mut out, start)?;
-        Ok(out.into())
-    }
-}
 
 /// What the library cannot read is not a good Parquet file, unless the system says otherwise.
 fn broken(e: ParquetError) -> Error {
@@ -93,9 +55,12 @@ fn schema_error(why: String) -> Error {
     Error::new(ErrorClass::Schema, why)
 }
 
-fn look(entry: &Entry, file: &Arc<File>) -> Result<ArrowReaderMetadata> {
+fn look(entry: &Entry, file: &Handle) -> Result<ArrowReaderMetadata> {
+    file.in_parts("Parquet")?;
+    let input = Input::look(file.clone(), file.size(entry.size));
+    input.fetch()?;
     let options = || ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
-    let load = |options| ArrowReaderMetadata::load(&Shared(file.clone(), entry.size), options);
+    let load = |options| ArrowReaderMetadata::load(&input, options);
     let found = load(options()).map_err(|e| broken(e).context(&entry.name))?;
     // Old programs have times that nanoseconds cannot hold in this type.
     let roots = found.parquet_schema().root_schema().get_fields();
@@ -117,7 +82,7 @@ fn look(entry: &Entry, file: &Arc<File>) -> Result<ArrowReaderMetadata> {
 /// A file of an open view.
 struct ViewFile {
     entry: Entry,
-    held: Option<Arc<File>>,
+    held: Option<Handle>,
     metadata: ArrowReaderMetadata,
     /// For each column of the stream, which one it is here, if any.
     roots: Vec<Option<usize>>,
@@ -142,7 +107,7 @@ impl Parquet {
     fn view(
         Reading { find, format: nanoseconds }: &Reading<Nanoseconds>,
         mut stream: open::Wanted<'_>,
-        held: &mut usize,
+        held: &AtomicUsize,
         cancel: &Cancel,
     ) -> Result<ViewStream> {
         let entries = std::mem::take(&mut stream.entries);
@@ -150,10 +115,14 @@ impl Parquet {
         let mut fields = known.to_vec();
         let given = given_columns(&entries, true);
         let mut files = vec![];
-        for entry in entries {
+        let looked = open::each(find, &entries, |entry| {
             cancel.check()?;
-            let file = Arc::new(entry.open()?);
-            let metadata = look(&entry, &file)?;
+            let file = entry.open(cancel)?;
+            let metadata = look(entry, &file)?;
+            let open = held.fetch_add(1, Relaxed) + 1;
+            Ok((file.worth_keeping(open, HELD).then_some(file), metadata))
+        })?;
+        for (entry, (held, metadata)) in entries.into_iter().zip(looked) {
             let mut mine = HashSet::new();
             for f in metadata.schema().fields() {
                 let at = |e: Error| e.context(&entry.name);
@@ -182,10 +151,9 @@ impl Parquet {
                 };
             }
             fields.iter_mut().filter(|f| !mine.contains(&f.name)).for_each(|f| f.nullable = true);
-            *held += 1;
             files.push(ViewFile {
                 rows: metadata.metadata().file_metadata().num_rows().max(0) as u64,
-                held: (*held <= HELD).then_some(file),
+                held,
                 entry,
                 metadata,
                 roots: vec![],
@@ -236,30 +204,30 @@ impl open::Looked for ViewFile {
     fn rows(&self) -> u64 {
         self.rows
     }
-    fn held(&self) -> Option<&Arc<File>> {
+    fn held(&self) -> Option<&Handle> {
         self.held.as_ref()
     }
 }
 
 impl Source for Parquet {
-    fn check(&self, _: &Cancel) -> Result<()> {
-        let streams = open::streams(&self.0, NAME, &ENDINGS)?;
-        streams.values().flatten().take(1).try_for_each(|f| f.open().map(drop))
+    fn check(&self, cancel: &Cancel) -> Result<()> {
+        let streams = open::streams(&self.0, NAME, &ENDINGS, cancel)?;
+        streams.values().flatten().take(1).try_for_each(|f| f.check(cancel))
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
-        open::discover(&self.0, NAME, &ENDINGS, |stream, read| {
-            Self::view(read, stream, &mut HELD.clone(), cancel)
+        open::discover(&self.0, NAME, &ENDINGS, cancel, |stream, read| {
+            Self::view(read, stream, &HELD.into(), cancel)
         })
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
-        let mut held = 0;
+        let held = AtomicUsize::new(0);
         let (streams, end) = open::open(&self.0, NAME, &ENDINGS, spec, cancel, |stream, read| {
             if stream.first {
-                held = 0;
+                held.store(0, Relaxed);
             }
-            Self::view(read, stream, &mut held, cancel)
+            Self::view(read, stream, &held, cancel)
         })?;
         let format = |s: &ViewStream| Ok(self.0.of(&s.id)?.format);
         let nanoseconds = streams.iter().map(format).collect::<Result<_>>()?;
@@ -379,7 +347,7 @@ impl Work<'_> {
     ) -> Result<()> {
         for Piece(file, group, start, rows) in pieces {
             let file = &self.stream.files[*file];
-            let handle = file.open()?;
+            let handle = file.open(self.cancel)?;
             self.piece(file, &handle, (*group, *start, *rows), columns, &mut each)?;
             file.entry.verify(&handle)?;
         }
@@ -389,7 +357,7 @@ impl Work<'_> {
     fn piece(
         &self,
         file: &ViewFile,
-        handle: &Arc<File>,
+        handle: &Handle,
         (group, start, rows): (usize, u64, u64),
         columns: &[usize],
         each: &mut impl FnMut(Found) -> Result<()>,
@@ -406,20 +374,31 @@ impl Work<'_> {
         let bytes: i64 = groups[group].columns().iter().map(|c| c.uncompressed_size()).sum();
         let per_row = (bytes.max(0) as u64 / (groups[group].num_rows().max(1) as u64)).max(1);
         let batch = (BATCH_BYTES / per_row).clamp(1, BATCH_ROWS);
-        let input = Shared(handle.clone(), file.entry.size);
-        let reader =
-            ParquetRecordBatchReaderBuilder::new_with_metadata(input, file.metadata.clone())
-                .with_projection(mask)
-                .with_row_groups(vec![group])
-                .with_offset(start as usize)
-                .with_limit(rows as usize)
-                .with_batch_size(batch as usize)
-                .build()
-                .map_err(|e| named(broken(e)))?;
+        let schema = file.metadata.parquet_schema();
+        let leaves = (0..schema.num_columns())
+            .filter(|leaf| roots.contains(&schema.get_column_root_idx(*leaf)));
+        let metadata = file.metadata.metadata();
+        let size = handle.size(file.entry.size);
+        let input = Input::rows(handle.clone(), size, metadata, group, leaves, start..start + rows);
+        input.fetch().map_err(named)?;
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+            input.clone(),
+            file.metadata.clone(),
+        )
+        .with_projection(mask)
+        .with_row_groups(vec![group])
+        .with_offset(start as usize)
+        .with_limit(rows as usize)
+        .with_batch_size(batch as usize)
+        .build()
+        .map_err(|e| named(broken(e)))?;
         let mut left = rows;
         for batch in reader {
             self.cancel.check()?;
-            let batch = batch.map_err(|e| named(Error::new(ErrorClass::BadData, e.to_string())))?;
+            let batch = batch.map_err(|e| {
+                let bad = || Error::new(ErrorClass::BadData, e.to_string());
+                named(input.failed().unwrap_or_else(bad))
+            })?;
             let mut out = Found {
                 file,
                 first,

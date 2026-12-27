@@ -716,6 +716,7 @@ fn a_file_can_be_both_source_and_destination() {
             alter: vec![],
             dedup_cursor: None,
             errors: false,
+            chunks: false,
         };
         sink.call(Request::Prepare { streams: vec![load] }).unwrap();
         let lane = files.lanes.next();

@@ -17,8 +17,16 @@ pub(super) const CASES: &[Case] = &[
     Case { name: "values of several MB are read", needs: &[Source], run: large },
     Case { name: "partitions are disjoint and complete", needs: &[Source], run: partitions },
     Case { name: "only the selected columns are read", needs: &[Source], run: columns },
-    Case { name: "one view from open to last read", needs: &[Source], run: consistent },
-    Case { name: "one view across streams", needs: &[ReadTogether, Source], run: together },
+    Case {
+        name: "one view from open to last read",
+        needs: &[Source],
+        run: |ctx| one_view(ctx, consistent),
+    },
+    Case {
+        name: "one view across streams",
+        needs: &[ReadTogether, Source],
+        run: |ctx| one_view(ctx, together),
+    },
     Case { name: "bad rows fail or are counted", needs: &[Source], run: bad_rows },
     Case {
         name: "a table read shows the current rows",
@@ -299,6 +307,16 @@ fn change(
     let changes = edits(everything, tag);
     ctx.sandbox.apply(table, &changes)?;
     Ok(after(table, rows, &changes))
+}
+
+/// Where the old content is gone, the check must fail, and in no other way than this.
+fn one_view(ctx: &Ctx, check: fn(&Ctx) -> CheckResult) -> CheckResult {
+    match check(ctx) {
+        Err(e) if e.class == ErrorClass::Transient && !ctx.sandbox.keeps_old_content() => {
+            Ok(Done::NotTested("the old content is gone, so reading it fails, as it must".into()))
+        }
+        done => done,
+    }
 }
 
 fn consistent(ctx: &Ctx) -> CheckResult {

@@ -1,5 +1,6 @@
 //! Reads the rows of one file, or of a byte range of it.
 
+use crate::split::FAR_ROW;
 use crate::token::{Dialect, Field, Next, Tokenizer};
 use elver_files::input::{bad, read_full, Compression, Head, Part, BUFFER, MAX_ROW};
 use elver_sdk::{Cancel, Error, Result};
@@ -88,6 +89,13 @@ pub fn rows(
                 }
                 Next::Unfinished { in_quotes: true } if last => {
                     if part.compression == Compression::None && part.range.end < part.size {
+                        if part.file.is_far() {
+                            return Err(named(Error::config(format!(
+                                "a quoted value is longer than {} MB, so several lanes cannot \
+                                 share this file; set parallelism to 1",
+                                FAR_ROW >> 20
+                            ))));
+                        }
                         return Err(named(Error::fatal("split in the middle of a row")));
                     }
                     return Err(named(unclosed(part, line)));

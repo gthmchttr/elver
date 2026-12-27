@@ -1,9 +1,11 @@
 //! One consistent view of many files, and which of them a resumed read still has to load.
 
 use crate::cursor::Filter;
-use crate::list::{list, Entry, Streams};
+use crate::handle::Handle;
+use crate::list::{list, Entry, Stamp, Streams};
 use crate::settings::{Find, Reading};
 use crate::value::Reader;
+use elver_cloud::parallel::{self, AT_ONCE};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::convert::to_arrow;
 use elver_sdk::protocol::*;
@@ -11,8 +13,6 @@ use elver_sdk::{ByStream, Cancel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Files kept open for a view. The rest are opened when their turn comes, and must not have
@@ -23,10 +23,21 @@ pub const HELD: usize = 500;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Done {
     columns: Vec<Field>,
-    /// Name, size and time of last change.
-    files: Vec<(String, u64, i64)>,
+    /// With their sizes.
+    files: Vec<(String, u64, Stamp)>,
 }
 type Position = BTreeMap<String, Done>;
+
+/// Calls `look` for every file, in order: one after the other on disk, but far away each takes a
+/// while, so there many at a time.
+pub fn each<T: Sync, R: Send>(
+    find: &Find,
+    files: &[T],
+    look: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let at_once = if find.address.is_some() { AT_ONCE } else { 1 };
+    parallel::each(files, at_once, look)
+}
 
 /// A stream to look at.
 pub struct Wanted<'a> {
@@ -50,11 +61,11 @@ pub trait Looked {
     /// It may be an estimate.
     fn rows(&self) -> u64;
     /// If it is kept open.
-    fn held(&self) -> Option<&Arc<File>>;
-    fn open(&self) -> Result<Arc<File>> {
+    fn held(&self) -> Option<&Handle>;
+    fn open(&self, cancel: &Cancel) -> Result<Handle> {
         match self.held() {
             Some(file) => Ok(file.clone()),
-            None => Ok(Arc::new(self.entry().open()?)),
+            None => self.entry().open(cancel),
         }
     }
 }
@@ -155,9 +166,10 @@ pub fn discover<F: Looked, R>(
     reads: &ByStream<Reading<R>>,
     format: &str,
     endings: &[&str],
+    cancel: &Cancel,
     mut view: impl FnMut(Wanted<'_>, &Reading<R>) -> Result<Stream<F>>,
 ) -> Result<Vec<StreamInfo>> {
-    let streams = streams(reads, format, endings)?;
+    let streams = streams(reads, format, endings, cancel)?;
     let only = streams.len() == 1;
     let mut out: Vec<StreamInfo> = vec![];
     // An empty folder has no columns, so there is nothing to say about it.
@@ -191,7 +203,7 @@ pub fn discover<F: Looked, R>(
 }
 
 fn nothing<R>(reads: &ByStream<Reading<R>>, format: &str) -> Error {
-    let mut paths: Vec<_> = reads.iter().map(|(_, read)| read.find.path.as_str()).collect();
+    let mut paths: Vec<_> = reads.iter().map(|(_, read)| read.find.shown()).collect();
     paths.dedup();
     Error::config(format!("no {format} files found at {}", paths.join(", ")))
 }
@@ -202,6 +214,7 @@ fn list_all<R>(
     reads: &ByStream<Reading<R>>,
     endings: &[&str],
     wanted: Option<&[StreamOpen]>,
+    cancel: &Cancel,
 ) -> Result<Streams> {
     let mut out = Streams::new();
     // Many streams may differ in other settings only, and folders can be big.
@@ -221,7 +234,7 @@ fn list_all<R>(
             continue;
         }
         listed.push(find);
-        for (name, files) in list(find, endings)? {
+        for (name, files) in list(find, endings, cancel)? {
             if reads.of(&id(&name)).is_ok_and(|read| same(&read.find, find)) {
                 out.insert(name, files);
             }
@@ -231,8 +244,13 @@ fn list_all<R>(
 }
 
 /// All streams, of which there is at least one.
-pub fn streams<R>(reads: &ByStream<Reading<R>>, format: &str, endings: &[&str]) -> Result<Streams> {
-    let streams = list_all(reads, endings, None)?;
+pub fn streams<R>(
+    reads: &ByStream<Reading<R>>,
+    format: &str,
+    endings: &[&str],
+    cancel: &Cancel,
+) -> Result<Streams> {
+    let streams = list_all(reads, endings, None, cancel)?;
     if streams.is_empty() {
         return Err(nothing(reads, format));
     }
@@ -257,7 +275,7 @@ pub fn open<F: Looked, R>(
     mut view: impl FnMut(Wanted<'_>, &Reading<R>) -> Result<Stream<F>>,
 ) -> Result<(Vec<Stream<F>>, ReadEnd)> {
     for _ in 0..10 {
-        if let Some(found) = attempt(reads, format, endings, spec, &mut view)? {
+        if let Some(found) = attempt(reads, format, endings, spec, cancel, &mut view)? {
             return Ok(found);
         }
         cancel.check()?;
@@ -274,6 +292,7 @@ fn attempt<F: Looked, R>(
     format: &str,
     endings: &[&str],
     spec: &OpenSpec,
+    cancel: &Cancel,
     view: &mut impl FnMut(Wanted<'_>, &Reading<R>) -> Result<Stream<F>>,
 ) -> Result<Option<(Vec<Stream<F>>, ReadEnd)>> {
     let (position, max_rows) = match &spec.mode {
@@ -292,7 +311,7 @@ fn attempt<F: Looked, R>(
     // Files that were loaded may have been moved away since, even all of them.
     let resumed = position.as_ref().is_some_and(|p| !p.is_empty());
     let listing = || {
-        let found = list_all(reads, endings, Some(&spec.streams))?;
+        let found = list_all(reads, endings, Some(&spec.streams), cancel)?;
         if found.is_empty() && !resumed {
             return Err(nothing(reads, format));
         }
@@ -344,7 +363,7 @@ fn attempt<F: Looked, R>(
             let done = position.entry(open.stream.name.clone()).or_default();
             done.columns = stream.schema.fields.clone();
             let files = stream.files.iter().map(Looked::entry);
-            done.files.extend(files.map(|e| (e.name.clone(), e.size, e.modified)));
+            done.files.extend(files.map(|e| (e.name.clone(), e.size, e.stamp())));
         }
         end.position = Some(json!(position));
     }
@@ -352,13 +371,13 @@ fn attempt<F: Looked, R>(
 }
 
 fn new_files(entries: Vec<Entry>, done: &Done) -> Result<Vec<Entry>> {
-    let loaded: HashMap<&str, (u64, i64)> =
-        done.files.iter().map(|(n, size, time)| (n.as_str(), (*size, *time))).collect();
+    let loaded: HashMap<&str, (u64, &Stamp)> =
+        done.files.iter().map(|(n, size, stamp)| (n.as_str(), (*size, stamp))).collect();
     let mut new = vec![];
     for entry in entries {
         match loaded.get(entry.name.as_str()) {
             None => new.push(entry),
-            Some(then) if *then == (entry.size, entry.modified) => {}
+            Some((size, stamp)) if (*size, *stamp) == (entry.size, &entry.stamp()) => {}
             Some(_) => {
                 let why = format!(
                     "{} changed after it was loaded, and which of its rows are new cannot be told; \
@@ -401,7 +420,7 @@ mod tests {
         fn rows(&self) -> u64 {
             1
         }
-        fn held(&self) -> Option<&Arc<File>> {
+        fn held(&self) -> Option<&Handle> {
             None
         }
     }

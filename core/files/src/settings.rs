@@ -2,13 +2,15 @@
 
 use crate::layout::{self, By, Template};
 use crate::sink::{Files, Format};
+use elver_cloud::{web, Address, Stores, Target};
 use elver_sdk::protocol::{ColumnType, Setting, SettingKind, StreamId};
-use elver_sdk::{ByStream, Config, Error, Result, Sink};
+use elver_sdk::{ByStream, Cancel, Config, Error, Result, Sink};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Reads a connector's own settings, or some of them.
 pub fn parse<T: DeserializeOwned>(config: &Value) -> Result<T> {
@@ -20,6 +22,9 @@ pub fn parse<T: DeserializeOwned>(config: &Value) -> Result<T> {
 #[derive(Debug, Clone)]
 pub struct Find {
     pub path: String,
+    /// Of `path`, if it is not on this machine.
+    pub(crate) address: Option<Address>,
+    pub(crate) stores: Arc<Stores>,
     pub stream: Option<String>,
     /// Folders like `country=IN` are a column.
     pub partitions: bool,
@@ -68,7 +73,10 @@ impl Find {
     /// `example` is a pattern, for the help.
     pub fn which(example: &str) -> Vec<Setting> {
         let help = format!("a file, a folder, or a pattern like {example}");
-        let help = format!("{help}; .gz and .zst files work too");
+        let help = format!(
+            "{help}; .gz and .zst files work too. Also s3://, gs:// and az:// or one file at \
+             https:// (beta)"
+        );
         let stream = "load everything `path` finds as one stream with this name";
         vec![
             Setting::required("path", SettingKind::Text, &help),
@@ -109,8 +117,10 @@ impl Find {
         format: impl Fn(&Value) -> Result<F>,
     ) -> Result<ByStream<Reading<F>>> {
         let all = config.each(|c| Ok(c.clone()))?;
+        let stores = Arc::new(Stores::new(config.storage().clone()));
         config.each_own(|own, config| {
             let mut read = Reading { find: Self::new(config)?, format: format(config)? };
+            read.find.stores = stores.clone();
             if let Some(own) = own.filter(|o| o.stream.name != "*") {
                 let find = &mut read.find;
                 if all.all().is_none_or(|all| all["path"] != config["path"]) {
@@ -122,10 +132,16 @@ impl Find {
         })
     }
 
+    /// The path in messages, without what may be a login.
+    pub(crate) fn shown(&self) -> String {
+        self.address.as_ref().map_or_else(|| self.path.clone(), Address::to_string)
+    }
+
     pub fn new(config: &Value) -> Result<Self> {
         let raw: RawFind = parse(config)?;
-        layout::local(&raw.path)?;
         Ok(Self {
+            address: layout::address(&raw.path)?,
+            stores: Arc::new(Stores::new(Arc::default())),
             path: raw.path,
             stream: raw.stream,
             partitions: raw.partitions,
@@ -214,6 +230,7 @@ pub enum Compress {
 #[derive(Debug, Clone)]
 pub struct Place {
     path: Template,
+    stores: Arc<Stores>,
     /// `path` names a file rather than a folder.
     pub one_file: bool,
     pub compression: Compress,
@@ -262,7 +279,12 @@ fn size(value: &Value) -> Result<u64> {
 impl<F: Format> Writing<F> {
     /// The sink of a connector. `read` takes the settings of one stream.
     pub fn sink(config: &Config, read: impl Fn(&Value) -> Result<Self>) -> Result<Box<dyn Sink>> {
-        Ok(Box::new(Files(config.each(read)?)))
+        let stores = Arc::new(Stores::new(config.storage().clone()));
+        Ok(Box::new(Files(config.each(|config| {
+            let mut write = read(config)?;
+            write.place.stores = stores.clone();
+            Ok(write)
+        })?)))
     }
 
     /// The same for bad rows.
@@ -279,7 +301,7 @@ impl Place {
     pub fn path(ending: &str) -> Setting {
         let help = format!(
             "a folder, where each stream gets its own, or a file like out/{{stream}}{ending}; \
-             {{schema}} and {{table}} work too"
+             {{schema}} and {{table}} work too. Also s3://, gs:// and az:// (beta)"
         );
         Setting::required("path", SettingKind::Text, &help)
     }
@@ -314,6 +336,9 @@ impl Place {
     pub fn new(config: &Value, endings: &[&str]) -> Result<Self> {
         let raw: RawPlace = parse(config)?;
         let template = Template::new(&raw.path)?;
+        if let Some(address) = layout::address(&raw.path)? {
+            web::writable(&address)?;
+        }
         let plain = uncompressed(&raw.path);
         let by_name = match &raw.path[plain.len()..] {
             ".gz" => Compress::Gzip,
@@ -349,8 +374,8 @@ impl Place {
         }
         let max_rows = raw.max_file_rows.unwrap_or(u64::MAX);
         let max_bytes = raw.max_file_size.as_ref().map(size).transpose()?.unwrap_or(u64::MAX);
-        let place =
-            Self { path: template, one_file, compression, partition_by, max_rows, max_bytes };
+        let (path, stores) = (template, Arc::new(Stores::new(Arc::default())));
+        let place = Self { path, stores, one_file, compression, partition_by, max_rows, max_bytes };
         if one_file && place.divided() {
             return Err(Error::config(
                 "partition_by, max_file_rows and max_file_size make many files, but path is a \
@@ -383,7 +408,7 @@ impl Place {
         })?;
         let mut each: Vec<_> = each.iter().map(|(_, config)| config).collect();
         let one = each.pop().ok_or_else(|| Error::config("path is missing"))?;
-        Ok(Config::from_value(one.clone()))
+        Ok(Config::from_value(one.clone()).with_storage((**config.storage()).clone()))
     }
 
     fn saved_in(stream: Option<&StreamId>, mut config: Value, endings: &[&str]) -> Result<Value> {
@@ -400,6 +425,19 @@ impl Place {
         };
         config["types"] = types.collect::<serde_json::Map<_, _>>().into();
         Ok(config)
+    }
+
+    /// The names of the folders for values.
+    pub(crate) fn partitions(&self) -> Vec<String> {
+        self.partition_by.iter().map(By::name).collect()
+    }
+
+    /// The file or folder of a stream, if it is in a store.
+    pub(crate) fn remote(&self, stream: &StreamId, cancel: &Cancel) -> Result<Option<Target>> {
+        let path = self.target(stream)?;
+        let Some(address) = layout::address(&path.to_string_lossy())? else { return Ok(None) };
+        web::writable(&address)?;
+        Ok(Some(Target { store: self.stores.at(&address, cancel)?, address }))
     }
 
     /// The file or folder of a stream.

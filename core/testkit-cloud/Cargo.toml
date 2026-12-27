@@ -1,0 +1,20 @@
+[package]
+name = "elver-testkit-cloud"
+description = "Tests of connectors for files with object stores and web servers on this machine"
+version.workspace = true
+edition.workspace = true
+# As core/cloud.
+rust-version = "1.95"
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+elver-cloud = { path = "../cloud", version = "0.0.1" }
+elver-protocol = { path = "../protocol", version = "0.1.0" }
+elver-sdk = { path = "../sdk", version = "0.1.0" }
+elver-testkit = { path = "../testkit", version = "0.1.0" }
+serde_json = "1"
+tempfile = "3"

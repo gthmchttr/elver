@@ -130,6 +130,7 @@ fn describe(name: &str, info: &ConnectorInfo) -> Value {
         "version": info.version,
         "max_readers": info.capabilities.max_readers,
         "max_writers": info.capabilities.max_writers,
+        "cloud_storage": if info.capabilities.storage { "beta" } else { "no" },
         "source_settings": info.capabilities.source_settings,
         "sink_settings": info.capabilities.sink_settings,
     });
@@ -160,7 +161,14 @@ fn overview(style: Style, known: &[(&String, ConnectorInfo)]) -> String {
     let ways = "Ways to read: full, cursor, resume. Ways to write: append, replace, merge.";
     let example = known.first().map_or("", |(name, _)| name);
     let next = format!("What they mean, limits and settings: elver connectors {}", clean(example));
-    writeln!(out, "\n{}\n{}", style.wrap(ways, 0), style.wrap(&next, 0)).unwrap();
+    writeln!(out, "\n{}", style.wrap(ways, 0)).unwrap();
+    let far = known.iter().filter(|(_, info)| info.capabilities.storage);
+    let far: Vec<_> = far.map(|(name, _)| clean(name)).collect();
+    if !far.is_empty() {
+        let line = format!("Also files in a cloud or on the web (beta): {}.", far.join(", "));
+        writeln!(out, "{}", style.wrap(&line, 0)).unwrap();
+    }
+    writeln!(out, "{}", style.wrap(&next, 0)).unwrap();
     out
 }
 
@@ -187,6 +195,9 @@ fn detail(style: Style, name: &str, info: &ConnectorInfo) -> String {
             let lanes = if most == 1 { "lane" } else { "lanes" };
             writeln!(out, "It {side} with at most {most} {lanes}.").unwrap();
         }
+    }
+    if caps.storage {
+        out += "Its files may be in S3, Google Cloud Storage or Azure, or read from the web. This is beta.\n";
     }
     if caps.source_settings == caps.sink_settings {
         out += &settings(style, "Settings in `from` and `to`", &caps.source_settings);

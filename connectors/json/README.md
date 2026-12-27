@@ -127,7 +127,7 @@ to: { json: { path: out } }
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a folder or a file on this machine; may hold `{stream}`, `{schema}`, `{table}` |
+| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}` |
 | `partition_by` | | columns that get folders, see below |
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
 | `format` | `lines` | `lines`: an object on each line; `array`: one array of objects |
@@ -212,10 +212,28 @@ data. If the target itself is deleted, the next load starts over on its own.
 
 When a load adds a column, older files do not have it. It is null for their rows.
 
+## In a cloud or on the web (beta)
+
+`path` may also be `s3://bucket/folder`, `gs://bucket/folder` or `az://container/folder`, to read and to
+write, with everything described here. RustFS and MinIO work as well. A file at an `https://` address can
+be read. The answer of an API works too, if it is a single page.
+
+```yaml
+from: { json: { path: "https://example.com/orders.ndjson" } }
+to:   { json: { path: s3://acme-lake/orders } }
+storage:
+  s3://acme-lake: { region: eu-central-1 }
+```
+
+Keys, servers and what is different there are described under
+[`storage`](../../docs/pipeline-file.md#storage-files-in-a-cloud-or-on-the-web-beta). Mainly: the files of
+a load do not appear in one step for other programs if there are several.
+
 ## Development
 
 ```sh
 cargo test --locked
+python3 ../../tools/cloud_service.py start rustfs   # prints what to set, for tests/cloud.rs
 ```
 
 `tests/speed.rs` measures how long a large file takes to read and to copy.

@@ -20,9 +20,11 @@ Look here before writing any of it again. What two connectors need belongs in on
 | A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks, columns that stay nullable. Implement `sql::Dialect`, with `sql::definitions` and `alteration` where its SQL differs, `sql::swap` to replace a table in `append`, and `sql::hash` for names that must not change |
 | A source of files | `elver_files::open` for finding, resuming, keys and plans, `cursor` for windows. For text also `source::Format`, which does all the rest |
 | A sink of files | `sink::Format`: folders for values, splitting, commits and recovery are done. `settings::Writing` builds the sink |
+| Files in a cloud or on the web | Nothing to do with `elver_files`: read through `handle::Handle`, write through `out::Out`. Otherwise `elver_cloud`: `Stores` for the objects at an address, `Target` for commits, `ReadAhead` for reading. Declare it with `Capabilities.storage`, and read the settings with `config.storage()` |
 | Any connector for files | `elver_files::capabilities` with the limits all of them have |
 | Testing any connector | `elver_testkit::driver`: start it, read and load step by step (`Loader`), `copy`. `data` for rows, `text` to write and read values as systems do |
 | Testing a connector for files | `elver_testkit::files`: implement `Format`, and `FileHarness` is the whole conformance harness and sandbox. Also shared tests, `put`, `visible`, `below`, `content` |
+| The same in object stores and on the web | `elver_testkit_cloud`: `buckets`, `everything`, `web`. See `connectors/csv/tests/cloud.rs`, and `stores = true` in `connectors/index.toml` |
 
 What stays in the connector: how to talk to its system, its types, and its fastest way to read and write.
 

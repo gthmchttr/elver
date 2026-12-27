@@ -139,7 +139,7 @@ fn a_value_that_breaks_the_inferred_type_is_a_bad_row() {
         let mut text = "id,odd one\n".to_string();
         (0..200).for_each(|i| text += &format!("{i},{usual}\n"));
         text += &format!("200,{odd}\n201,{usual}\n");
-        let e = parse(&text, json!({"sample_rows": 50})).err().expect(odd);
+        let e = parse(&text, json!({"sample_rows": 50})).expect_err(odd);
         assert_eq!(e.class, ErrorClass::BadRows, "{odd}: {e}");
         assert!(e.message.starts_with("t.csv, line 202, column \"odd one\": "), "{e}");
         assert!(!e.message.contains(odd), "the value is in the message: {e}");
@@ -197,7 +197,7 @@ fn dialects_headers_and_marks() {
         ("a,b\n1,2\n", json!({"types": {"c": "int"}}), "no column \"c\""),
         ("a,b\n1,2\n", json!({"key": ["c"]}), "no column \"c\""),
     ] {
-        let e = parse(text, settings).err().expect(text);
+        let e = parse(text, settings).expect_err(text);
         assert!(e.message.contains(part), "{e}");
     }
     let utf16: Vec<u8> = "\u{feff}a,b\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -350,7 +350,7 @@ fn a_file_changed_in_place_fails_the_read() {
         let mut file =
             fs::OpenOptions::new().write(true).append(change == "append").open(&path).unwrap();
         file.write_all(if change == "append" { b"3\n" } else { b"a\n1\n9\n" }).unwrap();
-        let e = driver::read_to_end(&source, plan).err().expect(change);
+        let e = driver::read_to_end(&source, plan).expect_err(change);
         assert!(e.class == ErrorClass::Transient && e.message.contains("changed"), "{e}");
     }
 }
@@ -897,7 +897,7 @@ fn folders_that_cannot_be_made_are_refused() {
         (json!({"partition_by": 1}), "a column or a list"),
         (json!({"max_file_rows": 0}), "1 or more"),
         (json!({"max_file_size": "4 bananas"}), "a size like 256MB"),
-        (json!({"path": "s3://bucket/x"}), "only files on this machine"),
+        (json!({"path": "https://127.0.0.1/x"}), "can only be read"),
         (json!({"path": "x/{date}"}), "not one of"),
     ] {
         let e = refused(settings, &[]);

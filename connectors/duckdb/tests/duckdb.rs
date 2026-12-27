@@ -450,6 +450,7 @@ fn a_first_append_survives_a_kill_in_any_commit() {
                 alter: vec![],
                 dedup_cursor: None,
                 errors: false,
+                chunks: false,
             };
             sink.call(Request::Prepare { streams: names.map(load).to_vec() }).unwrap();
             let mut died = false;

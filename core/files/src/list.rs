@@ -1,28 +1,41 @@
 //! Which files make up which stream.
 
+use crate::handle::Handle;
 use crate::layout::unfold;
 use crate::settings::{uncompressed, Find};
+use crate::store::{Listing, Origin};
 use crate::value::{date, integer};
 use elver_sdk::protocol::ColumnType;
-use elver_sdk::{Error, ErrorClass, Result};
+use elver_sdk::{Cancel, Error, ErrorClass, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// A file as it was when listed. If any of this changes, so did the file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
+    /// In a store the name of the object.
     pub path: PathBuf,
     /// Relative to the fixed part of the configured path, so that it stays the same however the
     /// path is written.
     pub name: String,
+    /// 0 if a web server does not say it.
     pub size: u64,
-    pub modified: i64,
-    /// Device and number. Replacing a file by renaming changes only this and maybe the time.
-    pub id: (u64, u64),
+    pub(crate) origin: Origin,
     /// What the folders it is in say about its rows, like `country=IN`. Empty unless wanted.
     pub folders: Vec<(String, Option<String>)>,
+}
+
+/// Tells one content of a file from another, in the position of a resumed read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Stamp {
+    /// When it was changed.
+    Time(i64),
+    /// The version a store or a web server has given it.
+    Version(String),
 }
 
 impl Entry {
@@ -70,7 +83,7 @@ pub fn modified(m: &Metadata) -> i64 {
 }
 
 impl Entry {
-    fn new(path: PathBuf, root: &Path, m: &Metadata) -> Result<Self> {
+    fn new(path: PathBuf, root: &Path, m: Meta) -> Result<Self> {
         let name = path.strip_prefix(root).unwrap_or(&path);
         let name = match name.to_str() {
             // The root is the file itself.
@@ -80,21 +93,53 @@ impl Entry {
         let name = name.map(String::from).ok_or_else(|| {
             Error::config(format!("{}: the file name is not valid UTF-8", path.display()))
         })?;
-        let id = (m.dev(), m.ino());
-        Ok(Self { name, size: m.len(), modified: modified(m), id, path, folders: vec![] })
+        let Meta::File(size, origin) = m else {
+            return Err(Error::fatal(format!("{name} is a folder")));
+        };
+        Ok(Self { name, size, origin, path, folders: vec![] })
     }
 
     /// Opens it, if it is still the same file.
-    pub fn open(&self) -> Result<File> {
-        let file = File::open(&self.path).map_err(|e| self.failed(e))?;
-        self.verify(&file)?;
-        Ok(file)
+    pub fn open(&self, cancel: &Cancel) -> Result<Handle> {
+        match &self.origin {
+            Origin::Disk { .. } => {
+                let file = File::open(&self.path).map_err(|e| self.failed(e))?.into();
+                self.verify(&file)?;
+                Ok(file)
+            }
+            Origin::Object(object, bucket) => {
+                let address = bucket.address.at(&object.key);
+                Ok(Handle::object(bucket.store.clone(), object.clone(), address, cancel))
+            }
+            Origin::Web(page, web) => Handle::web(&web.0, page, &web.1, cancel),
+        }
     }
 
-    /// Fails if the content may have changed since the file was listed.
-    pub fn verify(&self, file: &File) -> Result<()> {
+    /// Whether it can be read at all.
+    pub fn check(&self, cancel: &Cancel) -> Result<()> {
+        let file = self.open(cancel)?;
+        if !matches!(file, Handle::Disk(_)) {
+            file.read_at(&mut [0], 0)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stamp(&self) -> Stamp {
+        match &self.origin {
+            Origin::Disk { modified, .. } => Stamp::Time(*modified),
+            Origin::Object(object, _) => Stamp::Version(object.version.tag.clone()),
+            Origin::Web(page, _) => Stamp::Version(page.version.clone().unwrap_or_default()),
+        }
+    }
+
+    /// Fails if the content may have changed since the file was listed. A store does not even
+    /// answer then, so there is nothing to do for one.
+    pub fn verify(&self, file: &Handle) -> Result<()> {
+        let (Origin::Disk { modified: time, id }, Handle::Disk(file)) = (&self.origin, file) else {
+            return Ok(());
+        };
         let m = file.metadata().map_err(|e| self.failed(e))?;
-        if (m.len(), modified(&m), (m.dev(), m.ino())) == (self.size, self.modified, self.id) {
+        if (m.len(), modified(&m), (m.dev(), m.ino())) == (self.size, *time, *id) {
             return Ok(());
         }
         let why = format!("{} changed while it was read; nothing from it is loaded", self.name);
@@ -110,22 +155,110 @@ impl Entry {
 pub type Streams = BTreeMap<String, Vec<Entry>>;
 
 /// The name without its ending, if that is one of `endings`.
-fn stem<'a>(name: &'a str, endings: &[&str]) -> Option<&'a str> {
+pub(crate) fn stem<'a>(name: &'a str, endings: &[&str]) -> Option<&'a str> {
     let plain = uncompressed(name);
     endings.iter().find_map(|e| plain.strip_suffix(e))
 }
 
 /// Hidden files are never data: editors and programs, this one included, keep unfinished work there.
-fn hidden(name: &str) -> bool {
+pub(crate) fn hidden(name: &str) -> bool {
     name.starts_with('.')
 }
 
-fn metadata(path: &Path) -> Result<Metadata> {
-    std::fs::metadata(path).map_err(|e| Error::from(e).context(path.display()))
+/// What is at a path.
+#[derive(Clone)]
+pub(crate) enum Meta {
+    Folder,
+    File(u64, Origin),
 }
 
-/// Everything directly in a folder, sorted, without hidden files.
-fn children(folder: &Path) -> Result<Vec<(String, PathBuf, Metadata)>> {
+impl Meta {
+    fn is_dir(&self) -> bool {
+        matches!(self, Self::Folder)
+    }
+}
+
+impl From<Metadata> for Meta {
+    fn from(m: Metadata) -> Self {
+        if m.is_dir() {
+            return Self::Folder;
+        }
+        Self::File(m.len(), Origin::Disk { modified: modified(&m), id: (m.dev(), m.ino()) })
+    }
+}
+
+/// Where to look for files.
+enum Place {
+    Disk,
+    Store(Listing),
+}
+
+impl Place {
+    fn meta(&self, path: &Path) -> Result<Meta> {
+        match self {
+            Self::Disk => std::fs::metadata(path).map(Meta::from),
+            Self::Store(listing) => return Ok(listing.meta(path)),
+        }
+        .map_err(|e| Error::from(e).context(path.display()))
+    }
+
+    /// Everything directly in a folder, sorted, without hidden files.
+    fn children(&self, folder: &Path) -> Result<Vec<(String, PathBuf, Meta)>> {
+        let mut out = match self {
+            Self::Disk => on_disk(folder)?,
+            Self::Store(listing) => listing.children(folder),
+        };
+        out.retain(|(name, ..)| !hidden(name));
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// All files with one of these endings in a folder, however deep.
+    fn within(
+        &self,
+        folder: &Path,
+        root: &Path,
+        endings: &[&str],
+        out: &mut Vec<Entry>,
+    ) -> Result<()> {
+        for (name, path, m) in self.children(folder)? {
+            if m.is_dir() {
+                self.within(&path, root, endings, out)?;
+            } else if stem(&name, endings).is_some() {
+                out.push(Entry::new(path, root, m)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything that a pattern finds.
+    fn matching(&self, pattern: &str) -> Result<Vec<(PathBuf, Meta)>> {
+        let wrong = |e: glob::PatternError| {
+            Error::config(format!("path is not a valid pattern: {}", e.msg))
+        };
+        let options = glob::MatchOptions {
+            require_literal_leading_dot: true,
+            // On disk each folder is looked into by itself, so this makes no difference.
+            require_literal_separator: true,
+            ..Default::default()
+        };
+        if let Self::Store(listing) = self {
+            return listing.matching(pattern, options).map_err(wrong);
+        }
+        let paths = glob::glob_with(pattern, options).map_err(wrong)?;
+        let mut out = vec![];
+        for path in paths {
+            let path = path.map_err(|e| {
+                Error::fatal(format!("cannot look into {}: {}", e.path().display(), e.error()))
+            })?;
+            let m = self.meta(&path)?;
+            out.push((path, m));
+        }
+        Ok(out)
+    }
+}
+
+fn on_disk(folder: &Path) -> Result<Vec<(String, PathBuf, Meta)>> {
     let failed = |e| Error::from(e).context(folder.display());
     let mut out = vec![];
     for entry in std::fs::read_dir(folder).map_err(failed)? {
@@ -135,29 +268,16 @@ fn children(folder: &Path) -> Result<Vec<(String, PathBuf, Metadata)>> {
             continue;
         }
         match std::fs::metadata(entry.path()) {
-            Ok(m) => out.push((name, entry.path(), m)),
+            Ok(m) => out.push((name, entry.path(), m.into())),
             // Gone between the two calls, or a link to nothing.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::from(e).context(entry.path().display())),
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
 
-/// All files with one of these endings in a folder, however deep.
-fn within(folder: &Path, root: &Path, endings: &[&str], out: &mut Vec<Entry>) -> Result<()> {
-    for (name, path, m) in children(folder)? {
-        if m.is_dir() {
-            within(&path, root, endings, out)?;
-        } else if stem(&name, endings).is_some() {
-            out.push(Entry::new(path, root, &m)?);
-        }
-    }
-    Ok(())
-}
-
-fn is_pattern(path: &str) -> bool {
+pub(crate) fn is_pattern(path: &str) -> bool {
     path.contains(['*', '?', '['])
 }
 
@@ -173,7 +293,7 @@ fn is_part(name: &str) -> bool {
 }
 
 /// The folder that `path` is a part of: `orders` for `orders/country=IN/year=2026`.
-fn whole(path: &Path) -> &Path {
+pub(crate) fn whole(path: &Path) -> &Path {
     let part = |p: &&Path| p.file_name().is_some_and(|n| is_part(&n.to_string_lossy()));
     path.ancestors().find(|p| !part(p)).unwrap_or(path)
 }
@@ -190,26 +310,36 @@ fn own_name(folder: &Path) -> Result<String> {
 }
 
 /// What `path` finds: files, and folders to look into.
-fn found(config: &Find, endings: &[&str]) -> Result<(PathBuf, Vec<(PathBuf, Metadata)>)> {
-    let path = match config.path.trim_start_matches("./") {
-        "" => ".",
-        rest => rest,
+fn found(
+    config: &Find,
+    endings: &[&str],
+    place: &Place,
+) -> Result<(PathBuf, Vec<(PathBuf, Meta)>)> {
+    let (path, exists) = match place {
+        Place::Disk => {
+            let path = match config.path.trim_start_matches("./") {
+                "" => ".",
+                rest => rest,
+            };
+            (path, Path::new(path).exists())
+        }
+        Place::Store(listing) => (listing.path(), listing.exact()),
     };
     let pattern = path;
     let path = Path::new(path);
     // A file may really be called `a[1].csv`.
-    if !is_pattern(pattern) || path.exists() {
-        let m = metadata(path)?;
+    if !is_pattern(pattern) || exists {
+        let m = place.meta(path)?;
         if !m.is_dir() {
             return Ok((path.parent().unwrap_or(path).into(), vec![(path.into(), m)]));
         }
         if config.stream.is_some() {
             return Ok((path.into(), vec![(path.into(), m)]));
         }
-        let children = children(path)?;
+        let children = place.children(path)?;
         if config.partitions && children.iter().any(|(name, _, m)| m.is_dir() && is_part(name)) {
             // The folder itself is the stream, or it would be cut into one for each part.
-            let other = |(name, _, m): &&(String, _, Metadata)| m.is_dir() && !is_part(name);
+            let other = |(name, _, m): &&(String, _, Meta)| m.is_dir() && !is_part(name);
             if let Some((other, ..)) = children.iter().find(other) {
                 return Err(Error::config(format!(
                     "{} has folders like country=IN and also {other:?}, so what is one stream \
@@ -219,28 +349,22 @@ fn found(config: &Find, endings: &[&str]) -> Result<(PathBuf, Vec<(PathBuf, Meta
             }
             return Ok((path.into(), vec![(path.into(), m)]));
         }
-        let mine =
-            |(name, _, m): &(String, _, Metadata)| m.is_dir() || stem(name, endings).is_some();
+        let mine = |(name, _, m): &(String, _, Meta)| m.is_dir() || stem(name, endings).is_some();
         let mine = children.into_iter().filter(mine).map(|(_, p, m)| (p, m)).collect();
         return Ok((path.into(), mine));
     }
-    let options = glob::MatchOptions { require_literal_leading_dot: true, ..Default::default() };
-    let paths = glob::glob_with(pattern, options)
-        .map_err(|e| Error::config(format!("path is not a valid pattern: {}", e.msg)))?;
-    let mut out = vec![];
-    for path in paths {
-        let path = path.map_err(|e| {
-            Error::fatal(format!("cannot look into {}: {}", e.path().display(), e.error()))
-        })?;
-        let m = metadata(&path)?;
-        out.push((path, m));
-    }
-    Ok((fixed(pattern), out))
+    Ok((fixed(pattern), place.matching(pattern)?))
 }
 
 /// Finds all streams, looking in folders for files with one of `endings` such as `.csv`. There may be none, and a stream may be without files if its folder is empty.
-pub fn list(config: &Find, endings: &[&str]) -> Result<Streams> {
-    let (root, found) = found(config, endings)?;
+pub fn list(config: &Find, endings: &[&str], cancel: &Cancel) -> Result<Streams> {
+    let place = match &config.address {
+        None => Place::Disk,
+        Some(address) => {
+            Place::Store(Listing::new(&config.stores, address, config, endings, cancel)?)
+        }
+    };
+    let (root, found) = found(config, endings, &place)?;
     let mut out = Streams::new();
     // Streams that are made of parts, which a pattern may find one by one.
     let mut parted = BTreeMap::new();
@@ -249,9 +373,9 @@ pub fn list(config: &Find, endings: &[&str]) -> Result<Streams> {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mut files = vec![];
         if m.is_dir() {
-            within(&path, &root, endings, &mut files)?;
+            place.within(&path, &root, endings, &mut files)?;
         } else {
-            files.push(Entry::new(path.clone(), &root, &m)?);
+            files.push(Entry::new(path.clone(), &root, m.clone())?);
         }
         if let Some(stream) = &config.stream {
             out.entry(stream.clone()).or_default().extend(files);
@@ -261,10 +385,14 @@ pub fn list(config: &Find, endings: &[&str]) -> Result<Streams> {
         let part = |f: &Path| f.file_name().is_some_and(|n| is_part(&n.to_string_lossy()));
         // One file that is asked for by its name keeps that.
         if config.partitions
-            && (path == root && m.is_dir() || part(folder) && !(single && m.is_file()))
+            && (path == root && m.is_dir() || part(folder) && !(single && !m.is_dir()))
         {
             let whole = whole(folder);
-            let name = own_name(whole)?;
+            let name = match &config.address {
+                // The whole bucket is one stream.
+                Some(address) if whole.as_os_str().is_empty() => address.bucket.clone(),
+                _ => own_name(whole)?,
+            };
             let first = parted.entry(name.clone()).or_insert_with(|| whole.to_path_buf());
             if first == whole {
                 out.entry(name).or_default().extend(files);
@@ -310,7 +438,7 @@ mod tests {
     ) -> Result<Vec<(String, Vec<String>)>> {
         let mut config = json!({ "path": root.join(path) });
         config.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        let streams = list(&Find::new(&config)?, &[".csv"])?;
+        let streams = list(&Find::new(&config)?, &[".csv"], &Cancel::default())?;
         let values = |f: &Entry| {
             let each =
                 f.folders.iter().map(|(n, v)| format!("{n}={}", v.as_deref().unwrap_or("-")));

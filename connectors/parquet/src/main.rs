@@ -2,6 +2,7 @@
 
 mod config;
 mod convert;
+mod input;
 mod nested;
 mod sink;
 mod source;

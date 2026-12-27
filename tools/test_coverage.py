@@ -140,6 +140,18 @@ class Coverage(unittest.TestCase):
         self.assertEqual(total["core/sdk/src/lib.rs"], {1: 1, 7: 0})
         self.assertEqual(coverage.summary(total, ""), (3, 4))
 
+    def test_a_file_with_nothing_but_tests_counts_neither_way(self):
+        self.write("core/cloud/src/lib.rs", "#[cfg(test)]\nmod live;\nmod store;\n")
+        self.write("core/cloud/src/store.rs", "#[cfg(test)]\npub(crate) mod fakes;\n")
+        files = ["lib.rs", "live.rs", "store.rs", "store/fakes.rs"]
+        for name in files[1::2]:
+            self.write(f"core/cloud/src/{name}", "fn f() {}\n")
+        # The compiler says nothing about a file that has only modules.
+        cloud = {f"core/cloud/src/{name}": {4: 0} for name in files[1:]}
+        self.lcov("core", {"core/sdk/src/lib.rs": {1: 1}, **cloud})
+        measured = [name for name in self.merge() if name.startswith("core/cloud/")]
+        self.assertEqual(measured, ["core/cloud/src/store.rs"])
+
     def test_a_line_that_appears_twice_was_run_if_one_of_them_was(self):
         path = os.path.join(self.results, "core.lcov")
         self.write("results/core.lcov",

@@ -228,6 +228,7 @@ fn a_chunk_commits_once() {
         alter: vec![],
         dedup_cursor: None,
         errors: false,
+        chunks: false,
     };
     sink.call(Request::Prepare { streams: vec![load] }).unwrap();
     let commit = |chunk, streams| {

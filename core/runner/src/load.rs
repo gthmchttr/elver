@@ -531,7 +531,8 @@ impl Run<'_> {
                 Response::ReadPlan(plan) => plan,
                 other => return pair_source(self.pair.as_ref()).unexpected(&other),
             };
-            let next = stream_load(s, &plan, target).map_err(|e| of_target(load.unit, s, e))?;
+            let next = stream_load(s, &plan, target, load.unit.large)
+                .map_err(|e| of_target(load.unit, s, e))?;
             let sink = pair_sink(self.pair.as_ref());
             next.check(sink.capabilities()).map_err(|e| sink.blame(e))?;
             loads.push(next);
@@ -1159,6 +1160,7 @@ fn errors_load(mode: WriteMode, target: &TargetStatus) -> Result<StreamLoad> {
         changes: false,
         dedup_cursor: None,
         errors: true,
+        chunks: false,
     })
 }
 
@@ -1200,6 +1202,7 @@ fn stream_load(
     s: &StreamPlan,
     plan: &elver_protocol::StreamPlan,
     target: &TargetStatus,
+    chunks: bool,
 ) -> Result<StreamLoad> {
     if let Some(columns) = &s.columns {
         if let Some(f) = plan.schema.fields.iter().find(|f| !columns.contains(&f.name)) {
@@ -1238,6 +1241,7 @@ fn stream_load(
         changes: plan.changes,
         dedup_cursor,
         errors: false,
+        chunks,
     })
 }
 

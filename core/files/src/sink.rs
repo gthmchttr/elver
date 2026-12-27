@@ -22,10 +22,14 @@
 //! swaps places with the old one. To add several files to a folder it is the same: the new folder
 //! then has links to the old files too.
 
-use crate::layout::{file_name, unfold, By, Part as Of};
+use crate::handle::Handle;
+use crate::layout::{file_name, unfold, Part as Of};
+use crate::out::Out;
+use crate::remote::Remote;
 use crate::settings::{Compress, Place, Writing};
-use crate::tree::{sync_folders, Names, Plan, Tree};
+use crate::tree::{sync_folders, Home, Names, Plan, Tree};
 use crate::write::Target as Column;
+use elver_cloud::Ready;
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::*;
@@ -33,6 +37,7 @@ use elver_sdk::{ByStream, Cancel, StageWriter, Target};
 use rustix::io::Errno;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -55,11 +60,28 @@ pub trait Format: Clone + Send + Sync + 'static {
     fn ending(&self) -> &'static str;
 
     /// Begins the empty file `out`, which all lanes will share.
-    fn begin(&self, out: File, part: Part) -> Result<Self::Body>;
+    fn begin(&self, out: Out, part: Part) -> Result<Self::Body>;
 
     /// Writes one file with the rows of all `parts`, in this order. Each part followed the one
     /// before, and only the last was completed.
-    fn join(&self, parts: &[PathBuf], whole: &mut File) -> Result<()>;
+    fn join(&self, parts: &[Input], whole: Out) -> Result<()>;
+}
+
+/// A part to join.
+pub struct Input {
+    /// For errors.
+    pub name: String,
+    pub file: Handle,
+    pub size: u64,
+}
+
+/// A file that is complete and does not count yet.
+#[derive(Debug, Clone)]
+pub struct Staged {
+    /// Relative to where all of them are.
+    pub path: PathBuf,
+    /// What to commit if it is in a store.
+    pub ready: Option<Ready>,
 }
 
 /// What a format has to know about a file before the first row.
@@ -136,17 +158,115 @@ struct Pending {
 }
 
 /// How the rows of the current load are written.
-struct Load {
-    mode: WriteMode,
-    schema: Schema,
+pub(crate) struct Load {
+    pub mode: WriteMode,
+    pub schema: Schema,
     /// Of the files, which may have more than the stream.
-    fields: Vec<Field>,
-    columns: Vec<Column>,
-    altered: bool,
+    pub fields: Vec<Field>,
+    pub columns: Vec<Column>,
+    pub altered: bool,
+    /// There may be several chunks.
+    pub chunks: bool,
+}
+
+impl Load {
+    /// Fails if this cannot be loaded into `target`, which had this schema and these folders.
+    pub fn new(
+        config: &Place,
+        target: &dyn Display,
+        schema: Option<&Schema>,
+        partitions: &[String],
+        load: &StreamLoad,
+        lane: &SchemaRef,
+    ) -> Result<Self> {
+        if load.mode == WriteMode::Append && config.one_file {
+            return Err(Error::config(format!(
+                "cannot append to {target}: a single file can only be replaced, as adding to it is \
+                 visible before it is complete; set path to a folder, where each load adds a file"
+            )));
+        }
+        let moved = schema.is_some() && partitions != config.partitions();
+        if moved && load.mode == WriteMode::Append {
+            return Err(Error::config(format!(
+                "{target} was loaded with another partition_by, and its files would not fit \
+                 together; use write: replace, or another path"
+            )));
+        }
+        let schema = altered(schema, load);
+        let find = |name: &str| lane.fields().iter().position(|f| f.name() == name);
+        let mut fields = schema.fields.clone();
+        if load.changes {
+            // A deleted row has nothing but its key, whatever the source requires of its rows.
+            fields.iter_mut().for_each(|f| f.nullable |= !load.key.contains(&f.name));
+            fields.push(Field::new(DELETED, ColumnType::Bool, false));
+            fields.push(Field::new(SEQUENCE, ColumnType::Int64, false));
+        }
+        config.partition_by.iter().try_for_each(|by| by.check(&fields))?;
+        let whole = |f: &Field| {
+            config.partition_by.iter().any(|b| b.part == Of::Value && b.column == f.name)
+        };
+        if fields.iter().all(whole) {
+            return Err(Error::config("partition_by must leave a column for the files"));
+        }
+        if let Some(by) = config
+            .partition_by
+            .iter()
+            .find(|b| b.part != Of::Value && fields.iter().any(|f| f.name == b.name()))
+        {
+            let why = format!("partition_by needs the name {:?}, which is a column", by.name());
+            return Err(Error::config(why));
+        }
+        let columns =
+            fields.iter().map(|f| Column { from: find(&f.name), ty: f.ty.clone() }).collect();
+        let (altered, chunks) = (!load.alter.is_empty(), load.chunks);
+        Ok(Self { mode: load.mode, schema, fields, columns, altered, chunks })
+    }
+
+    pub fn part(&self, config: &Place, first: bool, rows_before: bool) -> Part {
+        Part {
+            fields: self.fields.clone(),
+            columns: self.columns.clone(),
+            compression: config.compression,
+            first,
+            rows_before,
+            max_bytes: config.max_bytes,
+        }
+    }
+}
+
+/// One file has one header.
+pub(crate) fn columns_changed() -> Error {
+    let why = "the columns changed during the load, and one file has one header; start the load \
+               again";
+    Error::new(ErrorClass::Schema, why)
+}
+
+/// What nobody wrote with this connector is not deleted.
+pub(crate) fn foreign(target: &dyn Display, name: &str) -> Error {
+    Error::config(format!(
+        "replacing {target} would delete {name:?}, which this connector did not write; move it \
+         away or load to another path"
+    ))
+}
+
+/// Chunks come one after the other.
+pub(crate) fn follows(chunk: u32, last: Option<u32>) -> Result<()> {
+    if last.map_or(0, |last| last + 1) == chunk {
+        return Ok(());
+    }
+    Err(Error::fatal(format!("chunk {chunk} does not follow the last one; start the load again")))
+}
+
+/// The target already has another stream.
+pub(crate) fn holds(target: &dyn Display, other: &StreamId) -> Error {
+    Error::config(format!(
+        "{target} holds stream {:?}; put {{stream}} in the path to give each its own file",
+        other.name
+    ))
 }
 
 /// Where the rows of one chunk are staged.
-enum Chunk<F: Format> {
+pub(crate) enum Chunk<F: Format> {
     /// For a target that is a single file.
     One(Arc<Stage<F::Body>>),
     Many(Arc<Tree<F>>),
@@ -162,13 +282,65 @@ impl<F: Format> Clone for Chunk<F> {
 }
 
 /// The file one chunk is staged in. All lanes share it.
-struct Stage<B> {
-    path: PathBuf,
-    file: File,
+pub(crate) struct Stage<B> {
+    /// For errors.
+    name: String,
+    file: Out,
     body: Arc<B>,
     rows: AtomicU64,
     /// A lane gave up, and its rows are somewhere in the file.
     broken: AtomicBool,
+}
+
+impl<B: Body> Stage<B> {
+    pub fn new<F: Format<Body = B>>(
+        name: String,
+        file: Out,
+        format: &F,
+        part: Part,
+    ) -> Result<Arc<Self>> {
+        let begun = file.try_clone().map_err(Error::from).and_then(|out| format.begin(out, part));
+        let body = Arc::new(file.explain(begun).map_err(|e| e.context(&name))?);
+        let (rows, broken) = (AtomicU64::new(0), AtomicBool::new(false));
+        Ok(Arc::new(Self { name, file, body, rows, broken }))
+    }
+
+    fn failed<T>(&self, result: Result<T>) -> Result<T> {
+        self.file.explain(result).map_err(|e| e.context(&self.name))
+    }
+
+    /// All lanes are done. Unless `complete`, another part follows.
+    pub fn complete(&self, complete: bool) -> Result<Option<Ready>> {
+        let size = self.failed(self.body.end(complete))?;
+        self.failed(self.file.complete(size))
+    }
+}
+
+impl<F: Format> Chunk<F> {
+    pub fn writer(&self) -> Result<Box<dyn StageWriter>> {
+        let stage = match self {
+            Self::One(stage) => stage.clone(),
+            Self::Many(tree) => return Ok(Box::new(tree.writer())),
+        };
+        let lane = stage.failed(stage.body.lane())?;
+        Ok(Box::new(Writer { stage, lane, rows: 0, finished: false }))
+    }
+
+    /// Fails unless exactly the expected rows are there.
+    pub fn check(&self, expected: u64) -> Result<()> {
+        let refuse = |why: String| Err(Error::fatal(format!("refusing to commit: {why}")));
+        let (rows, broken) = match self {
+            Self::One(stage) => (&stage.rows, &stage.broken),
+            Self::Many(tree) => (&tree.rows, &tree.broken),
+        };
+        if broken.load(SeqCst) {
+            return refuse("a lane did not finish".into());
+        }
+        match rows.load(SeqCst) {
+            rows if rows != expected => refuse(format!("{expected} rows expected, {rows} staged")),
+            _ => Ok(()),
+        }
+    }
 }
 
 struct Locked<F: Format> {
@@ -264,9 +436,12 @@ fn can_write(target: &Path) -> Result<()> {
 }
 
 impl<F: Format> elver_sdk::Sink for Files<F> {
-    fn check(&self, _: &Cancel) -> Result<()> {
+    fn check(&self, cancel: &Cancel) -> Result<()> {
         let example = StreamId { namespace: Some("check".into()), name: "check".into() };
-        self.0.iter().try_for_each(|(_, write)| can_write(&write.place.target(&example)?))
+        self.0.iter().try_for_each(|(_, write)| match write.place.remote(&example, cancel)? {
+            Some(target) => elver_cloud::try_out(&target, cancel),
+            None => can_write(&write.place.target(&example)?),
+        })
     }
 
     fn lock(
@@ -274,12 +449,16 @@ impl<F: Format> elver_sdk::Sink for Files<F> {
         pipeline: &str,
         streams: &[StreamId],
         run_id: &str,
-        _: &Cancel,
+        cancel: &Cancel,
     ) -> Result<Box<dyn Target>> {
         let [stream] = streams else {
             return Err(Error::fatal("only one target can be locked at a time"));
         };
         let Writing { place: config, format } = self.0.of(stream)?.clone();
+        if let Some(target) = config.remote(stream, cancel)? {
+            let remote = Remote::lock(target, config, format, pipeline, stream, run_id, cancel)?;
+            return Ok(Box::new(remote));
+        }
         let mut target = config.target(stream)?;
         if fs::symlink_metadata(&target).is_ok_and(|m| m.is_symlink()) {
             // Replace what the link points at, not the link.
@@ -309,6 +488,7 @@ impl<F: Format> elver_sdk::Sink for Files<F> {
                 ending: format.ending(),
                 endings: F::ENDINGS,
                 compression: config.compression,
+                unique: String::new(),
             },
             format,
             number: Arc::default(),
@@ -362,11 +542,7 @@ impl<F: Format> Locked<F> {
                         other.name
                     )));
                 }
-                return Err(Error::config(format!(
-                    "{} holds stream {:?}; put {{stream}} in the path to give each its own file",
-                    self.target.display(),
-                    other.name
-                )));
+                return Err(holds(&self.target.display(), other));
             }
             self.state = Mutex::new(state);
         }
@@ -441,11 +617,7 @@ impl<F: Format> Locked<F> {
             match self.names.number_of(&name) {
                 Some(n) => highest = highest.max(n),
                 None if strict && !name.starts_with('.') => {
-                    return Err(Error::config(format!(
-                        "replacing {} would delete {name:?}, which this connector did not write; \
-                         move it away or load to another path",
-                        self.target.display()
-                    )))
+                    return Err(foreign(&self.target.display(), &name))
                 }
                 None => {}
             }
@@ -491,33 +663,20 @@ impl<F: Format> Locked<F> {
                 self.clear()?;
             }
             let pending = self.pending.lock().unwrap();
-            let before = pending.as_ref().and_then(|p| p.receipts.last()).map(|r| r.chunk + 1);
-            if before.unwrap_or(0) != chunk {
-                let why =
-                    format!("chunk {chunk} does not follow the last one; start the load again");
-                return Err(Error::fatal(why));
-            }
+            let last = pending.as_ref().and_then(|p| p.receipts.last());
+            follows(chunk, last.map(|r| r.chunk))?;
             if self.config.one_file {
                 first = chunk == 0;
                 rows = pending.iter().flat_map(|p| &p.receipts).any(|r| r.rows > 0);
                 let changed = pending.as_ref().is_some_and(|p| p.schema != load.schema);
                 if F::HEADER && changed {
-                    let why = "the columns changed during the load, and one file has one header; \
-                               start the load again";
-                    return Err(Error::new(ErrorClass::Schema, why));
+                    return Err(columns_changed());
                 }
             } else {
                 path = self.stage().join("new");
             }
         }
-        let part = Part {
-            fields: load.fields.clone(),
-            columns: load.columns.clone(),
-            compression: self.config.compression,
-            first,
-            rows_before: rows,
-            max_bytes: self.config.max_bytes,
-        };
+        let part = load.part(&self.config, first, rows);
         if !self.config.one_file {
             let used = self.state.lock().unwrap().sequence.max(self.highest(&path, false)?);
             let used = used.max(self.highest(&self.target, replaces)?);
@@ -525,8 +684,7 @@ impl<F: Format> Locked<F> {
             let tree = Chunk::Many(Arc::new(Tree::new(Plan {
                 format: self.format.clone(),
                 names: self.names.clone(),
-                root: path,
-                joins: (!replaces).then(|| self.target.clone()),
+                home: Home::Disk { root: path, joins: (!replaces).then(|| self.target.clone()) },
                 number: self.number.clone(),
                 part,
                 by: self.config.partition_by.clone(),
@@ -539,15 +697,8 @@ impl<F: Format> Locked<F> {
         // A format may look at what it wrote.
         let mut how = OpenOptions::new();
         how.create(true).truncate(true).read(true).write(true);
-        let file = how.open(&path).at(&path)?;
-        let body = file.try_clone().at(&path).and_then(|out| self.format.begin(out, part));
-        let stage = Chunk::One(Arc::new(Stage {
-            body: Arc::new(body.map_err(|e| e.context(path.display()))?),
-            path,
-            file,
-            rows: AtomicU64::new(0),
-            broken: AtomicBool::new(false),
-        }));
+        let file = Out::Disk(how.open(&path).at(&path)?);
+        let stage = Chunk::One(Stage::new(path.display().to_string(), file, &self.format, part)?);
         stages.insert(chunk, stage.clone());
         Ok(stage)
     }
@@ -562,7 +713,7 @@ impl<F: Format> Locked<F> {
         let stage = self.stage();
         next.staged = staged.strip_prefix(&stage).ok().map(PathBuf::from);
         next.stream = Some(self.stream.clone());
-        next.partition_by = self.partition_by();
+        next.partition_by = self.config.partitions();
         sync(parent(staged))?;
         sync(&stage)?;
         // The folders themselves may be new.
@@ -600,10 +751,6 @@ impl<F: Format> Locked<F> {
         ours.map(|k| &k.receipt).collect::<Vec<_>>().into_iter()
     }
 
-    fn partition_by(&self) -> Vec<String> {
-        self.config.partition_by.iter().map(By::name).collect()
-    }
-
     fn append(
         &self,
         load: &Load,
@@ -625,7 +772,7 @@ impl<F: Format> Locked<F> {
         let files = tree.complete()?;
         next.sequence = self.number.load(SeqCst);
         let folder = self.stage().join(format!("chunk-{chunk}"));
-        if let [file] = &files[..] {
+        if let [Staged { path: file, .. }] = &files[..] {
             let one = self.stage().join("one");
             if folder.join(file).exists() {
                 fs::rename(folder.join(file), &one).at(&one)?;
@@ -646,7 +793,7 @@ impl<F: Format> Locked<F> {
             sync_folders(&folder)?;
         }
         next.grown = folder.strip_prefix(self.stage()).ok().map(PathBuf::from);
-        self.publish(next, &folder.join(&files[0]), || self.take_place(&folder))
+        self.publish(next, &folder.join(&files[0].path), || self.take_place(&folder))
     }
 
     /// Puts a staged folder where the target is. A folder that was there is where the staged one
@@ -713,9 +860,16 @@ impl<F: Format> Locked<F> {
             return Ok(stage.join(file));
         }
         let path = stage.join("whole");
-        let mut whole = File::create(&path).at(&path)?;
-        let files: Vec<_> = files.iter().map(|f| stage.join(f)).collect();
-        self.format.join(&files, &mut whole).map_err(|e| e.context(path.display()))?;
+        let whole = File::create(&path).at(&path)?;
+        let part = |file: &PathBuf| {
+            let path = stage.join(file);
+            let file = File::open(&path).at(&path)?;
+            let size = file.metadata().at(&path)?.len();
+            Ok(Input { name: path.display().to_string(), file: file.into(), size })
+        };
+        let files = files.iter().map(part).collect::<Result<Vec<_>>>()?;
+        let out = Out::Disk(whole.try_clone().at(&path)?);
+        self.format.join(&files, out).map_err(|e| e.context(path.display()))?;
         flush(&whole).at(&path)?;
         Ok(path)
     }
@@ -826,13 +980,16 @@ impl<F: Format> Target for Locked<F> {
         let ([load], [lane]) = (streams, schemas) else {
             return Err(Error::fatal("one target, one load"));
         };
-        if load.mode == WriteMode::Append && self.config.one_file {
-            return Err(Error::config(format!(
-                "cannot append to {}: a single file can only be replaced, as adding to it is \
-                 visible before it is complete; set path to a folder, where each load adds a file",
-                self.target.display()
-            )));
-        }
+        let state = self.state.lock().unwrap().clone();
+        let target = self.target.display();
+        let next = Load::new(
+            &self.config,
+            &target,
+            state.schema.as_ref(),
+            &state.partition_by,
+            load,
+            lane,
+        )?;
         if load.mode == WriteMode::Replace && !self.config.one_file {
             self.highest(&self.target, true)?;
         }
@@ -840,79 +997,19 @@ impl<F: Format> Target for Locked<F> {
         if swaps && !self.config.one_file && self.target.exists() {
             self.check_swap()?;
         }
-        let schema = {
-            let state = self.state.lock().unwrap();
-            let moved = state.schema.is_some() && state.partition_by != self.partition_by();
-            if moved && load.mode == WriteMode::Append {
-                return Err(Error::config(format!(
-                    "{} was loaded with another partition_by, and its files would not fit \
-                     together; use write: replace, or another path",
-                    self.target.display()
-                )));
-            }
-            altered(state.schema.as_ref(), load)
-        };
-        let find = |name: &str| lane.fields().iter().position(|f| f.name() == name);
-        let mut fields = schema.fields.clone();
-        if load.changes {
-            // A deleted row has nothing but its key, whatever the source requires of its rows.
-            fields.iter_mut().for_each(|f| f.nullable |= !load.key.contains(&f.name));
-            fields.push(Field::new(DELETED, ColumnType::Bool, false));
-            fields.push(Field::new(SEQUENCE, ColumnType::Int64, false));
-        }
-        self.config.partition_by.iter().try_for_each(|by| by.check(&fields))?;
-        let whole = |f: &Field| {
-            self.config.partition_by.iter().any(|b| b.part == Of::Value && b.column == f.name)
-        };
-        if fields.iter().all(whole) {
-            return Err(Error::config("partition_by must leave a column for the files"));
-        }
-        if let Some(by) = self
-            .config
-            .partition_by
-            .iter()
-            .find(|b| b.part != Of::Value && fields.iter().any(|f| f.name == b.name()))
-        {
-            let why = format!("partition_by needs the name {:?}, which is a column", by.name());
-            return Err(Error::config(why));
-        }
-        let columns =
-            fields.iter().map(|f| Column { from: find(&f.name), ty: f.ty.clone() }).collect();
-        *self.load.lock().unwrap() = Some(Load {
-            mode: load.mode,
-            schema,
-            fields,
-            columns,
-            altered: !load.alter.is_empty(),
-        });
+        *self.load.lock().unwrap() = Some(next);
         Ok(())
     }
 
     fn writer(&self, slot: Slot, _: &Cancel) -> Result<Box<dyn StageWriter>> {
-        let stage = match self.chunk(slot.chunk)? {
-            Chunk::One(stage) => stage,
-            Chunk::Many(tree) => return Ok(Box::new(tree.writer())),
-        };
-        let lane = stage.body.lane().map_err(|e| e.context(stage.path.display()))?;
-        Ok(Box::new(Writer { stage, lane, rows: 0, finished: false }))
+        self.chunk(slot.chunk)?.writer()
     }
 
     fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
         let receipts = spec.receipts(&self.run_id);
         let receipt = receipts[0].clone();
         let chunk = self.chunk(spec.chunk)?;
-        let refuse = |why: String| Err(Error::fatal(format!("refusing to commit: {why}")));
-        let (rows, broken) = match &chunk {
-            Chunk::One(stage) => (&stage.rows, &stage.broken),
-            Chunk::Many(tree) => (&tree.rows, &tree.broken),
-        };
-        if broken.load(SeqCst) {
-            return refuse("a lane did not finish".into());
-        }
-        let rows = rows.load(SeqCst);
-        if rows != receipt.rows {
-            return refuse(format!("{} rows expected, {rows} staged", receipt.rows));
-        }
+        chunk.check(receipt.rows)?;
         let load = self.load.lock().unwrap();
         let load = load.as_ref().ok_or_else(|| Error::fatal("commit before prepare"))?;
         let (state, pending) = match &chunk {
@@ -920,20 +1017,13 @@ impl<F: Format> Target for Locked<F> {
                 (Some(self.append(load, tree, spec.chunk, receipt)?), None)
             }
             Chunk::Many(tree) => {
-                let files = tree.complete()?.into_iter().map(|f| Path::new("new").join(f));
+                let new = |file: Staged| Path::new("new").join(file.path);
+                let files = tree.complete()?.into_iter().map(new);
                 self.replace(load, files.collect(), receipt)?
             }
             Chunk::One(stage) => {
-                let end = stage.body.end(spec.last);
-                let end = end.map_err(|e| e.context(stage.path.display()))?;
-                flush(&stage.file).at(&stage.path)?;
-                if stage.file.metadata().at(&stage.path)?.len() != end {
-                    let why = "the staged file does not have the size that was written";
-                    return refuse(why.into());
-                }
-                let file = stage.path.strip_prefix(self.stage());
-                let file = file.map_err(|_| Error::fatal("lost staging"))?;
-                self.replace(load, vec![file.into()], receipt)?
+                stage.complete(spec.last)?;
+                self.replace(load, vec![format!("chunk-{}", spec.chunk).into()], receipt)?
             }
         };
         if let Some(state) = state {
@@ -965,13 +1055,13 @@ struct Writer<B: Body> {
 
 impl<B: Body> StageWriter for Writer<B> {
     fn write(&mut self, batch: RecordBatch) -> Result<()> {
-        self.lane.write(&batch).map_err(|e| e.context(self.stage.path.display()))?;
+        self.stage.failed(self.lane.write(&batch))?;
         self.rows += batch.num_rows() as u64;
         Ok(())
     }
 
     fn finish(mut self: Box<Self>) -> Result<u64> {
-        self.lane.finish().map_err(|e| e.context(self.stage.path.display()))?;
+        self.stage.failed(self.lane.finish())?;
         self.stage.rows.fetch_add(self.rows, SeqCst);
         self.finished = true;
         Ok(self.rows)

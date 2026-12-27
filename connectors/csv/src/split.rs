@@ -9,21 +9,26 @@
 //! On top of that, `input::rows` fails if a piece turns out to end inside a row.
 
 use crate::token::Dialect;
+use elver_files::handle::Handle;
 use elver_files::input::{read_full, At, MAX_ROW};
 use elver_sdk::{Cancel, Result};
 use memchr::memchr2_iter;
-use std::fs::File;
 use std::ops::Range;
+
+/// The same as [`MAX_ROW`] where bytes are fetched, as half of them for nothing would be a lot. A
+/// value longer than this without any quote may then be cut in the middle, which is an error.
+pub const FAR_ROW: u64 = 8 << 20;
 
 /// At most `pieces` ranges that together cover `range` exactly, each beginning where a row starts.
 /// `range` itself must begin at one.
 pub fn split(
-    file: &File,
+    file: &Handle,
     range: Range<u64>,
     dialect: Dialect,
     pieces: u64,
     cancel: &Cancel,
 ) -> Result<Vec<Range<u64>>> {
+    let max_row = if file.is_far() { FAR_ROW } else { MAX_ROW as u64 };
     let step = (range.end - range.start).div_ceil(pieces.max(1)).max(1);
     let mut cuts = vec![range.start];
     for i in 1..pieces {
@@ -35,7 +40,7 @@ pub fn split(
         if wanted <= previous {
             continue;
         }
-        let scan = Scan { file, dialect, cancel, end: range.end, max_row: MAX_ROW as u64 };
+        let scan = Scan { file, dialect, cancel, end: range.end, max_row };
         let cut = match scan.both(wanted)? {
             Found::Start(at) => at,
             Found::Undecided => scan.row_after(State::Outside, previous, true, wanted)?,
@@ -75,7 +80,7 @@ enum Found {
 }
 
 struct Scan<'a> {
-    file: &'a File,
+    file: &'a Handle,
     dialect: Dialect,
     cancel: &'a Cancel,
     end: u64,
@@ -196,7 +201,6 @@ mod tests {
     use elver_files::input::{Compression, Head, Part};
     use std::io::Write;
     use std::ops::ControlFlow::Continue;
-    use std::sync::Arc;
 
     const COMMA: Dialect = Dialect { delimiter: b',', quote: Some(b'"') };
 
@@ -210,14 +214,14 @@ mod tests {
         }
     }
 
-    fn file(content: &[u8]) -> Arc<File> {
+    fn file(content: &[u8]) -> Handle {
         let mut f = tempfile::tempfile().unwrap();
         f.write_all(content).unwrap();
-        Arc::new(f)
+        f.into()
     }
 
     /// Every row's fields and line, or the error.
-    fn parse(file: &Arc<File>, size: u64, r: Range<u64>, d: Dialect) -> Result<Vec<String>> {
+    fn parse(file: &Handle, size: u64, r: Range<u64>, d: Dialect) -> Result<Vec<String>> {
         let part =
             Part::new("t", file.clone(), Compression::None, r.clone(), size, Head::default());
         let mut out = vec![];

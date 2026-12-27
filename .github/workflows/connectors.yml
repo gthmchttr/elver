@@ -88,6 +88,9 @@ jobs:
           CONNECTOR: ${{ matrix.connector }}
           VERSION: ${{ matrix.version }}
         run: python3 tools/service.py start "$CONNECTOR" "$VERSION"
+      - name: Start the object store its tests need
+        if: matrix.store != ''
+        run: python3 tools/cloud_service.py start ${{ matrix.store }}
       - name: Format
         run: cd "$CONNECTOR_DIR" && cargo fmt --check
       - name: Clippy

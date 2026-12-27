@@ -1,12 +1,10 @@
 //! Reads a file, or a byte range of it, whatever it is compressed with.
 
+use crate::handle::Handle;
 use elver_sdk::{Error, ErrorClass, Result};
 use std::cell::OnceCell;
-use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
-use std::sync::Arc;
 
 /// Fits the second level cache of most processors.
 pub const BUFFER: usize = 512 << 10;
@@ -22,7 +20,7 @@ pub enum Compression {
 
 impl Compression {
     /// By content, because names lie and no text starts like this.
-    pub fn of(file: &File) -> Result<Self> {
+    pub fn of(file: &Handle) -> Result<Self> {
         let mut magic = [0; 4];
         let n = read_full(&mut At { file, at: 0, end: 4 }, &mut magic)?;
         Ok(match &magic[..n] {
@@ -48,7 +46,7 @@ pub struct At<F> {
     pub end: u64,
 }
 
-impl<F: std::borrow::Borrow<File>> Read for At<F> {
+impl<F: std::borrow::Borrow<Handle>> Read for At<F> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let left = usize::try_from(self.end - self.at).unwrap_or(usize::MAX);
         let want = buf.len().min(left);
@@ -72,11 +70,11 @@ pub fn read_full(from: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize>
 }
 
 /// What to read. For compressed files the range must be the whole content from `start` on, and
-/// counts decompressed bytes.
+/// counts decompressed bytes. If nobody knows how much there is, it has no end.
 pub struct Part {
     /// For messages.
     pub name: String,
-    pub file: Arc<File>,
+    pub file: Handle,
     pub compression: Compression,
     pub range: Range<u64>,
     pub size: u64,
@@ -94,7 +92,7 @@ pub struct Head {
 impl Part {
     pub fn new(
         name: &str,
-        file: Arc<File>,
+        file: Handle,
         compression: Compression,
         range: Range<u64>,
         size: u64,
@@ -113,7 +111,7 @@ impl Part {
         if let Some(before) = self.lines_before.get() {
             return Ok(before + within + 1);
         }
-        let mut input = At { file: &*self.file, at: 0, end: self.range.start };
+        let mut input = self.file.reader(0..self.range.start);
         let (mut buf, mut before) = (vec![0; BUFFER], 0);
         loop {
             let n = read_full(&mut input, &mut buf)?;
@@ -142,11 +140,12 @@ impl Part {
 
     pub fn open(&self) -> Result<Box<dyn Read>> {
         let Range { start, end } = self.range;
-        let whole = At { file: self.file.clone(), at: 0, end: u64::MAX };
+        let whole = self.file.reader(match self.compression {
+            Compression::None => start..end,
+            _ => 0..u64::MAX,
+        });
         let mut out: Box<dyn Read> = match self.compression {
-            Compression::None => {
-                return Ok(Box::new(At { file: self.file.clone(), at: start, end }))
-            }
+            Compression::None => return Ok(whole),
             // Both formats may consist of several pieces, one after the other.
             Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(whole)),
             Compression::Zstd => Box::new(zstd::Decoder::new(whole)?),
@@ -170,7 +169,9 @@ impl Part {
     /// Call at the end of the input, with the bytes that were read.
     pub fn complete(&self, read: u64) -> Result<()> {
         let short = read != self.range.end.saturating_sub(self.range.start);
-        if self.compression == Compression::None && short {
+        // Without an end, only the server knew how much there is.
+        let known = self.compression == Compression::None && self.range.end < u64::MAX;
+        if known && short {
             return Err(Error::new(ErrorClass::Transient, "became shorter while it was read"));
         }
         Ok(())

@@ -7,7 +7,7 @@ description = "Reads and writes CSV files, plain or compressed, alone or in fold
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-rust-version = "1.89"
+rust-version = "1.95"
 publish = false
 
 [lints.rust]
@@ -31,5 +31,6 @@ chrono = "0.4.46"
 csv = "1.4.0"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 elver-testkit = { path = "../../core/testkit" }
+elver-testkit-cloud = { path = "../../core/testkit-cloud" }
 tempfile = "3.27.0"
 zstd = "0.14.6"

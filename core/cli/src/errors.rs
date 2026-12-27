@@ -45,6 +45,9 @@ pub fn errors(
     let (table, one) = table(pipeline, stream, &names)?;
     // The connector is told which one to look for.
     let pipeline = &Pipeline { streams: vec![one], ..pipeline.clone() };
+    if let Some(storage) = pipeline.storage_for(saved.capabilities()) {
+        saved.call(storage).map_err(fail)?;
+    }
     saved.call(pipeline.configure(Role::Saved, &names)).map_err(fail)?;
     let mut why = None;
     let found = match saved.call(Request::Discover) {

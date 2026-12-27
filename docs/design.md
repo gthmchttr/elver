@@ -3,7 +3,7 @@
 ## Goal
 Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Postgres, SQLite and DuckDB each have a connector that is both source and sink.
 
-**Out of scope for v1:** scheduling, DAGs, a UI, transforms, object storage, Windows.
+**Out of scope for v1:** scheduling, DAGs, a UI, transforms, Windows.
 
 ## Who it is for
 People **use** Elver; connectors will mostly be **built by AI**. So:
@@ -101,6 +101,22 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **SQLite and DuckDB** keep no change log, so resuming is a declared limit there; use a cursor.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.
 
+## Cloud storage (beta)
+`core/cloud` has S3, Google Cloud Storage, Azure and web addresses, on `object_store`. The connectors for CSV, JSON and Parquet use it through `core/files`. A connector that declares `storage` gets the `storage` section of the pipeline file before its own settings, and its secrets never leave the SDK in a message.
+
+- **One conditional write decides.** Object stores cannot rename. A load uploads its files completely but does not finish them, so nobody sees them. One write of a small state object, at `.elver/<name>/state` next to the target, only if nobody else has changed it, commits the load with its receipt. Then the uploads are finished. Whoever finds a committed load whose uploads are not finished, finishes them first.
+- **A load of several files is not visible in one step.** A program that lists the folder sees them appear one after another, usually within seconds, or after a crash when the next load runs. Nothing is lost or loaded twice.
+- **The lock is a lease** in the same object, renewed while the load runs. Whoever takes over watches it with its own clock, so clocks need not agree. A holder that lost it cannot commit any more, since its condition fails.
+- **One file for one other keeps the old name,** so replacing it is one step for everybody.
+- **Readers can ask too.** When Elver reads a folder that a load is just finishing, the state object says which files count, so it sees all of that load or nothing.
+- **Files on disk do not go through any of this.** They are opened, read and renamed as before, and a listing of a bucket becomes a tree in memory, so that patterns and folders mean the same in both.
+- **Uploads can expire,** as stores delete unfinished ones after some days. If that happens to a load that was committed, its receipt is taken back and it runs again.
+- **Conditions are only trusted on plain writes.** Some stores silently ignore them when an upload is finished or an object is deleted, so nothing depends on them there. Before the first load, a store that ignores them on plain writes as well is refused.
+- **No threads for local files.** Two threads for the network start with the first request.
+- **`ring` encrypts,** which makes a connector 2.1 MB smaller than `aws-lc-rs` does.
+
+**Tested** on RustFS, MinIO, Azurite, Cloudflare's local R2 and Google's test bench (which lacks some requests, so the tests translate them), also with breaking connections, crashes and competing loads. The file connectors run the whole conformance suite there. Not yet in a real cloud, therefore beta.
+
 ## Beyond plain tables
 - **Change data capture.** A change lane has two extra columns: `_elver_deleted` and `_elver_seq`. The sequence orders changes across lanes, so reading stays parallel. Merge applies changes; append keeps them as a history.
 - **Positions.** `Resume` continues from an opaque value only the source understands: a log offset, page token or list of files already loaded. It is stored with the data it follows. The SDK withholds it until every planned partition was read.
@@ -115,14 +131,14 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 **Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), endless streaming (use repeated bounded reads), and nested types other than JSON text.
 
 ## Versions
-Elver (`core/cli`) and each connector have their own. The crates of `core` stay at 0.1.0, because their version is in the lock file of every connector. A connector works with an Elver that speaks the same protocol, whatever their versions are; before protocol 1.0 that means exactly the same. Any change that an older side would misunderstand must raise `PROTOCOL`.
+Elver (`core/cli`) and each connector have their own. The crates of `core` stay at 0.1.0, and `core/cloud` at 0.0.1 as long as it is beta, because their version is in the lock file of every connector. A connector works with an Elver that speaks the same protocol, whatever their versions are; before protocol 1.0 that means exactly the same. Any change that an older side would misunderstand must raise `PROTOCOL`.
 
 Before 1.0 nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides every change of version.
 
 ## State of the work
 | Exists | Next |
 |---|---|
-| Protocol, SDK with a shared SQL sink, conformance suite, runner, `elver` command, connectors for CSV, JSON, Parquet, Postgres (with change capture), SQLite and DuckDB, release workflow | First release |
+| Protocol, SDK with a shared SQL sink, cloud storage in the file connectors (beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, Parquet, Postgres (with change capture), SQLite and DuckDB, release workflow | First release; cloud storage tested in real clouds |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.1M CSV → SQLite on a 4-core machine; process overhead under 5%.
 

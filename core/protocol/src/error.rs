@@ -56,7 +56,11 @@ impl Error {
 }
 
 impl From<std::io::Error> for Error {
+    /// One of ours that went through a library comes out as it was.
     fn from(e: std::io::Error) -> Self {
-        Self::fatal(e.to_string())
+        match e.downcast() {
+            Ok(ours) => ours,
+            Err(e) => Self::fatal(e.to_string()),
+        }
     }
 }

@@ -81,6 +81,17 @@ class Index(unittest.TestCase):
         )
         self.assertEqual(service.matrix([], self.root), [])
 
+    def test_connectors_that_know_object_stores_get_one(self):
+        names = ["csv", "postgres"]
+        self.assertEqual(service.stores(names, self.root), [])
+        self.index(POSTGRES.replace('"connectors/csv"', '"connectors/csv"\nstores = true'))
+        self.assertEqual(check_index.problems(self.root), [])
+        self.assertEqual(service.matrix(names, self.root)[0], {"connector": "csv", "version": "", "store": "rustfs"})
+        self.assertEqual(service.stores(names, self.root),
+                         [{"connector": "csv", "store": s} for s in ("rustfs", "minio", "azurite")])
+        self.index(POSTGRES.replace('"connectors/csv"', '"connectors/csv"\nstores = 1'))
+        self.assertIn("stores must be true", check_index.problems(self.root)[0])
+
     def start(self, docker, version="19", attempts=3):
         """Runs `start` with a docker that is a shell script. Returns its calls and $GITHUB_ENV."""
         root = pathlib.Path(self.root)

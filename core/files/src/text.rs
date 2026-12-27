@@ -1,15 +1,15 @@
 //! Writing formats that are text, or can at least be cut anywhere between two rows: lanes write
 //! blocks of rows in any order.
 
+use crate::handle::Handle;
+use crate::out::Out;
 use crate::settings::Compress;
-use crate::sink::{self, Part};
+use crate::sink::{self, Input, Part};
 use crate::tree::STEPS;
 use crate::write::{compress, Target as Column};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::{Error, Result};
-use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// The largest block. Smaller ones compress worse.
@@ -58,7 +58,7 @@ pub struct Body<F> {
     format: F,
     names: Vec<String>,
     columns: Vec<Column>,
-    file: File,
+    file: Out,
     end: Mutex<End>,
     compression: Compress,
     /// What stands between two blocks, compressed.
@@ -85,7 +85,7 @@ impl<F: Format> sink::Format for Text<F> {
         self.0.ending()
     }
 
-    fn begin(&self, out: File, part: Part) -> Result<Body<F>> {
+    fn begin(&self, out: Out, part: Part) -> Result<Body<F>> {
         let between = match self.0.between() {
             b"" => vec![], // which a compressed file would still give a size
             some => compress(part.compression, some)?,
@@ -108,11 +108,14 @@ impl<F: Format> sink::Format for Text<F> {
         Ok(body)
     }
 
-    fn join(&self, parts: &[PathBuf], whole: &mut File) -> Result<()> {
-        for part in parts {
-            let from = File::open(part);
-            from.and_then(|mut from| std::io::copy(&mut from, whole))
-                .map_err(|e| Error::from(e).context(part.display()))?;
+    fn join(&self, parts: &[Input], mut whole: Out) -> Result<()> {
+        for Input { name, file, size } in parts {
+            let copied = match (file, &mut whole) {
+                // The system does this by itself.
+                (Handle::Disk(from), Out::Disk(whole)) => std::io::copy(&mut &**from, whole),
+                (_, whole) => std::io::copy(&mut file.reader(0..*size), whole),
+            };
+            copied.map_err(|e| Error::from(e).context(name))?;
         }
         Ok(())
     }
@@ -125,24 +128,30 @@ impl<F: Format> Body<F> {
         if text.is_empty() {
             return Ok(());
         }
-        let packed;
-        let bytes = match self.compression {
-            Compress::None => text,
-            how => {
-                packed = compress(how, text)?;
-                &packed
-            }
-        };
-        let (at, between) = {
+        match self.compression {
+            Compress::None => self.put(text, rows),
+            how => self.put(&compress(how, text)?, rows),
+        }
+    }
+
+    fn put(&self, bytes: &[u8], rows: bool) -> Result<()> {
+        let (at, between, file) = {
             let mut end = self.end.lock().unwrap();
             let between: &[u8] = if rows && end.rows { &self.between } else { b"" };
             let at = end.at;
             end.at += (between.len() + bytes.len()) as u64;
             end.rows |= rows;
-            (at, between)
+            match &self.file {
+                Out::Disk(file) => (at, between, file),
+                Out::Store(upload) => {
+                    // While nobody else can get a place.
+                    upload.write(between)?;
+                    return upload.write(bytes);
+                }
+            }
         };
-        self.file.write_all_at(between, at)?;
-        self.file.write_all_at(bytes, at + between.len() as u64)?;
+        file.write_all_at(between, at)?;
+        file.write_all_at(bytes, at + between.len() as u64)?;
         Ok(())
     }
 }
@@ -157,8 +166,12 @@ impl<F: Format> sink::Body for Body<F> {
     fn end(&self, complete: bool) -> Result<u64> {
         if complete && !std::mem::replace(&mut self.end.lock().unwrap().complete, true) {
             self.append(self.format.end(), false)?;
+            if self.size() == 0 && self.compression != Compress::None {
+                // Nothing at all is not a compressed file.
+                self.put(&compress(self.compression, b"")?, false)?;
+            }
         }
-        Ok(self.end.lock().unwrap().at)
+        Ok(self.size())
     }
 
     fn size(&self) -> u64 {

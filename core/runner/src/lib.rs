@@ -277,7 +277,7 @@ impl Runner {
     ) -> Result<(Plan, Pair), Vec<Failure>> {
         let patience = Patience::UntilCancelled(cancel.clone());
         let ready = |connector: Connector, role, names: &Names| {
-            connector.call(pipeline.configure(role, names), &patience)?;
+            connector.configure(role, pipeline, names, &patience)?;
             connector.call(Request::Check, &patience)?;
             Ok(connector)
         };
@@ -306,6 +306,7 @@ impl Runner {
                 return Err([a, b].map(|e| Failure::early(None, e)).into());
             }
         };
+        pipeline.storage_is_used([pair.source.info(), pair.sink.info()]).map_err(whole)?;
         let found = match pair.source.call(Request::Discover, &patience).map_err(whole)? {
             Response::Streams { streams } => streams,
             other => return pair.source.unexpected(&other).map_err(whole),

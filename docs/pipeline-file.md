@@ -175,6 +175,114 @@ A pipeline finds its place by its name. If you rename the file or change `name`,
 that the target was last loaded under the old name; keep `name: <old name>` to continue where it
 stopped. A pipeline that appends refuses to load until you do.
 
+## `storage`: files in a cloud or on the web (beta)
+The connectors `csv`, `json` and `parquet` read and write these addresses in `path`, and nothing else
+in the pipeline changes:
+```yaml
+from: { csv: { path: "s3://acme-lake/raw/orders/*.csv.gz" } }
+to:   { parquet: { path: gs://acme-warehouse/orders } }
+```
+**Beta** means that it has only been tested on servers that act like the clouds, not in the clouds
+themselves. `elver plan` says so too.
+
+| Store | Address |
+|---|---|
+| S3, and servers that speak like it | `s3://bucket/folder` |
+| Google Cloud Storage | `gs://bucket/folder` |
+| Azure | `az://container/folder`, or `abfss://container@account.dfs.core.windows.net/folder` |
+| Web, only to read | `https://example.com/data.csv` |
+
+Credentials are found where the tools of each cloud keep them, so often there is nothing to set.
+What there is goes into `storage`, by address. The longest one that fits a path counts, and it is used
+alone, not mixed with shorter ones:
+```yaml
+storage:
+  s3://acme-lake:
+    region: eu-central-1
+  s3://partner/exports:       # one folder with keys of its own
+    access_key_id: ${PARTNER_ID}
+    secret_access_key: ${PARTNER_KEY}
+  gs://acme-raw:
+    credentials: /etc/keys/elver.json
+  az://sales:
+    account: acmesales
+    account_key: ${AZURE_KEY}
+```
+
+| Store | Settings |
+|---|---|
+| S3 | `region`, `endpoint`, `access_key_id`, `secret_access_key`, `session_token`, `profile`, `role` |
+| Google | `credentials` (path of a file), `endpoint` |
+| Azure | `account`, `account_key`, `sas_token`, `tenant_id`, `client_id`, `client_secret`, `endpoint` |
+| Web | `headers`, `query`, `allow_http` |
+
+**Credentials** come from the first of these that has any: `storage`, the environment variables that
+the tools of the cloud use, and the identity of the machine or container. The profiles of AWS need its
+command line tool. Never put keys into a path: Elver refuses such addresses.
+
+**RustFS** and **MinIO** need the address of the server and its keys. The connection is only
+unencrypted if the address says `http://`:
+```yaml
+storage:
+  s3://lake:                          # RustFS
+    endpoint: http://rustfs.internal:9000
+    access_key_id: ${RUSTFS_ACCESS_KEY}
+    secret_access_key: ${RUSTFS_SECRET_KEY}
+  s3://archive:                       # MinIO
+    endpoint: https://minio.internal:9000
+    access_key_id: ${MINIO_USER}
+    secret_access_key: ${MINIO_PASSWORD}
+```
+Buckets are addressed as `http://rustfs.internal:9000/lake`, so no names have to be set up for them.
+If the server was given a region, set `region` too.
+
+**Cloudflare R2** is the same, with `endpoint: https://<account>.r2.cloudflarestorage.com` and
+`region: auto`.
+
+**A web address** is one file, without patterns. A login goes into `storage`, and is only sent to that
+server, also if it passes the request on to another:
+```yaml
+storage:
+  https://example.com/exports:
+    headers: { Authorization: "Bearer ${TOKEN}" }
+```
+- `http://` addresses need `allow_http: true`, as anybody on the way can read and change the data.
+- If the server cannot send parts of a file, it is read in one lane from front to back.
+- If the server says neither the version nor the time of a file, Elver may not notice that it changed
+  while it was read. It compares the size, if the server says it, and the first megabyte, no more.
+- The stream has the name of the file: `https://example.com/data.csv` is `data`. If the address does
+  not end in a file name, set `stream`.
+- Parquet needs parts of a file, so without them it can have up to 32 MB.
+
+**A Google Sheet** can be loaded if it is published: in the sheet, choose File, Share, Publish to web,
+one sheet, and CSV. Anybody who has that address can read the sheet.
+```yaml
+from:
+  csv:
+    path: "https://docs.google.com/spreadsheets/d/e/<id>/pub?gid=0&single=true&output=csv"
+    stream: budget
+```
+
+### What is different from files on this machine
+- **Several files are not one step.** A load is complete or not there for Elver, whatever happens. But
+  other programs that list the folder see its files appear one after another, usually within seconds.
+  With `write: replace` they see old and new files together for that time, and rows twice. After a
+  crash it lasts until the next run, which finishes it first. One file for one other is a single step.
+- **File names** end in eight more characters, like `orders-000001-5f3a9c21.csv`.
+- **What a load needs to know** is in `.elver` beside the target, as on disk. Do not delete it.
+- **Two runs cannot load the same target.** A run that was killed on another machine keeps the target
+  until its lock runs out, about a minute.
+- **A file that changes** while it is read fails the load. A file on disk that was replaced can still
+  be read, but one in a bucket is gone.
+- **Uploads that a killed run left behind** are not visible, but cost as much as the data. The next run
+  removes them. Also set a rule in the bucket that deletes unfinished uploads after 7 days.
+- **A single file loaded in several chunks** is put together at the end, which moves its data through
+  this machine twice.
+- **A row of a CSV file of more than 8 MB** can make a plain file fail that is read in several parts. The
+  message says to set `parallelism: 1`.
+
+`storage` without a connector that uses it is an error.
+
 ## Variables
 `${PG_URL}` is replaced by the environment variable, and `${PG_HOST:-localhost}` falls back to
 `localhost` if it is unset or empty. Write `$$` for a `$`. A variable that is not set, with no
