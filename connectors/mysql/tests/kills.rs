@@ -17,6 +17,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use support::*;
 use WriteMode::{Append, Merge, Replace};
@@ -92,13 +93,67 @@ struct Worker<'a> {
     path: &'a Path,
     random: Random,
     hits: &'a Hits,
-    kill_connector: bool,
+    /// `None` if the connector is killed.
+    server: Option<&'a Server>,
+    bit: u64,
     database: String,
+    databases: u32,
     /// What each target must hold.
     model: Vec<Rows>,
     /// How long the last loads and commits took.
     times: [Duration; 2],
 }
+
+/// Where all paths meet before the server is killed.
+#[derive(Default)]
+struct Server {
+    /// A bit for each path that waits.
+    waiting: AtomicU64,
+    rounds: AtomicU32,
+    /// When the next kill is due.
+    due: Mutex<Option<Instant>>,
+    stop: AtomicBool,
+}
+
+impl Server {
+    /// Starts a load so that the kill hits it somewhere, if it takes that long.
+    fn wait(&self, bit: u64, before: Duration) {
+        let round = self.rounds.load(SeqCst);
+        self.waiting.fetch_or(bit, SeqCst);
+        while self.rounds.load(SeqCst) == round {
+            if self.stop.load(SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let due = self.due.lock().unwrap().expect("it was just set");
+        std::thread::sleep(due.saturating_duration_since(Instant::now()).saturating_sub(before));
+    }
+
+    fn kill(&self, container: &str, rounds: u32, all: u64, failed: impl Fn() -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        for _ in 0..rounds {
+            while self.waiting.load(SeqCst) != all && !failed() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if failed() || Instant::now() > deadline {
+                break;
+            }
+            self.waiting.store(0, SeqCst);
+            let due = Instant::now() + Duration::from_secs(1);
+            *self.due.lock().unwrap() = Some(due);
+            self.rounds.fetch_add(1, SeqCst);
+            // Docker takes a while.
+            std::thread::sleep(due - Instant::now() - Duration::from_millis(70));
+            docker(&["kill", container]);
+            docker(&["start", container]);
+        }
+        self.stop.store(true, SeqCst);
+    }
+}
+
+/// Short enough for a limit of ten minutes.
+const LIMIT: Duration = Duration::from_secs(500);
 
 /// `None` as long as the server cannot be reached.
 fn client() -> Option<Conn> {
@@ -115,13 +170,13 @@ fn client() -> Option<Conn> {
     Conn::new(options).ok()
 }
 
-/// Runs statements that may be repeated until all of them worked at once.
-fn insist(statements: &[String]) {
+/// Runs statements until all of them worked at once.
+fn insist(mut statements: impl FnMut() -> Vec<String>) {
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut last = String::new();
     while Instant::now() < deadline {
         if let Some(mut client) = client() {
-            match statements.iter().try_for_each(|s| client.query_drop(s)) {
+            match statements().iter().try_for_each(|s| client.query_drop(s)) {
                 Ok(()) => return,
                 Err(e) => last = e.to_string(),
             }
@@ -146,36 +201,46 @@ impl Worker<'_> {
     }
 
     fn reset(&mut self) {
-        let db = &self.database;
-        let mut all =
-            vec![format!("DROP DATABASE IF EXISTS {db}"), format!("CREATE DATABASE {db}")];
+        let old = std::mem::take(&mut self.database);
+        let targets = self.path.targets.iter().enumerate();
+        let targets: Vec<_> = targets.filter(|(_, b)| **b != Before::New).collect();
         self.model = vec![Rows::new(); self.path.targets.len()];
-        for (i, before) in self.path.targets.iter().enumerate() {
-            if *before == Before::New {
-                continue;
-            }
-            let key = if self.path.mode == Merge { "PRIMARY KEY" } else { "" };
-            all.push(format!("CREATE TABLE {db}.t{i} (id bigint {key}, v longtext)"));
-            all.push(format!("INSERT INTO {db}.t{i} VALUES (-1, 'old'), (3, 'old')"));
-            self.model[i] = [(-1, "old".into()), (3, "old".into())].into();
-            if *before == Before::Fixed {
-                all.push(format!(
-                    "CREATE TRIGGER {db}.g{i} BEFORE INSERT ON {db}.t{i} FOR EACH ROW SET new.v = new.v"
-                ));
-            }
+        for (i, _) in &targets {
+            self.model[*i] = [(-1, "old".into()), (3, "old".into())].into();
         }
-        insist(&all);
+        let key = if self.path.mode == Merge { "PRIMARY KEY" } else { "" };
+        insist(|| {
+            // MySQL does not take the name of one that was half made when it was killed.
+            self.databases += 1;
+            let db = format!("elver_kills_{}_{}_{}", std::process::id(), self.bit, self.databases);
+            let mut all = vec![format!("CREATE DATABASE {db}")];
+            for (i, before) in &targets {
+                all.push(format!("CREATE TABLE {db}.t{i} (id bigint {key}, v longtext)"));
+                all.push(format!("INSERT INTO {db}.t{i} VALUES (-1, 'old'), (3, 'old')"));
+                if **before == Before::Fixed {
+                    all.push(format!(
+                        "CREATE TRIGGER {db}.g{i} BEFORE INSERT ON {db}.t{i} \
+                         FOR EACH ROW SET new.v = new.v"
+                    ));
+                }
+            }
+            self.database = db;
+            all
+        });
+        drop_database(&old);
     }
 
     /// The rows of one load: for each chunk and target.
     fn rows(&mut self, run: u32) -> Vec<Vec<Rows>> {
         let mode = self.path.mode;
         let mut next = i64::from(run) * 100_000 + 10;
+        // The server is not killed as precisely, so that takes larger loads.
+        let (least, most) = if self.server.is_some() { (10_000, 15_000) } else { (1, 1500) };
         let mut one = |random: &mut Random| {
-            let rows = 1 + random.below(1500);
+            let rows = least + random.below(most - least);
             let row = |random: &mut Random| {
                 next += 1;
-                let id = if mode == Merge { random.below(3000) as i64 } else { next };
+                let id = if mode == Merge { random.below(2 * most) as i64 } else { next };
                 (id, format!("run {run}, {id}: {}", "x".repeat(random.below(200) as usize)))
             };
             let mut row = row;
@@ -246,7 +311,7 @@ impl Worker<'_> {
         // The chunks that were there when a commit was hit.
         let mut hit_in_commit = None;
         // One hit per load.
-        let mut kill = self.kill_connector;
+        let mut kill = true;
         loop {
             assert!(Instant::now() < deadline, "{}: does not get done", self.path.name);
             let bulk = if self.random.below(4) == 0 { "insert" } else { "auto" };
@@ -289,10 +354,14 @@ impl Worker<'_> {
             let late = self.random.below(2) == 0;
             let most = self.times[usize::from(late)].as_micros() as u64 * 11 / 10 + 100;
             let delay = Duration::from_micros(self.random.below(most));
+            if let Some(server) = self.server.filter(|_| kill) {
+                let before = if late { self.times[0].saturating_sub(delay) } else { delay };
+                server.wait(self.bit, before);
+            }
             let start = Instant::now();
             let ended = AtomicBool::new(false);
             let result = std::thread::scope(|scope| {
-                if kill {
+                if kill && self.server.is_none() {
                     scope.spawn(|| {
                         while late && !committing.load(SeqCst) && !ended.load(SeqCst) {
                             std::thread::sleep(Duration::from_micros(20));
@@ -313,7 +382,10 @@ impl Worker<'_> {
                 result
             });
             match result {
-                Ok(took) => self.times = [start.elapsed(), took],
+                Ok(took) => {
+                    self.times = [start.elapsed(), took];
+                    kill = false;
+                }
                 Err(e) => {
                     assert!(explained(&e), "{what}: {e}");
                     kill = false;
@@ -409,6 +481,13 @@ impl Worker<'_> {
     }
 }
 
+/// As far as that works.
+fn drop_database(name: &str) {
+    if let Some(mut client) = client().filter(|_| !name.is_empty()) {
+        let _ = client.query_drop(format!("DROP DATABASE IF EXISTS {name}"));
+    }
+}
+
 fn docker(arguments: &[&str]) {
     let done = Command::new("docker").args(arguments).output().unwrap();
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
@@ -421,59 +500,45 @@ fn every_path_survives_kills() {
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     let seed = started.as_nanos() as u64 | 1;
     println!("seed {seed}");
-    // Short enough for a limit of ten minutes.
-    let deadline = Instant::now() + Duration::from_secs(520);
+    let deadline = Instant::now() + LIMIT;
     let hits: Vec<_> = PATHS.iter().map(|_| Hits::default()).collect();
-    let (stop, passed) = (AtomicBool::new(false), AtomicU64::new(0));
+    let server = Server::default();
     let hit = |h: &Hits| h.loading.load(SeqCst) + h.committing.load(SeqCst);
     std::thread::scope(|scope| {
         let mut workers = vec![];
         for (i, (path, hits)) in PATHS.iter().zip(&hits).enumerate() {
-            let (stop, passed, container) = (&stop, &passed, &container);
+            let server = container.as_ref().map(|_| &server);
             workers.push(scope.spawn(move || {
                 let mut worker = Worker {
                     path,
                     random: Random(seed.wrapping_mul(2 * i as u64 + 1) | 1),
                     hits,
-                    kill_connector: container.is_none(),
-                    database: format!("elver_kills_{}_{i}", std::process::id()),
+                    server,
+                    bit: 1 << i,
+                    database: String::new(),
+                    databases: 0,
                     model: vec![],
                     times: [Duration::from_millis(100); 2],
                 };
                 let mut run = 0;
-                while !stop.load(SeqCst)
-                    && Instant::now() < deadline
-                    && (container.is_some() || hit(hits) < rounds)
-                {
+                while match server {
+                    Some(server) => !server.stop.load(SeqCst),
+                    None => hit(hits) < rounds && Instant::now() < deadline,
+                } {
                     // So that comparing stays quick.
                     if run % 8 == 0 {
                         worker.reset();
                     }
                     worker.run(run);
-                    passed.fetch_or(1 << i, SeqCst);
                     run += 1;
                 }
                 worker.finish();
-                insist(&[format!("DROP DATABASE IF EXISTS {}", worker.database)]);
+                drop_database(&worker.database);
             }));
         }
         if let Some(container) = &container {
-            let mut random = Random(seed);
             let all = (1 << PATHS.len()) - 1;
-            for _ in 0..rounds {
-                // All paths are under way again.
-                passed.store(0, SeqCst);
-                while passed.load(SeqCst) != all && !workers.iter().any(|w| w.is_finished()) {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                if Instant::now() > deadline || workers.iter().any(|w| w.is_finished()) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(random.below(700)));
-                docker(&["kill", container]);
-                docker(&["start", container]);
-            }
-            stop.store(true, SeqCst);
+            server.kill(container, rounds, all, || workers.iter().any(|w| w.is_finished()));
         }
     });
     for (path, h) in PATHS.iter().zip(&hits) {
@@ -485,6 +550,6 @@ fn every_path_survives_kills() {
             path.name,
             hit(h),
         );
-        assert!(hit(h) > 0 || rounds < 5, "{} was never hit", path.name);
+        assert!(hit(h) > rounds / 4, "{} was never hit", path.name);
     }
 }
