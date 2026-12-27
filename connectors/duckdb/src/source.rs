@@ -105,6 +105,7 @@ impl Source for DuckDbSource {
                 est_bytes: None,
                 filter,
                 resume: Default::default(),
+                loses: None,
             });
         }
         Ok(found)

@@ -236,6 +236,7 @@ impl Source for Dir {
                     refused: self.fault("forgets").then(|| "it remembers no changes".into()),
                     note: None,
                 },
+                loses: None,
             })
         };
         tables.into_iter().map(info).collect()

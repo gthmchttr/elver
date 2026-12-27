@@ -432,6 +432,9 @@ impl Planner<'_> {
                 orderable(field)?;
             }
         }
+        if let Some(why) = &info.loses {
+            choices.push(choice("values", "cut", why));
+        }
 
         let (write, why) = self.write(s, &read, &key)?;
         choices.push(choice("write", describe_write(write), &why));
@@ -830,6 +833,7 @@ mod tests {
             est_bytes: Some(1),
             filter: None,
             resume: Default::default(),
+            loses: None,
         }
     }
     fn go(
@@ -1070,6 +1074,15 @@ mod tests {
         assert!(plan.units[0].streams.iter().all(|s| s.read == Read::Resume));
         p.streams[1].read = Some(Read::Full);
         assert!(go(&p, &[], &[], &found).unwrap_err()[0].what.contains("mix"));
+    }
+
+    #[test]
+    fn what_values_lose_is_said_before_the_load() {
+        let mut info = table(id(None, "t"), &["id"]);
+        info.loses = Some("a digit".into());
+        let plan = go(&pipeline(vec![wanted(id(None, "t"))]), &[], &[], &[info]).unwrap();
+        let choices = &plan.units[0].streams[0].choices;
+        assert!(choices.iter().any(|c| c.what == "values" && c.why == "a digit"));
     }
 
     #[test]

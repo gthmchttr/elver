@@ -236,6 +236,7 @@ impl Source for Config {
             est_bytes: None,
             filter: None,
             resume: Default::default(),
+            loses: None,
         };
         Ok(log.tables.into_iter().map(info).collect())
     }

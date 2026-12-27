@@ -186,6 +186,7 @@ pub fn discover<F: Looked, R>(
             est_bytes,
             filter: None,
             resume: Default::default(),
+            loses: None,
         });
     }
     if out.is_empty() {

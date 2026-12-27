@@ -152,6 +152,7 @@ impl Source for MySqlSource {
                 est_bytes: stream.relation.bytes,
                 filter: filter.map(|f| Filter { no_resume, ..f }),
                 resume,
+                loses: None,
             });
         }
         Ok(found)

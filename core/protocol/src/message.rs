@@ -298,6 +298,9 @@ pub struct StreamInfo {
     pub filter: Option<Filter>,
     #[serde(default, skip_serializing_if = "Resume::says_nothing")]
     pub resume: Resume,
+    /// What its values lose when they are read, such as digits that no type of Elver has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loses: Option<String>,
 }
 
 /// What a source knows about [`ReadMode::Resume`] for a stream before it is read.

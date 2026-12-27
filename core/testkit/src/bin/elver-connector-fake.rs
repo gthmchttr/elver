@@ -104,6 +104,7 @@ impl Source for SourceConfig {
             est_bytes: None,
             filter: None,
             resume: Default::default(),
+            loses: None,
         }])
     }
     fn open(&self, _: &OpenSpec, _: &Cancel) -> Result<Box<dyn Snapshot>> {
