@@ -250,7 +250,16 @@ impl Dump {
                 let file = String::from_utf8(values.0.to_vec()).map_err(|_| garbled())?;
                 moved = Some(Place { file, offset });
             }
-            kind::FORMAT => self.stamp = Some(head.time),
+            kind::FORMAT => {
+                self.stamp = Some(head.time);
+                // Without a place it only repeats the first event of the file.
+                if head.end != 0 {
+                    take(
+                        &self.place,
+                        Event { kind: head.kind, server: head.server, flags: head.flags, body },
+                    )?;
+                }
+            }
             kind::PAYLOAD => {
                 let place = &self.place;
                 unpack(&mut &*body, &mut |event| take(place, event))?;

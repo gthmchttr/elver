@@ -221,6 +221,8 @@ impl<'a> Log<'a> {
                 let start = gtid::maria(event.body, event.server)?;
                 return self.begin(place, Some(start.id), !start.alone, start.no_change);
             }
+            // A new file. If the server died, it may lack the end of a transaction in the last one.
+            kind::FORMAT => return self.abandon(),
             kind::PREVIOUS_GTIDS | kind::MARIA_GTID_LIST => return Ok(()),
             _ => {}
         }
@@ -246,15 +248,20 @@ impl<'a> Log<'a> {
         is_inside: bool,
         no_change: bool,
     ) -> Result<()> {
-        // The server died before it could write the rest of the last one.
-        if let Some(open) = self.open.take() {
-            self.undo(&open.before)?;
-        }
+        self.abandon()?;
         let before = self.mark();
         let savepoints = vec![];
         self.open =
             Some(Open { start: place.clone(), id, is_inside, no_change, before, savepoints });
         Ok(())
+    }
+
+    /// Drops a transaction that has no end.
+    fn abandon(&mut self) -> Result<()> {
+        match self.open.take() {
+            Some(open) => self.undo(&open.before),
+            None => Ok(()),
+        }
     }
 
     fn open(&mut self) -> Result<&mut Open> {

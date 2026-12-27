@@ -4,9 +4,12 @@ mod support;
 
 use elver_sdk::protocol::*;
 use elver_testkit::data::{Cell, Row};
+use elver_testkit::driver::discover;
 use mysql::prelude::Queryable;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 use support::*;
 
 /// Keeps a copy of a table, up to date with its changes alone.
@@ -776,4 +779,240 @@ fn tables_with_hidden_columns() {
     let e = Follower::new(&db, "numbered").read(None).unwrap_err();
     assert_eq!(e.class, ErrorClass::Config);
     assert!(e.message.contains("version it by timestamps"), "{e}");
+}
+
+/// Stops the writers of a test, also when it fails.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+/// The first copy and the log meet exactly, and a read never ends within a transaction, so money
+/// that moves between accounts always adds up.
+#[test]
+fn the_copy_and_the_log_meet_while_others_write() {
+    let db = Database::new();
+    db.run(
+        "CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL, w varchar(20)) CHARACTER SET utf8mb4",
+    );
+    let rows: Vec<_> = (0..500).map(|i| format!("({i}, 100, 'x')")).collect();
+    db.run(&format!("INSERT INTO t VALUES {}", rows.join(",")));
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _stop = Stop(&done);
+        for writer in 1..=4u64 {
+            let (db, done) = (&db, &done);
+            scope.spawn(move || {
+                let mut client = db.client();
+                let mut random = Random(writer * 7_919);
+                let mut new = 1_000_000 * writer;
+                while !done.load(Relaxed) {
+                    let (a, b) = (random.below(500), random.below(500));
+                    // Always in the same order, so that nobody waits for each other.
+                    let sql = format!(
+                        "UPDATE t SET v = v + IF(id = {a}, -1, 1) WHERE id IN ({a}, {b}) AND {a} <> {b}"
+                    );
+                    client.query_drop("BEGIN").unwrap();
+                    let ok = client.query_drop(sql).is_ok();
+                    if ok && random.below(3) == 0 {
+                        client.query_drop(format!("INSERT INTO t VALUES ({new}, 0, 'new')")).unwrap();
+                        client.query_drop(format!("DELETE FROM t WHERE id = {}", new - 5)).unwrap();
+                        new += 1;
+                    }
+                    let end = if ok && random.below(5) > 0 { "COMMIT" } else { "ROLLBACK" };
+                    client.query_drop(end).unwrap();
+                }
+            });
+        }
+        let sum = |copy: &Follower| -> i64 {
+            let value = |r: &Row| if let Cell::Int(v) = r[1] { v } else { panic!("{r:?}") };
+            copy.rows.values().map(value).sum()
+        };
+        let mut copies: Vec<Follower> = vec![];
+        for round in 0..12 {
+            let mut copy = Follower::new(&db, "t");
+            copy.read(None).unwrap();
+            copies.push(copy);
+            for (i, copy) in copies.iter_mut().enumerate() {
+                assert_eq!(sum(copy), 50_000, "copy {i} in round {round}");
+                copy.read((i % 3 > 0).then_some(1 + 50 * i as u64)).unwrap();
+            }
+        }
+        done.store(true, Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        for copy in &mut copies {
+            while {
+                copy.read(Some(5000)).unwrap();
+                assert_eq!(sum(copy), 50_000);
+                copy.more
+            } {}
+            copy.check("the end");
+        }
+    });
+}
+
+/// Events longer than a packet of the protocol, and transactions that MySQL packs into one event.
+#[test]
+fn large_and_compressed_transactions() {
+    let db = Database::new();
+    db.run(
+        "CREATE TABLE t (id int PRIMARY KEY, v longblob, w longtext) CHARACTER SET utf8mb4;\n\
+         CREATE TABLE other (id int PRIMARY KEY, v longtext) CHARACTER SET utf8mb4",
+    );
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    let modes =
+        if is_maria() { &[""][..] } else { &["", "SET binlog_transaction_compression = ON;\n"] };
+    for (n, mode) in modes.iter().enumerate() {
+        let id = n * 10;
+        db.run(&format!(
+            "{mode}BEGIN;\nINSERT INTO t VALUES ({id}, repeat('ab', 6000000), 'x');\n\
+             UPDATE t SET v = concat(v, 'c'), w = 'y' WHERE id = {id};\n\
+             INSERT INTO t VALUES ({id} + 1, '', repeat('ü', 100));\n\
+             INSERT INTO other VALUES ({id}, repeat('z', 9000000));\nCOMMIT"
+        ));
+        let mut client = db.client();
+        client.query_drop(if mode.is_empty() { "DO 1" } else { &mode[..mode.len() - 2] }).unwrap();
+        // Bytes that do not get smaller, so that the packed event takes several packets too.
+        client.query_drop("BEGIN").unwrap();
+        for i in 2..6 {
+            let random: Vec<_> = (0..80).map(|_| "random_bytes(1000)").collect();
+            let random = random.join(", ");
+            let sql =
+                format!("INSERT INTO t VALUES ({id} + {i}, repeat(concat({random}), 1), NULL)");
+            for part in 0..30 {
+                client
+                    .query_drop(sql.replace(
+                        &format!("({id} + {i}"),
+                        &format!("({id} * 10000 + {i} * 1000 + {part}"),
+                    ))
+                    .unwrap();
+            }
+        }
+        client.query_drop(format!("SAVEPOINT a")).unwrap();
+        client.query_drop(format!("DELETE FROM t WHERE id = {id}")).unwrap();
+        client.query_drop(format!("ROLLBACK TO a")).unwrap();
+        client.query_drop("COMMIT").unwrap();
+        assert_eq!(copy.read(None).unwrap().len(), 3 + 120);
+        copy.check(mode);
+    }
+}
+
+/// Everything that a user needs is named before the first load, not after it.
+#[test]
+fn what_is_missing_is_said_first() {
+    let db = Database::new();
+    db.run(
+        "CREATE TABLE t (id int PRIMARY KEY);\nCREATE TABLE bare (id int);\nCREATE VIEW v AS SELECT * FROM t;\n\
+         CREATE TABLE child (id int PRIMARY KEY, t int, FOREIGN KEY (t) REFERENCES t (id) ON UPDATE CASCADE)",
+    );
+    let resume = |config: &Value| -> BTreeMap<String, Resume> {
+        let source = connector(Role::Source, config);
+        discover(&source).unwrap().into_iter().map(|s| (s.id.name, s.resume)).collect()
+    };
+    let all = resume(&db.settings());
+    assert_eq!(all["t"].refused, None);
+    let note = all["t"].note.as_deref().unwrap();
+    assert!(note.contains("the server keeps its log"), "{note}");
+    for (table, words) in [
+        ("bare", "nothing identifies its rows"),
+        ("v", "it is a view"),
+        ("child", "ON DELETE RESTRICT"),
+    ] {
+        let why = all[table].refused.as_deref().unwrap_or_default();
+        assert!(why.contains(words), "{table}: {why}");
+        let e = Follower::new(&db, table).read(None).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{e}");
+        assert!(e.message.contains(words), "{table}: {e}");
+    }
+    let mut filtered = db.settings();
+    filtered["where"] = json!("id > 0");
+    let e = Follower::with(filtered, "t").read(None).unwrap_err();
+    assert!(e.message.contains("`where` cannot be used"), "{e}");
+
+    let user = format!("{}_u", db.name);
+    db.run(&format!(
+        "CREATE USER '{user}' IDENTIFIED BY 'pw';\nGRANT SELECT ON {}.* TO '{user}'",
+        db.name
+    ));
+    let (host, port, ..) = address();
+    let config = json!({"url": format!("mysql://{user}:pw@{host}:{port}/{}", db.name)});
+    let monitor = if is_maria() { "BINLOG MONITOR" } else { "REPLICATION CLIENT" };
+    for right in [monitor, "REPLICATION SLAVE", "LOCK TABLES"] {
+        let why = resume(&config)["t"].refused.clone().unwrap_or_default();
+        assert!(why.contains(&format!("GRANT {right} ")), "{right}: {why}");
+        assert!(!why.contains("pw"), "{why}");
+        let e = Follower::with(config.clone(), "t").read(None).unwrap_err();
+        assert_eq!(e.class, ErrorClass::Config, "{e}");
+        assert!(e.message.contains(&format!("GRANT {right} ")), "{right}: {e}");
+        let on = if right == "LOCK TABLES" { format!("{}.*", db.name) } else { "*.*".into() };
+        db.run(&format!("GRANT {right} ON {on} TO '{user}'"));
+    }
+    assert_eq!(resume(&config)["t"].refused, None);
+    let mut copy = Follower::with(config, "t");
+    copy.read(None).unwrap();
+    db.run("INSERT INTO t VALUES (1)");
+    assert_eq!(copy.read(None).unwrap().len(), 1);
+    db.run(&format!("DROP USER '{user}'"));
+}
+
+/// A position is only good for the log that it was made of, or for a server that has the same
+/// transactions.
+#[test]
+fn another_server_is_only_followed_by_transaction_ids() {
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY);\nINSERT INTO t VALUES (1)");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    db.run("INSERT INTO t VALUES (2)");
+    copy.read(None).unwrap();
+    db.run("INSERT INTO t VALUES (3);\nINSERT INTO t VALUES (4)");
+    let position = copy.position.clone().unwrap();
+    assert!(position["gtid"].is_object(), "the test server needs GTIDs: {position}");
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut other = Follower::new(&db, "t");
+        (other.position, other.rows) = (copy.position.clone(), copy.rows.clone());
+        change(other.position.as_mut().unwrap());
+        other
+    };
+    // As if it was written by the server that this one replaced.
+    let elsewhere = |p: &mut Value| {
+        p["server"] = "another".into();
+        p["place"] = json!({"file": "other-bin.000007", "offset": 123});
+        p["last"] = json!([4, 5]);
+    };
+    let mut other = with(&elsewhere);
+    assert_eq!(other.read(None).unwrap().len(), 2);
+    other.check("another server");
+    assert_ne!(other.position.as_ref().unwrap()["server"], "another");
+    assert!(other.read(None).unwrap().is_empty());
+    // In steps, of which the first may stop anywhere.
+    let mut other = with(&elsewhere);
+    while {
+        other.read(Some(1)).unwrap();
+        other.more
+    } {}
+    other.check("steps");
+
+    let lost = |change: &dyn Fn(&mut Value), words: &str| {
+        let why = with(change).lost();
+        assert!(why.contains(words), "{words}: {why}");
+    };
+    lost(&|p| (elsewhere(p), p["gtid"] = Value::Null).1, "without global transaction ids");
+    lost(&|p| (elsewhere(p), p["prepared"] = json!({"file": "a.1", "offset": 4})).1, "XA PREPARE");
+    lost(&|p| p["stamp"] = 5.into(), "another binary log than before");
+    lost(&|p| p["last"][1] = 5.into(), "another binary log than before");
+    lost(&|p| p["place"]["offset"] = 4_000_000_000u64.into(), "");
+    lost(&|p| p["place"]["file"] = "gone.000001".into(), "");
+    lost(&|p| *p = json!({"lsn": 5}), "not written by this connector");
+    // Transactions that this server does not have yet, if it ever will.
+    let ahead =
+        if is_maria() { "0-1-99999999999" } else { "11111111-1111-1111-1111-111111111111:1-5" };
+    let kind = if is_maria() { "mariadb" } else { "mysql" };
+    let e = with(&|p| (elsewhere(p), p["gtid"][kind] = ahead.into()).1).read(None).unwrap_err();
+    assert_eq!(e.class, ErrorClass::Transient, "{e}");
+    assert!(e.message.contains("caught up"), "{e}");
 }

@@ -691,6 +691,9 @@ pub fn changes(
             if elsewhere {
                 break true;
             }
+            if dump.place.reaches(&target) && !proof.holds() {
+                return Err(another_log());
+            }
             if waiting.0 != dump.place {
                 waiting = (dump.place.clone(), Instant::now());
             }
@@ -744,26 +747,16 @@ struct Proof<'a> {
 
 impl Proof<'_> {
     fn look(&mut self, dump: &Dump) -> Result<()> {
-        if self.holds() || dump.place.file != self.old.place.file {
+        if self.holds() {
             return Ok(());
         }
-        let other = || {
-            position_lost(
-                "the server has another binary log than before: it was reset, or the server was \
-                 restored from a backup",
-            )
-        };
-        if let Some(stamp) = dump.stamp.filter(|_| !self.made) {
+        let Some(stamp) = dump.stamp else { return Ok(()) };
+        if dump.place.file == self.old.place.file {
             self.made = stamp == self.old.stamp;
-            if !self.made {
-                return Err(other());
-            }
+            self.seen |= dump.last == self.old.last && dump.place == self.old.place;
         }
-        if let (Some((start, crc)), Some(now)) = (self.old.last, dump.last) {
-            self.seen |= now == (start, crc);
-            if !self.seen && dump.place.offset >= self.old.place.offset {
-                return Err(other());
-            }
+        if !self.holds() && (!self.made || dump.place.reaches(&self.old.place)) {
+            return Err(another_log());
         }
         Ok(())
     }
@@ -771,6 +764,13 @@ impl Proof<'_> {
     fn holds(&self) -> bool {
         self.made && self.seen
     }
+}
+
+fn another_log() -> Error {
+    position_lost(
+        "the server has another binary log than before: it was reset, lost its end in a crash, or \
+         was restored from a backup",
+    )
 }
 
 struct Later {
