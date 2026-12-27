@@ -257,7 +257,7 @@ pub trait Dialect: Send + 'static {
     // Expressions.
 
     /// Counts `what`: a column, or `*`.
-    fn count(&self, what: &str) -> String {
+    fn count_of(&self, what: &str) -> String {
         format!("count({what})")
     }
     /// A number or truth value as text.

@@ -355,7 +355,7 @@ impl<D: Dialect> Inner<D> {
     }
 
     fn count(&mut self, table: &Table) -> Result<u64> {
-        Ok(self.numbers(&[self.db.count("*")], &table.sql(), &[])?[0])
+        Ok(self.numbers(&[self.db.count_of("*")], &table.sql(), &[])?[0])
     }
 }
 
@@ -599,9 +599,9 @@ impl<D: Dialect> Inner<D> {
         }
         // `count(column)` leaves out nulls, so one scan answers both questions. The writers refused
         // nulls already, but a database may store other values as null: SQLite does that to NaN.
-        let mut columns = vec![self.db.count("*")];
+        let mut columns = vec![self.db.count_of("*")];
         if load.mode == WriteMode::Merge {
-            columns.extend(load.key.iter().map(|k| self.db.count(&quote(k))));
+            columns.extend(load.key.iter().map(|k| self.db.count_of(&quote(k))));
         }
         let counts = self.numbers(&columns, &stage.table.sql(), &[])?;
         same_count(counts[0], rows)?;
@@ -682,7 +682,7 @@ impl<D: Dialect> Inner<D> {
             self.receipts(i).sql(),
             spec.chunk
         );
-        let columns = [self.db.count("*"), "coalesce(sum(\"rows\"), 0)".into()];
+        let columns = [self.db.count_of("*"), "coalesce(sum(\"rows\"), 0)".into()];
         let params = [self.pipeline.clone(), self.places[i].label.clone(), self.run_id.clone()];
         let earlier = self.numbers(&columns, &from, &params.each_ref().map(|p| p.as_str()))?;
         // If another run took the lock in between, the earlier chunks are gone.
