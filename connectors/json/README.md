@@ -187,8 +187,9 @@ Without any, a folder gets one more for each stream.
   in the files.
 - Null is `__HIVE_DEFAULT_PARTITION__`, and characters that mean something in a path are written like
   `%2F`. DuckDB, Spark and others read such folders.
-- Choose columns with few values: each has at least one file for each load. With many values, some
-  have more, as only 256 files are written at once.
+- Choose columns with few values: each has at least one file for each load. With more than
+  32, rows are collected in memory first, up to 256 MB, so that folders get few files and not many
+  small ones.
 - To add rows with another `partition_by`, use `write: replace` or another path.
 
 **`max_file_rows`** is exact. **`max_file_size`** is about right, as rows are measured once they are

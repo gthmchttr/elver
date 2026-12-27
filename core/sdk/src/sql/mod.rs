@@ -41,6 +41,8 @@ use crate::protocol::{ColumnType, Field, Schema, SchemaChange, StreamId};
 
 /// Holds the receipts, in the namespace of each target.
 pub const RECEIPTS: &str = "_etl_commits";
+/// How many receipts of a pipeline each target keeps.
+const KEPT: u32 = 100;
 const STAGING: &str = "_elver_stage_";
 /// Staging tables for a merge only: where a row was in the load.
 const POSITION: &str = "_elver_pos";

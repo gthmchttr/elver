@@ -1,4 +1,4 @@
-use super::{hash, quote, Apply, Assign, Dialect, Stage, Table, POSITION, RECEIPTS, STAGING};
+use super::{hash, quote, Apply, Assign, Dialect, Stage, Table, KEPT, POSITION, RECEIPTS, STAGING};
 use crate::protocol::*;
 use crate::{convert, Cancel, StageWriter, Target};
 use arrow::array::{Array, ArrayRef, Int64Array};
@@ -202,7 +202,7 @@ impl<D: Dialect> Inner<D> {
     /// the state the next run continues from.
     fn create_receipts(&mut self, i: usize) -> Result<()> {
         let table = self.receipts(i);
-        if self.db.describe(&table)?.is_some() {
+        if self.db.exists(&table)? {
             return Ok(());
         }
         let ty = |t| self.db.type_name(&t);
@@ -265,7 +265,23 @@ impl<D: Dialect> Inner<D> {
         );
         let state = r.state.to_string();
         let params = [&self.pipeline, &self.places[i].label, &r.run_id, &state];
-        self.db.execute(&sql, &params.map(|p| p.as_str()))
+        self.db.execute(&sql, &params.map(|p| p.as_str()))?;
+        self.forget(&table, i)
+    }
+
+    /// Only the newest receipt is ever continued from, and states can be large. Of the others, a
+    /// run may still ask whether they are there.
+    fn forget(&mut self, table: &str, i: usize) -> Result<()> {
+        let ours = "\"pipeline\" = $1 AND \"target\" = $2";
+        let newest = format!("(SELECT max(\"seq\") FROM {table} WHERE {ours})");
+        let params = [&*self.pipeline.clone(), &*self.places[i].label.clone()];
+        let sql = format!(
+            "UPDATE {table} SET \"state\" = 'null' \
+             WHERE {ours} AND \"seq\" < {newest} AND \"state\" <> 'null'"
+        );
+        self.db.execute(&sql, &params)?;
+        let old = format!("{ours} AND \"seq\" <= {newest} - {KEPT}");
+        self.db.execute(&format!("DELETE FROM {table} WHERE {old}"), &params)
     }
 
     /// Numbers from a query with one row.
@@ -406,16 +422,20 @@ impl<D: Dialect> Inner<D> {
         self.check_staged(&stage, load, rows)?;
         match load.mode {
             WriteMode::Append => {
-                let target = self.fit_target(i, load)?;
+                let (target, _) = self.fit_target(i, load)?;
                 let from = (&stage.table, &stage.schema);
                 let apply = self.assign(from, (&self.places[i].table, &target), load);
                 self.db.append(&apply)?;
             }
             WriteMode::Merge => {
-                let target = self.fit_target(i, load)?;
+                let (target, fresh) = self.fit_target(i, load)?;
                 let from = (&stage.table, &load.schema);
-                let apply = self.assign(from, (&self.places[i].table, &target), load);
+                let mut apply = self.assign(from, (&self.places[i].table, &target), load);
+                apply.fresh = fresh;
                 self.db.merge(&apply)?;
+                if fresh && self.db.adds_key_later() {
+                    self.db.add_key(&apply.target, &load.key)?;
+                }
             }
             WriteMode::Replace if spec.chunk == 0 && spec.last => {
                 return self.publish(i, load, &stage.table, &stage.schema);
@@ -446,23 +466,24 @@ impl<D: Dialect> Inner<D> {
         }
     }
 
-    /// Creates or alters the target so the load fits, and returns its schema.
-    fn fit_target(&mut self, i: usize, load: &StreamLoad) -> Result<Schema> {
+    /// Creates or alters the target so the load fits. Returns its schema, and whether it is new.
+    fn fit_target(&mut self, i: usize, load: &StreamLoad) -> Result<(Schema, bool)> {
         let table = self.places[i].table.clone();
         let is_history = load.changes && load.mode == WriteMode::Append;
         let want = if is_history { load.lane_schema()? } else { load.schema.clone() };
         let Some(now) = self.db.describe(&table)? else {
             // Only a merge guarantees that keys are unique.
-            let key = if load.mode == WriteMode::Merge { &load.key[..] } else { &[] };
+            let now = load.mode == WriteMode::Merge && !self.db.adds_key_later();
+            let key = if now { &load.key[..] } else { &[] };
             self.db.create_table(&table, &want, key)?;
-            return Ok(want);
+            return Ok((want, true));
         };
         check_history(load, &now, &self.places[i].label)?;
         let (changes, after) = fit(&want, &now, &load.alter)?;
         if !changes.is_empty() {
             self.db.alter(&table, &now, &after, &changes)?;
         }
-        Ok(after)
+        Ok((after, false))
     }
 
     fn assign(&self, from: (&Table, &Schema), to: (&Table, &Schema), load: &StreamLoad) -> Apply {
@@ -481,6 +502,7 @@ impl<D: Dialect> Inner<D> {
             columns: from.1.fields.iter().map(assign).collect(),
             key: load.key.clone(),
             changes: load.changes,
+            fresh: false,
             newest_first: Apply::newest_first(load.changes, cursor),
         }
     }

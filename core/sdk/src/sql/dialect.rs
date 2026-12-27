@@ -1,4 +1,4 @@
-use super::{alteration, definitions, quote, Apply, Table};
+use super::{alteration, definitions, list, quote, Apply, Table};
 use crate::protocol::{ColumnType, Schema, SchemaChange, Slot, StreamId, StreamLoad};
 use crate::{Cancel, Error, ErrorClass, Result, StageWriter};
 use arrow::datatypes::SchemaRef;
@@ -44,6 +44,11 @@ pub trait Dialect: Send + 'static {
     fn type_name(&self, ty: &ColumnType) -> String;
     /// The table as it is now, seen from inside the open transaction. `None` if it does not exist.
     fn describe(&mut self, table: &Table) -> Result<Option<Schema>>;
+
+    /// Whether there is such a table, if that is cheaper to find out than its columns.
+    fn exists(&mut self, table: &Table) -> Result<bool> {
+        Ok(self.describe(table)?.is_some())
+    }
     /// Tables in `like`'s namespace whose name starts with `like`'s name.
     fn tables(&mut self, like: &Table) -> Result<Vec<Table>>;
 
@@ -100,6 +105,14 @@ pub trait Dialect: Send + 'static {
     fn create_table(&mut self, table: &Table, schema: &Schema, key: &[String]) -> Result<()> {
         let columns = definitions(schema, key, |ty| self.type_name(ty));
         self.execute(&format!("CREATE TABLE {} ({columns})", table.sql()), &[])
+    }
+    /// Whether a table that a merge creates gets its key once it has the rows, because that is
+    /// faster. [`create_table`](Self::create_table) is given no key then.
+    fn adds_key_later(&self) -> bool {
+        false
+    }
+    fn add_key(&mut self, table: &Table, key: &[String]) -> Result<()> {
+        self.execute(&format!("ALTER TABLE {} ADD PRIMARY KEY ({})", table.sql(), list(key)), &[])
     }
     /// Writers on other connections must be able to see the table.
     fn create_stage(&mut self, stage: &Stage) -> Result<()> {

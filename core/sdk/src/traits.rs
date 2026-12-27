@@ -69,8 +69,9 @@ pub trait Snapshot: Send + Sync {
 
 pub trait Sink: Send + Sync {
     fn check(&self, cancel: &Cancel) -> Result<()>;
-    /// Takes an exclusive lock on every target, always in the same order to avoid deadlocks, held until the returned value is dropped, and
-    /// clears staging left by crashed runs. The lock must not outlive this process.
+    /// Takes an exclusive lock on every target, always in the same order to avoid deadlocks, held
+    /// until the returned value is dropped, and clears staging left by crashed runs. The lock must
+    /// not outlive this process.
     fn lock(
         &self,
         pipeline: &str,
@@ -78,6 +79,9 @@ pub trait Sink: Send + Sync {
         run_id: &str,
         cancel: &Cancel,
     ) -> Result<Box<dyn Target>>;
+    /// Lets go of what it kept open to be faster at the next `lock`: after an abort there may be
+    /// none for a while.
+    fn release(&self) {}
 }
 
 /// One or more locked targets that commit together. `Slot::stream` and every list follow the order
@@ -85,7 +89,8 @@ pub trait Sink: Send + Sync {
 pub trait Target: Send + Sync {
     /// Read after the lock was taken, never before.
     fn status(&self) -> Result<Vec<TargetStatus>>;
-    /// The stored receipt of each target, if it has one for this chunk.
+    /// The stored receipt of each target, if it has one for this chunk. All but the newest may have
+    /// lost their state, and very old ones may be gone.
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>>;
     /// `schemas` are the exact batches each target's writers will receive. Apply
     /// [`StreamLoad::alter`] here only if it cannot be part of the commit.

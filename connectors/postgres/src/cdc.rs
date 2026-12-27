@@ -53,7 +53,20 @@ pub struct Position {
     /// The last sequence number used.
     pub sequence: i64,
     pub publication: String,
+    /// Each as text. The position is stored for every stream, and held in memory as JSON values, which
+    /// take many times the space for each column.
+    #[serde(serialize_with = "pack", deserialize_with = "unpack")]
     pub streams: Vec<Tracked>,
+}
+
+fn pack<S: serde::Serializer>(streams: &[Tracked], to: S) -> Result<S::Ok, S::Error> {
+    let text = |t: &Tracked| serde_json::to_string(t).map_err(serde::ser::Error::custom);
+    to.collect_seq(streams.iter().map(text).collect::<Result<Vec<_>, _>>()?)
+}
+
+fn unpack<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Tracked>, D::Error> {
+    let one = |text: &String| serde_json::from_str(text).map_err(serde::de::Error::custom);
+    Vec::<String>::deserialize(from)?.iter().map(one).collect()
 }
 
 /// A table as it was at a position.

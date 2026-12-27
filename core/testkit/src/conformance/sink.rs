@@ -223,8 +223,14 @@ fn receipts(ctx: &Ctx) -> CheckResult {
         status[0].last_commit,
         stored.last()
     );
-    for receipt in &stored {
-        let found = drive::lookup(&sink, &receipt.run_id, 0)?;
+    for (i, receipt) in stored.iter().enumerate() {
+        let mut found = drive::lookup(&sink, &receipt.run_id, 0)?;
+        // Nobody continues from an old one, so it may have lost its state.
+        if let (Some([old]), true) = (found.as_deref_mut(), i + 1 < stored.len()) {
+            if old.state.is_null() {
+                old.state.clone_from(&receipt.state);
+            }
+        }
         ensure!(
             found.as_deref() == Some(std::slice::from_ref(receipt)),
             "lookup of {:?} returned {found:?}, committed {receipt:?}",

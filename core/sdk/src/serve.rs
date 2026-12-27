@@ -558,6 +558,12 @@ impl<'a> Session<'a> {
             });
         }
         self.reading = None;
+        if let Some(sink) = &self.sink {
+            let _ = contain(|| {
+                sink.release();
+                Ok(())
+            });
+        }
     }
 }
 

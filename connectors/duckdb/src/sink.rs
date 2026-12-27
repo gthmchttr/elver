@@ -11,13 +11,25 @@ use elver_sdk::sql::{
     alteration, definitions, literal, quote, swap, Apply, Dialect, SqlTarget, Stage, Table,
 };
 use elver_sdk::{file, Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-pub struct DuckDbSink(pub Settings);
+pub struct DuckDbSink {
+    settings: Settings,
+    /// Opening a file reads all of its catalog and makes DuckDB's own, so the next target uses the
+    /// same one.
+    open: Mutex<Option<Db>>,
+}
+
+impl DuckDbSink {
+    pub fn new(settings: Settings) -> Self {
+        Self { settings, open: Mutex::default() }
+    }
+}
 
 impl Sink for DuckDbSink {
     fn check(&self, _cancel: &Cancel) -> Result<()> {
-        file::check(&self.0.path, || Db::open(&self.0, true, &[]).map(drop))
+        let settings = &self.settings;
+        file::check(&settings.path, || Db::open(settings, true, &[]).map(drop))
     }
 
     fn lock(
@@ -30,6 +42,11 @@ impl Sink for DuckDbSink {
         let target = SqlTarget::open(self.dialect(streams)?, pipeline, streams, run_id)?;
         Ok(Box::new(target))
     }
+
+    /// Others can open the file then.
+    fn release(&self) {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
 }
 
 impl DuckDbSink {
@@ -37,7 +54,16 @@ impl DuckDbSink {
     /// takes it back when that process dies.
     fn dialect(&self, streams: &[StreamId]) -> Result<DuckDb> {
         let schemas: Vec<_> = streams.iter().filter_map(|s| s.namespace.as_deref()).collect();
-        let db = Db::open(&self.0, true, &schemas)?;
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let clash = |db: &Db| schemas.iter().any(|s| s.eq_ignore_ascii_case(&db.catalog));
+        // One that does not fit has to be closed before the file can be opened again.
+        let held = open.take().filter(|db| !clash(db));
+        let held = match held {
+            Some(db) => db,
+            None => Db::open(&self.settings, true, &schemas)?,
+        };
+        let db = held.again()?;
+        *open = Some(held);
         let connection = db.connect()?;
         Ok(DuckDb { connection, db })
     }
@@ -144,7 +170,11 @@ impl DuckDb {
 
 impl Dialect for DuckDb {
     fn execute(&mut self, sql: &str, params: &[&str]) -> Result<()> {
-        let done = self.connection.execute(sql, duckdb::params_from_iter(params));
+        let run = || match params {
+            [] => self.connection.execute(sql, []),
+            _ => self.connection.prepare_cached(sql)?.execute(duckdb::params_from_iter(params)),
+        };
+        let done = run();
         done.map(drop).map_err(db::failed)
     }
 
@@ -440,7 +470,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("elver-commit-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let settings = Settings::new(&serde_json::json!({ "path": path })).unwrap();
-        let mut db = DuckDbSink(settings).dialect(&[]).unwrap();
+        let mut db = DuckDbSink::new(settings).dialect(&[]).unwrap();
         db.rollback().unwrap();
         db.execute("CREATE TABLE t (id INTEGER NOT NULL)", &[]).unwrap();
         db.begin().unwrap();

@@ -585,7 +585,7 @@ impl<F: Format> Locked<F> {
     fn append(
         &self,
         load: &Load,
-        tree: &Tree<F>,
+        tree: &Arc<Tree<F>>,
         chunk: u32,
         receipt: CommitReceipt,
     ) -> Result<State> {
