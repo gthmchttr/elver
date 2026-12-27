@@ -183,12 +183,17 @@ impl Greeting {
         let more = usize::from(*rest.get(20)?).saturating_sub(8).max(13);
         let after = rest.get(31..)?;
         nonce.extend(after.get(..more)?);
-        while nonce.last() == Some(&0) && nonce.len() > 20 {
-            nonce.pop();
-        }
+        unterminated(&mut nonce);
         let plugin = c_string(after.get(more..)?);
         let capabilities = u32::from(high) << 16 | u32::from(low);
         (*protocol == 10).then_some(Self { version, capabilities, nonce, plugin })
+    }
+}
+
+/// A nonce of 20 bytes is followed by a zero. Longer ones are not, and may end in one themselves.
+fn unterminated(nonce: &mut Vec<u8>) {
+    if nonce.len() == 21 && nonce.last() == Some(&0) {
+        nonce.pop();
     }
 }
 
@@ -326,9 +331,7 @@ impl Connection {
                 (0xfe, rest) => {
                     plugin = c_string(rest);
                     nonce = rest.get(plugin.len() + 1..).unwrap_or_default().to_vec();
-                    if nonce.last() == Some(&0) {
-                        nonce.pop();
-                    }
+                    unterminated(&mut nonce);
                     let proof = self.proof(&plugin, &nonce)?;
                     self.send(&proof)?;
                 }

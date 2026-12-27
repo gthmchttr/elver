@@ -483,3 +483,14 @@ fn whatever_the_server_sends_elver_ends_with_an_error_at_worst() {
         assert!(replay(bytes.clone()).is_ok(), "a panic for {bytes:?}");
     }
 }
+
+/// The nonces of `ed25519` and `parsec` are 32 random bytes, so one in 256 ends in a zero.
+#[test]
+fn only_the_zero_after_a_nonce_is_taken_off() {
+    for (length, left) in [(21, 20), (20, 20), (32, 32)] {
+        let mut nonce = vec![7; length];
+        nonce[length - 1] = 0;
+        unterminated(&mut nonce);
+        assert_eq!(nonce.len(), left);
+    }
+}
