@@ -9,8 +9,21 @@ use mysql::prelude::Queryable;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use support::*;
+
+static SETTINGS: RwLock<()> = RwLock::new(());
+
+/// Held by tests that need the settings of the server, and its log, to stay as they are.
+fn shared() -> RwLockReadGuard<'static, ()> {
+    SETTINGS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by tests that change them for everybody.
+fn alone() -> RwLockWriteGuard<'static, ()> {
+    SETTINGS.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Keeps a copy of a table, up to date with its changes alone.
 struct Follower {
@@ -328,6 +341,7 @@ fn types() -> Vec<(String, Vec<String>)> {
 /// Every value looks the same in the log as in a full read, both as its own type and as text.
 #[test]
 fn every_type_looks_the_same_as_in_a_full_read() {
+    let _shared = shared();
     let db = Database::new();
     let mut client = db.client();
     client.query_drop("SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION'").unwrap();
@@ -354,14 +368,32 @@ fn every_type_looks_the_same_as_in_a_full_read() {
             copy.read(None).unwrap_or_else(|e| panic!("{short}: {e}"));
             copy.check(&short);
         }
-        let expected = values.len() + usize::from(values.len() == 1);
-        assert_eq!(text.rows.len(), expected, "{short}");
+        // Once more in a transaction that MySQL compresses, or in events that MariaDB does.
+        let compress = match is_maria() {
+            true => "SET GLOBAL log_bin_compress = ON",
+            false => "SET SESSION binlog_transaction_compression = ON",
+        };
+        client.query_drop(compress).unwrap();
+        client.query_drop("BEGIN").unwrap();
+        client.query_drop("UPDATE t SET w = v WHERE id % 2 = 1").unwrap();
+        client.query_drop("INSERT INTO t SELECT id + 5000, w, v FROM t").unwrap();
+        client.query_drop("DELETE FROM t WHERE id > 5002").unwrap();
+        client.query_drop("COMMIT").unwrap();
+        client.query_drop(compress.replace("= ON", "= OFF")).unwrap();
+        for copy in [&mut own, &mut text] {
+            copy.read(None).unwrap_or_else(|e| panic!("{short}, compressed: {e}"));
+            copy.check(&short);
+        }
+        let kept: Vec<_> = (-1..values.len() as i64).filter(|id| *id != 1).collect();
+        let again = kept.iter().filter(|id| **id <= 2).count();
+        assert_eq!(text.rows.len(), kept.len() + again, "{short}");
     }
 }
 
 /// Text of every character set of the server, whatever its characters are.
 #[test]
 fn every_character_set_is_read_as_the_server_does() {
+    let _shared = shared();
     let db = Database::new();
     let mut client = db.client();
     let sets: Vec<String> = client
@@ -428,6 +460,7 @@ fn every_character_set_is_read_as_the_server_does() {
 /// Each change of the table either makes no difference that is not in the log, or is reported.
 #[test]
 fn changes_of_the_table_are_followed_or_reported() {
+    let _shared = shared();
     let both_lost = [
         "TRUNCATE t",
         "TRUNCATE TABLE t; INSERT INTO t VALUES (1, 1, 'a')",
@@ -582,6 +615,7 @@ fn changes_of_the_table_are_followed_or_reported() {
 /// An added column shows up in the catalog before it shows up in the log.
 #[test]
 fn a_column_added_while_older_changes_wait_is_followed() {
+    let _shared = shared();
     let db = Database::new();
     db.run("CREATE TABLE t (id int PRIMARY KEY, n int);\nINSERT INTO t VALUES (1, 1)");
     let mut copy = Follower::new(&db, "t");
@@ -607,6 +641,7 @@ fn a_column_added_while_older_changes_wait_is_followed() {
 /// Every way in which rows are told apart, and keys that change.
 #[test]
 fn keys_of_every_kind_work() {
+    let _shared = shared();
     let db = Database::new();
     db.run(
         "CREATE TABLE a (x varchar(9), y int, v text, PRIMARY KEY (y, x)) CHARACTER SET utf8mb4;\n\
@@ -644,6 +679,7 @@ fn keys_of_every_kind_work() {
 /// Nothing of a transaction that was undone is seen, and one that was prepared counts from its end.
 #[test]
 fn transactions_count_when_they_are_decided() {
+    let _shared = shared();
     let db = Database::new();
     db.run(
         "CREATE TABLE t (id int PRIMARY KEY, v int);\nCREATE TABLE u (id int PRIMARY KEY, v int)",
@@ -705,6 +741,7 @@ fn transactions_count_when_they_are_decided() {
 /// missing.
 #[test]
 fn a_prepared_transaction_delays_the_first_copy() {
+    let _shared = shared();
     let db = Database::new();
     db.run("CREATE TABLE t (id int PRIMARY KEY)");
     let id = format!("'{}'", db.name);
@@ -720,6 +757,7 @@ fn a_prepared_transaction_delays_the_first_copy() {
 /// Tables of MariaDB with columns that nobody sees.
 #[test]
 fn tables_with_hidden_columns() {
+    let _shared = shared();
     let db = Database::new();
     if !is_maria() {
         db.run(
@@ -794,6 +832,7 @@ impl Drop for Stop<'_> {
 /// that moves between accounts always adds up.
 #[test]
 fn the_copy_and_the_log_meet_while_others_write() {
+    let _shared = shared();
     let db = Database::new();
     db.run(
         "CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL, w varchar(20)) CHARACTER SET utf8mb4",
@@ -857,6 +896,7 @@ fn the_copy_and_the_log_meet_while_others_write() {
 /// Events longer than a packet of the protocol, and transactions that MySQL packs into one event.
 #[test]
 fn large_and_compressed_transactions() {
+    let _shared = shared();
     let db = Database::new();
     db.run(
         "CREATE TABLE t (id int PRIMARY KEY, v longblob, w longtext) CHARACTER SET utf8mb4;\n\
@@ -904,6 +944,7 @@ fn large_and_compressed_transactions() {
 /// Everything that a user needs is named before the first load, not after it.
 #[test]
 fn what_is_missing_is_said_first() {
+    let _shared = shared();
     let db = Database::new();
     db.run(
         "CREATE TABLE t (id int PRIMARY KEY);\nCREATE TABLE bare (id int);\nCREATE VIEW v AS SELECT * FROM t;\n\
@@ -963,6 +1004,7 @@ fn what_is_missing_is_said_first() {
 /// transactions.
 #[test]
 fn another_server_is_only_followed_by_transaction_ids() {
+    let _shared = shared();
     let db = Database::new();
     db.run("CREATE TABLE t (id int PRIMARY KEY);\nINSERT INTO t VALUES (1)");
     let mut copy = Follower::new(&db, "t");
@@ -1015,4 +1057,316 @@ fn another_server_is_only_followed_by_transaction_ids() {
     let e = with(&|p| (elsewhere(p), p["gtid"][kind] = ahead.into()).1).read(None).unwrap_err();
     assert_eq!(e.class, ErrorClass::Transient, "{e}");
     assert!(e.message.contains("caught up"), "{e}");
+}
+
+/// Sets something for the whole server, and back at the end of the test.
+struct Global(String);
+
+impl Global {
+    fn set(name: &str, value: &str) -> Self {
+        let mut client = connect(None);
+        let old: String = client.query_first(format!("SELECT @@global.{name}")).unwrap().unwrap();
+        client.query_drop(format!("SET GLOBAL {name} = {value}")).unwrap();
+        let old = if old.parse::<u64>().is_ok() { old } else { format!("'{old}'") };
+        Self(format!("SET GLOBAL {name} = {old}"))
+    }
+}
+
+impl Drop for Global {
+    fn drop(&mut self) {
+        connect(None).query_drop(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn settings_of_the_server_are_checked() {
+    let _alone = alone();
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY, v int)");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    let resume = || {
+        let source = connector(Role::Source, &db.settings());
+        discover(&source).unwrap().remove(0).resume
+    };
+    for (name, value, words) in [
+        ("binlog_format", "'MIXED'", "needs binlog_format = ROW, and this server has MIXED"),
+        ("binlog_row_image", "'MINIMAL'", "needs binlog_row_image = FULL"),
+    ] {
+        let _global = Global::set(name, value);
+        for e in [copy.read(None).unwrap_err(), Follower::new(&db, "t").read(None).unwrap_err()] {
+            assert_eq!(e.class, ErrorClass::Config, "{e}");
+            assert!(e.message.contains(words) && e.message.contains("SET GLOBAL"), "{e}");
+        }
+        assert!(resume().refused.unwrap().contains(words));
+    }
+    if version().1 >= (10, 6) || !is_maria() {
+        for (value, words) in [(3600, "for 60 minutes"), (86_400, "for 24 hours"), (0, "until")] {
+            let _global = Global::set("binlog_expire_logs_seconds", &value.to_string());
+            let note = resume().note.unwrap();
+            assert!(note.contains(words), "{note}");
+        }
+    }
+    copy.read(None).unwrap();
+    // A session with its own settings is only found out in the log, and touches everybody.
+    db.run("CREATE TABLE other (id int PRIMARY KEY);\nSET binlog_format = 'STATEMENT';\nINSERT INTO other VALUES (1)");
+    let why = copy.lost();
+    assert!(why.contains("logged without its rows") && why.contains("other"), "{why}");
+}
+
+/// The server may write its log in other ways without anybody noticing.
+#[test]
+fn the_log_may_have_other_forms() {
+    let _alone = alone();
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY, v int, w varchar(9));\nINSERT INTO t VALUES (1, 1, 'a')");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    let mut settings = vec![
+        ("binlog_checksum", "'NONE'"),
+        ("binlog_row_metadata", "'FULL'"),
+        ("binlog_checksum", "'NONE'"),
+        ("binlog_checksum", "'CRC32'"),
+    ];
+    if is_maria() {
+        settings.push(("binlog_annotate_row_events", "OFF"));
+        settings.push(("log_bin_compress", "ON"));
+        if version().1 >= (11, 4) {
+            settings.push(("binlog_row_image", "'FULL_NODUP'"));
+        }
+        if version().1 >= (10, 8) {
+            settings.push(("binlog_alter_two_phase", "ON"));
+        }
+    } else {
+        settings.push(("binlog_rows_query_log_events", "ON"));
+        settings.push(("binlog_transaction_compression", "ON"));
+    }
+    for (n, (name, value)) in settings.into_iter().enumerate() {
+        let what = format!("{name} = {value}");
+        let _global = Global::set(name, value);
+        let id = 10 * n + 10;
+        db.run(&format!(
+            "INSERT INTO t VALUES ({id}, 1, 'b');\nALTER TABLE t ADD x{n} int AFTER id;\n\
+             INSERT INTO t (id, x{n}, v) VALUES ({id} + 1, 5, 6);\nALTER TABLE t MODIFY w text;\n\
+             ALTER TABLE t DROP x{n};\nALTER TABLE t ADD CHECK (v > 0);\nUPDATE t SET v = v + 1, w = concat('c', id);\n\
+             UPDATE t SET id = id + 2 WHERE id = {id};\nDELETE FROM t WHERE id = {id} + 1;\n\
+             ALTER TABLE t MODIFY w varchar(9)"
+        ));
+        // Text that got shorter types may have been cut.
+        let why = copy.lost();
+        assert!(why.contains("several times") || why.contains("had the type"), "{what}: {why}");
+        copy = Follower::new(&db, "t");
+        copy.read(None).unwrap();
+        db.run(&format!(
+            "INSERT INTO t VALUES ({id}, 1, 'b');\nALTER TABLE t ADD x{n} int AFTER id;\n\
+             INSERT INTO t (id, x{n}, v) VALUES ({id} + 1, 5, 6);\nALTER TABLE t DROP x{n};\n\
+             UPDATE t SET v = v + 1 WHERE id = 1;\nUPDATE t SET id = id + 3 WHERE id = {id};\n\
+             DELETE FROM t WHERE id = {id} + 1"
+        ));
+        assert_eq!(copy.read(None).unwrap_or_else(|e| panic!("{what}: {e}")).len(), 6, "{what}");
+        copy.check(&what);
+        assert!(copy.read(None).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_log_that_is_gone_is_noticed() {
+    let _alone = alone();
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY)");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    db.run("INSERT INTO t VALUES (1);\nFLUSH BINARY LOGS;\nINSERT INTO t VALUES (2);\nFLUSH BINARY LOGS;\nINSERT INTO t VALUES (3)");
+    // Over the ends of files.
+    let mut early = Follower::new(&db, "t");
+    early.position = copy.position.clone();
+    assert_eq!(early.read(None).unwrap().len(), 3);
+    let end = early.position.as_ref().unwrap()["place"]["file"].as_str().unwrap().to_string();
+    let sql = format!("PURGE BINARY LOGS TO '{end}'");
+    for i in 0.. {
+        db.run(&sql);
+        // Somebody who still reads a file keeps it for a moment.
+        let logs = db.column("SHOW BINARY LOGS");
+        if logs.len() == 1 {
+            break;
+        }
+        assert!(i < 100, "{logs:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    copy.lost();
+    db.run("INSERT INTO t VALUES (4)");
+    assert_eq!(early.read(None).unwrap().len(), 1);
+    // By transaction ids too.
+    let mut other = Follower::new(&db, "t");
+    other.position = copy.position.clone();
+    other.position.as_mut().unwrap()["server"] = "another".into();
+    other.lost();
+
+    let old = !is_maria() && version().1 >= (8, 2);
+    let reset = if old { "RESET BINARY LOGS AND GTIDS" } else { "RESET MASTER" };
+    for more in [0, 3000] {
+        let mut copy = Follower::new(&db, "t");
+        copy.read(None).unwrap();
+        db.run("INSERT INTO t VALUES (100);\nDELETE FROM t WHERE id = 100");
+        copy.read(None).unwrap();
+        // The stamp of a file has seconds only.
+        std::thread::sleep(Duration::from_millis(1100));
+        db.run(reset);
+        let mut client = db.client();
+        for _ in 0..more {
+            client.query_drop("INSERT INTO t VALUES (200)").unwrap();
+            client.query_drop("DELETE FROM t WHERE id = 200").unwrap();
+        }
+        copy.lost();
+    }
+}
+
+/// Transactions with a tag in their id, and those without one.
+#[test]
+fn ids_of_every_kind_are_kept() {
+    let _alone = alone();
+    if is_maria() {
+        // Several domains, which a server may write one after the other or mixed.
+        let db = Database::new();
+        db.run("CREATE TABLE t (id int PRIMARY KEY)");
+        let mut copy = Follower::new(&db, "t");
+        copy.read(None).unwrap();
+        db.run("SET gtid_domain_id = 7;\nINSERT INTO t VALUES (1);\nSET server_id = 55;\nINSERT INTO t VALUES (2);\nSET gtid_domain_id = 0;\nINSERT INTO t VALUES (3)");
+        copy.read(None).unwrap();
+        db.run("INSERT INTO t VALUES (4)");
+        let state = db.value("SELECT @@gtid_binlog_pos").unwrap();
+        copy.read(None).unwrap();
+        let gtid = copy.position.as_ref().unwrap()["gtid"]["mariadb"].as_str().unwrap().to_string();
+        let sorted = |text: &str| {
+            let mut all: Vec<_> = text.split(',').map(str::to_string).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(sorted(&gtid), sorted(&state));
+        db.run("INSERT INTO t VALUES (5)");
+        copy.position.as_mut().unwrap()["server"] = "another".into();
+        assert_eq!(copy.read(None).unwrap().len(), 1);
+        return;
+    }
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY)");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    let gtid = |copy: &Follower| copy.position.as_ref().unwrap()["gtid"].clone();
+    let same = |copy: &Follower| {
+        let ours = gtid(copy)["mysql"].as_str().unwrap().to_string();
+        let sql = format!(
+            "SELECT GTID_SUBSET('{ours}', @@global.gtid_executed) \
+                 AND GTID_SUBSET(@@global.gtid_executed, '{ours}')"
+        );
+        assert_eq!(db.value(&sql).as_deref(), Some("1"), "{ours}");
+    };
+    if version().1 >= (8, 4) {
+        db.run("SET gtid_next = 'AUTOMATIC:tag_one';\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2)");
+        copy.read(None).unwrap();
+        same(&copy);
+        db.run("INSERT INTO t VALUES (3)");
+        copy.position.as_mut().unwrap()["server"] = "another".into();
+        assert_eq!(copy.read(None).unwrap().len(), 1);
+        same(&copy);
+    }
+    {
+        let _global = Global::set("gtid_mode", "ON_PERMISSIVE");
+        db.run("SET gtid_next = 'ANONYMOUS';\nINSERT INTO t VALUES (10)");
+        assert_eq!(copy.read(None).unwrap().len(), 1);
+        assert_eq!(gtid(&copy), Value::Null);
+        copy.position.as_mut().unwrap()["server"] = "another".into();
+        assert!(copy.lost().contains("gtid_mode = ON"));
+        copy = Follower::new(&db, "t");
+        copy.read(None).unwrap();
+        assert_eq!(gtid(&copy), Value::Null);
+    }
+    db.run("INSERT INTO t VALUES (11)");
+    assert_eq!(copy.read(None).unwrap().len(), 1);
+    same(&copy);
+}
+
+/// Changes within documents, which the log may have without the rest of them.
+#[test]
+fn parts_of_json_documents() {
+    let _shared = shared();
+    if is_maria() {
+        return;
+    }
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY, n int, j json, k json) CHARACTER SET utf8mb4");
+    let mut client = db.client();
+    client.query_drop("SET binlog_row_value_options = 'PARTIAL_JSON'").unwrap();
+    let long = "x".repeat(500);
+    for id in 0..5 {
+        let doc = format!(
+            "{{\"a\":[1,\"{long}\",{{\"b\":2}}],\"c\":{{\"d\":[],\"é \\\"q\":1.5}},\"n\":null}}"
+        );
+        client
+            .query_drop(format!("INSERT INTO t VALUES ({id}, 0, '{doc}', '[{doc},{doc}]')"))
+            .unwrap();
+    }
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    let mut random = Random(36_243_606_9);
+    let paths = [
+        "$.a[0]",
+        "$.a[1]",
+        "$.a[2].b",
+        "$.a[3]",
+        "$.a[last]",
+        "$.a[last-1]",
+        "$[last].a[last-3]",
+        "$.c.d",
+        "$.c.d[1]",
+        "$.c",
+        "$.e",
+        "$.c.\"é \\\"q\"",
+        "$.n",
+        "$.zz.y",
+        "$.a",
+    ];
+    let values = [
+        "1",
+        "-70000",
+        "1.25",
+        "'text'",
+        "NULL",
+        "CAST('[1,{\"b\":3}]' AS JSON)",
+        "TRUE",
+        "CAST('{\"b\":[5]}' AS JSON)",
+        "18446744073709551615",
+        "CAST('2024-01-02' AS DATE)",
+        "repeat('y', 300)",
+    ];
+    for round in 0..100 {
+        for _ in 0..10 {
+            let id = random.below(5);
+            let change = |random: &mut Random, column: &str, prefix: &str| {
+                let mut out = column.to_string();
+                for _ in 0..=random.below(3) {
+                    let path =
+                        paths[random.below(paths.len() as u64) as usize].replacen('$', prefix, 1);
+                    let value = values[random.below(11) as usize];
+                    out = match random.below(4) {
+                        0 | 1 => format!("JSON_SET({out}, '{path}', {value})"),
+                        2 => format!("JSON_REPLACE({out}, '{path}', {value})"),
+                        _ => format!("JSON_REMOVE({out}, '{path}')"),
+                    };
+                }
+                format!("{column} = {out}")
+            };
+            let mut set = vec!["n = n + 1".to_string()];
+            if random.below(3) > 0 {
+                set.push(change(&mut random, "j", "$"));
+            }
+            if random.below(2) > 0 {
+                set.push(change(&mut random, "k", "$[1]"));
+            }
+            let sql = format!("UPDATE t SET {} WHERE id = {id}", set.join(", "));
+            client.query_drop(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        copy.read(None).unwrap();
+        copy.check(&format!("round {round}"));
+    }
 }

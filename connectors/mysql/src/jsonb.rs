@@ -128,6 +128,19 @@ impl Reader {
 enum Step<'a> {
     Key(Cow<'a, [u8]>),
     Place(usize),
+    /// Counted from the end.
+    Last(usize),
+}
+
+impl Step<'_> {
+    /// The place in an array of this length, if it has one. Otherwise where a new one goes.
+    fn place(&self, length: usize) -> std::result::Result<usize, usize> {
+        match self {
+            Self::Place(i) if *i < length => Ok(*i),
+            Self::Last(i) => length.checked_sub(i + 1).ok_or(0),
+            _ => Err(length),
+        }
+    }
 }
 
 fn steps(path: &[u8]) -> Result<Vec<Step<'_>>> {
@@ -155,8 +168,13 @@ fn steps(path: &[u8]) -> Result<Vec<Step<'_>>> {
             }
             (b'[', _) => {
                 let end = after.iter().position(|b| *b == b']').ok_or_else(garbled)?;
-                let place = std::str::from_utf8(&after[..end]).ok().and_then(|n| n.parse().ok());
-                steps.push(Step::Place(place.ok_or_else(garbled)?));
+                let place = std::str::from_utf8(&after[..end]).map_err(|_| garbled())?;
+                let number = |n: &str| n.parse().map_err(|_| garbled());
+                steps.push(match place.strip_prefix("last") {
+                    Some("") => Step::Last(0),
+                    Some(before) => Step::Last(number(before.trim_start_matches(['-', ' ']))?),
+                    None => Step::Place(number(place)?),
+                });
                 end + 1
             }
             _ => return Err(garbled()),
@@ -202,7 +220,10 @@ pub fn change<'a>(document: &mut Json<'a>, changes: &'a [u8]) -> Result<()> {
                     let place = find(members, key).map_err(|_| elsewhere())?;
                     &mut members[place].1
                 }
-                (Step::Place(i), Json::Array(items)) => items.get_mut(*i).ok_or_else(elsewhere)?,
+                (step, Json::Array(items)) => {
+                    let place = step.place(items.len()).map_err(|_| elsewhere())?;
+                    &mut items[place]
+                }
                 _ => return Err(elsewhere()),
             };
         }
@@ -217,16 +238,14 @@ pub fn change<'a>(document: &mut Json<'a>, changes: &'a [u8]) -> Result<()> {
                     _ => return Err(elsewhere()),
                 }
             }
-            (Step::Place(i), Json::Array(items), 0, Some(value)) => {
-                *items.get_mut(*i).ok_or_else(elsewhere)? = value;
-            }
-            // Behind the end means at the end.
-            (Step::Place(i), Json::Array(items), 1, Some(value)) => {
-                items.insert((*i).min(items.len()), value);
-            }
-            (Step::Place(i), Json::Array(items), _, None) if *i < items.len() => {
-                drop(items.remove(*i));
-            }
+            (step, Json::Array(items), _, value) => match (step.place(items.len()), value) {
+                (Ok(place), Some(value)) if *operation == 0 => items[place] = value,
+                (Ok(place) | Err(place), Some(value)) if *operation == 1 => {
+                    items.insert(place, value);
+                }
+                (Ok(place), None) => drop(items.remove(place)),
+                _ => return Err(elsewhere()),
+            },
             _ => return Err(elsewhere()),
         }
     }
