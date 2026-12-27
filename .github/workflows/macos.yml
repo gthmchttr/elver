@@ -1,0 +1,76 @@
+name: macOS
+# The tests on real Macs: every night, and before a release. GitHub has few Macs, so jobs may wait
+# long for one, and pull requests do without them. Start it by hand to try a branch.
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: A connector; everything if empty, elver or all
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      name:
+        description: A connector; everything if empty
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      connectors: ${{ steps.plan.outputs.connectors }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: plan
+        env:
+          NAME: ${{ inputs.name }}
+        run: |
+          case "$NAME" in
+            "" | elver | all) names="$(python3 tools/affected.py "" HEAD)" ;;
+            *) names="$(jq -cn '[env.NAME]')" ;;
+          esac
+          list="$(python3 tools/service.py matrix-macos "$names")"
+          echo "Testing: $list"
+          echo "connectors=$list" >> "$GITHUB_OUTPUT"
+
+  core:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cd core && cargo test --workspace --locked
+      - name: Test the installer
+        run: python3 -m unittest discover -s tools -p test_install.py -v
+
+  connector:
+    needs: plan
+    if: needs.plan.outputs.connectors != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.connectors) }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CONNECTOR: ${{ matrix.connector }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Start the server its tests need
+        run: python3 tools/service.py start-macos "$CONNECTOR"
+      - name: Test
+        run: |
+          # As elver allows its connectors. The tests start them without it.
+          ulimit -n 4096
+          cd "connectors/$CONNECTOR" && cargo test --locked

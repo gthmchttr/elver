@@ -13,7 +13,8 @@ NAME is `elver`, or a connector in connectors/index.toml. Each has a version and
     release.py notes NAME                what changed since its last release, for a draft
     release.py licences NAME OUT         third-party licences of its program (needs cargo-about)
     release.py package NAME TARGET BINS LICENCES OUT    its archive
-    release.py finish NAME DIR           check the archives, then write SHA256SUMS and release.json
+    release.py finish NAME DIR SYSTEMS   check the archives, then write SHA256SUMS and release.json;
+                                         SYSTEMS is `all`, or `linux` for a trial without Macs
 """
 
 import hashlib
@@ -234,9 +235,13 @@ def package(name, target, bins, licence_dir, out, root=ROOT):
             tar.addfile(info, io.BytesIO(data))
 
 
-def finish(name, folder, root=ROOT):
+def finish(name, folder, systems="all", root=ROOT):
+    """`systems` is `all`, or `linux` for a trial in a pull request. A release always has all."""
+    if systems not in ("all", "linux"):
+        raise Refused(f"unknown systems {systems}")
+    targets = [t for t in TARGETS if systems == "all" or "linux" in t]
     made = ("SHA256SUMS", "release.json")
-    expected = {archive_name(name, target, root): target for target in TARGETS}
+    expected = {archive_name(name, target, root): target for target in targets}
     found = {n for n in os.listdir(folder) if n not in made}
     if found != set(expected):
         raise Refused(
@@ -269,7 +274,7 @@ def main(argv):
         "notes": (1, lambda name: print(notes(name), end="")),
         "licences": (2, licences),
         "package": (5, package),
-        "finish": (2, finish),
+        "finish": (3, finish),
     }
     if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 != commands[argv[1]][0]:
         print(__doc__, file=sys.stderr)

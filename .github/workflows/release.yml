@@ -47,6 +47,8 @@ jobs:
     outputs:
       # A pull request tries elver and two connectors: DuckDB is the one that links a C++ library.
       names: ${{ steps.name.outputs.names }}
+      # Without Macs in a pull request, as they are few and it would wait for them.
+      machines: ${{ steps.machines.outputs.machines }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -62,6 +64,18 @@ jobs:
           fi
         env:
           NAME: ${{ inputs.name }}
+      - id: machines
+        run: |
+          machines='[
+            {"runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"},
+            {"runner": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu"},
+            {"runner": "macos-15-intel", "target": "x86_64-apple-darwin"},
+            {"runner": "macos-15", "target": "aarch64-apple-darwin"}
+          ]'
+          [ -n "$NAME" ] || machines="$(jq '.[:2]' <<<"$machines")"
+          echo "machines=$(jq -c . <<<"$machines")" >>"$GITHUB_OUTPUT"
+        env:
+          NAME: ${{ inputs.name }}
       - if: github.event_name == 'workflow_dispatch'
         run: python3 tools/release.py check-ci "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
         env:
@@ -72,6 +86,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: gate
     uses: ./.github/workflows/connectors.yml
+    with: { name: "${{ inputs.name }}" }
+
+  macos:
+    if: github.event_name == 'workflow_dispatch'
+    needs: gate
+    uses: ./.github/workflows/macos.yml
     with: { name: "${{ inputs.name }}" }
 
   # The same for every system: a program for one may not use every crate that is listed.
@@ -105,11 +125,7 @@ jobs:
     strategy:
       matrix:
         name: ${{ fromJSON(needs.gate.outputs.names) }}
-        machine:
-          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { runner: macos-15-intel, target: x86_64-apple-darwin }
-          - { runner: macos-15, target: aarch64-apple-darwin }
+        machine: ${{ fromJSON(needs.gate.outputs.machines) }}
     runs-on: ${{ matrix.machine.runner }}
     timeout-minutes: 90
     env:
@@ -158,12 +174,13 @@ jobs:
     strategy:
       matrix:
         name: ${{ fromJSON(needs.gate.outputs.names) }}
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15]
-    runs-on: ${{ matrix.runner }}
+        machine: ${{ fromJSON(needs.gate.outputs.machines) }}
+    runs-on: ${{ matrix.machine.runner }}
     timeout-minutes: 15
     env:
       NAMES: ${{ needs.gate.outputs.names }}
       NAME: ${{ matrix.name }}
+      SYSTEMS: ${{ inputs.name && 'all' || 'linux' }}
       ELVER_LIST: list.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -174,7 +191,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: dist--*, path: made }
-      - run: tools/gather.sh made dist "$NAMES"
+      - run: tools/gather.sh made dist "$NAMES" "$SYSTEMS"
       - name: Install it with install.sh and elver, and load
         run: tools/smoke-install.sh "$NAME" dist bin
       - name: Load with its image
@@ -187,7 +204,7 @@ jobs:
   # The only job that may write. It runs no program that was built or downloaded here.
   release:
     if: github.event_name == 'workflow_dispatch'
-    needs: [gate, build, connectors, try]
+    needs: [gate, build, connectors, macos, try]
     strategy:
       fail-fast: false
       matrix:
@@ -206,7 +223,7 @@ jobs:
         with: { persist-credentials: false, fetch-depth: 0 } # the notes need the last release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: dist--*, path: made }
-      - run: tools/gather.sh made all "$NAMES" && mv "all/$NAME" dist
+      - run: tools/gather.sh made all "$NAMES" all && mv "all/$NAME" dist
       - if: matrix.name == 'elver'
         run: cp install.sh dist/
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2

@@ -57,7 +57,11 @@ asks for anything newer.
 
 **macOS 11 or newer**, on Apple silicon and Intel. The programs are built for that version, and
 `tools/check_macos.py` fails the release if one asks for a newer one, or for a library that not every
-Mac has. They are run on macOS 15 and 26 only. Version 0.1.0 has no archives for macOS.
+Mac has. They are run on macOS 15 and 26 only.
+
+All tests run on Macs every night and before a release, with the workflow **macOS**. Pull requests are
+tested on Linux only, because GitHub has few Macs and a check can wait hours for one. Start the workflow
+by hand to try a branch that may behave differently there.
 
 GitHub offers machines with an Intel processor until August 2027 (`macos-15-intel`). After that, take
 `x86_64-apple-darwin` out of `release.yml`, `tools/release.py` and `tools/about.toml`.

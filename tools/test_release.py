@@ -190,7 +190,7 @@ class PackageTests(Temporary):
 
     def test_checksums_and_the_entry_for_the_list(self):
         dist = self.package()
-        release.finish("csv", dist, self.root)
+        release.finish("csv", dist, root=self.root)
         subprocess.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"], cwd=dist, check=True)
         sums = dict(reversed(line.split()) for line in pathlib.Path(dist, "SHA256SUMS").read_text().splitlines())
         one = json.loads(pathlib.Path(dist, "release.json").read_text())
@@ -201,18 +201,31 @@ class PackageTests(Temporary):
         self.assertEqual(sorted(entry["files"]), sorted(release.TARGETS))
         self.assertEqual({f["name"]: f["sha256"] for f in entry["files"].values()}, sums)
         # Again, over what is there now.
-        release.finish("csv", dist, self.root)
+        release.finish("csv", dist, root=self.root)
 
     def test_a_missing_or_extra_archive_stops_the_release(self):
         dist = self.package()
         extra = pathlib.Path(dist, "stray.tar.gz")
         extra.write_text("x")
         with self.assertRaisesRegex(release.Refused, "stray"):
-            release.finish("csv", dist, self.root)
+            release.finish("csv", dist, root=self.root)
         extra.unlink()
         os.remove(f"{dist}/elver-connector-csv-0.1.1-aarch64-unknown-linux-gnu.tar.gz")
         with self.assertRaisesRegex(release.Refused, "aarch64"):
-            release.finish("csv", dist, self.root)
+            release.finish("csv", dist, root=self.root)
+
+    def test_a_trial_has_no_archives_for_macs(self):
+        dist = self.package()
+        for target in release.TARGETS:
+            if "darwin" in target:
+                os.remove(f"{dist}/elver-connector-csv-0.1.1-{target}.tar.gz")
+        with self.assertRaisesRegex(release.Refused, "darwin"):
+            release.finish("csv", dist, root=self.root)
+        release.finish("csv", dist, "linux", self.root)
+        files = json.loads(pathlib.Path(dist, "release.json").read_text())["release"]["files"]
+        self.assertEqual(sorted(files), sorted(t for t in release.TARGETS if "linux" in t))
+        with self.assertRaisesRegex(release.Refused, "unknown systems"):
+            release.finish("csv", dist, "", self.root)
 
 
 class LicenceTests(unittest.TestCase):

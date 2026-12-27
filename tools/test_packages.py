@@ -25,7 +25,7 @@ class Released(test_release.Temporary):
         dist = pathlib.Path(self.root, f"dist-{name}")
         for target in release.TARGETS:
             release.package(name, target, f"{self.root}/bins", f"{self.root}/lic", str(dist), self.root)
-        release.finish(name, str(dist), self.root)
+        release.finish(name, str(dist), root=self.root)
         return dist
 
 

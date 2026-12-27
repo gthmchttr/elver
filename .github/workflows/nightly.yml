@@ -74,6 +74,9 @@ jobs:
           cd "connectors/$CONNECTOR"
           cargo test --release --locked --test conformance -- --nocapture
 
+  macos:
+    uses: ./.github/workflows/macos.yml
+
   newest-core:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -160,7 +163,7 @@ jobs:
   # The only job that may write, and it runs none of the project's dependencies.
   report:
     if: ${{ !cancelled() }}
-    needs: [plan, conformance, newest-core, newest, measure, coverage, advisories]
+    needs: [plan, conformance, macos, newest-core, newest, measure, coverage, advisories]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
