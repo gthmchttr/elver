@@ -10,7 +10,7 @@ use elver_sdk::cancel::HookGuard;
 use elver_sdk::protocol::{ColumnType, Field, Schema, SchemaChange, Slot, StreamId, StreamLoad};
 use elver_sdk::sql::{
     alteration, definitions, hash, list, literal, quote, swap, Apply, Dialect, SqlTarget, Stage,
-    Table,
+    Table, Tally,
 };
 use elver_sdk::{ByStream, Cancel, Error, ErrorClass, Result, Sink, StageWriter, Target};
 use std::collections::{HashMap, HashSet};
@@ -77,26 +77,6 @@ struct Shared {
     connection: Connection,
     /// A `COPY` into the target is under way.
     copying: bool,
-}
-
-/// What the server said about the rows of one staging table. Every table has its own, so a lane
-/// that outlives its table cannot add to the next one of that name.
-#[derive(Default)]
-struct Tally {
-    rows: u64,
-    /// Lanes that have not finished. One that failed stays here, because its rows may be there.
-    open: u32,
-}
-
-impl Tally {
-    fn finish(&mut self, rows: u64) {
-        self.rows += rows;
-        self.open -= 1;
-    }
-
-    fn rows(&self) -> Option<u64> {
-        (self.open == 0).then_some(self.rows)
-    }
 }
 
 fn table(stream: &StreamId) -> Table {
@@ -358,7 +338,7 @@ impl Dialect for Db {
         let copy = format!("COPY {} ({names}) FROM STDIN (FORMAT binary)", stage.table.sql());
         let tally = self.tallies.get(&stage.table).cloned();
         if let Some(tally) = &tally {
-            tally.lock().map_err(|_| poisoned())?.open += 1;
+            tally.lock().map_err(|_| poisoned())?.start();
         }
         let (to, guard) = if stage.direct {
             self.start_direct(&copy)?;
@@ -521,7 +501,7 @@ impl Dialect for Db {
         let wants_swap = *self.direct.lock().map_err(|_| poisoned())? == Some(Direct::Swap);
         if wants_swap && self.data.as_ref() == Some(&load.target) {
             self.execute(&format!("LOCK TABLE {}", load.target.sql()), &[])?;
-            if self.is(&empty, &[])? && self.can_swap(&load.target)? {
+            if self.is(&empty, &[])? && self.can_swap(&load.staged, &load.target)? {
                 return swap(self, &load.staged, &load.target);
             }
         }
@@ -555,7 +535,7 @@ impl Dialect for Db {
 
     /// Only if the target has nothing but its columns and rows. Whatever else belongs to a table,
     /// or refers to it, would be lost with it or stay with the old one.
-    fn can_swap(&mut self, target: &Table) -> Result<bool> {
+    fn can_swap(&mut self, _: &Table, target: &Table) -> Result<bool> {
         let relation = self.find(target)?;
         let created = self.created.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         // Some builds of the server note a version of their own (`pg_attver`) in the options of every
@@ -728,21 +708,5 @@ impl StageWriter for Lane {
             }
         }
         Ok(self.rows)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Tally;
-
-    #[test]
-    fn a_lane_that_never_finished_makes_the_number_unknown() {
-        let mut tally = Tally::default();
-        assert_eq!(tally.rows(), Some(0));
-        tally.open += 2;
-        tally.finish(5);
-        assert_eq!(tally.rows(), None);
-        tally.finish(7);
-        assert_eq!(tally.rows(), Some(12));
     }
 }

@@ -413,7 +413,8 @@ impl<D: Dialect> Inner<D> {
             WriteMode::Merge => false,
         };
         let batches = convert::to_arrow(&schema);
-        Ok(Stage { table, target, batches, schema, durable, direct: false })
+        let key = if load.mode == WriteMode::Merge { load.key.clone() } else { vec![] };
+        Ok(Stage { table, target, batches, schema, durable, key, direct: false })
     }
 
     /// Where this chunk is staged.
@@ -732,7 +733,7 @@ impl<D: Dialect> Inner<D> {
         };
         check_history(load, &now, &self.places[i].label)?;
         let (changes, after) = fit(schema, &now, &load.alter)?;
-        if swap && same_columns(schema, &after) && self.db.can_swap(&table)? {
+        if swap && same_columns(schema, &after) && self.db.can_swap(from, &table)? {
             let (changes, relaxed) = relax(schema, &now);
             work.steps.extend(alter(from, schema.clone(), &relaxed, changes));
             work.swap = Some(from.clone());

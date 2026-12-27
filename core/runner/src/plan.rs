@@ -924,6 +924,8 @@ mod tests {
         let same = ["public.orders", "billing.orders", "billing.paid"];
         assert_eq!(targets(&postgres, &all), same);
         assert_eq!(targets(&with(None, false), &all), same);
+        let mysql = Capabilities { default_in_settings: true, ..with(None, false) };
+        assert_eq!(targets(&mysql, &all), ["orders", "billing.orders", "billing.paid"]);
         assert_eq!(targets(&duckdb, &all), ["main.orders", "billing.orders", "billing.paid"]);
         assert_eq!(targets(&sqlite, &all), ["orders", "billing_orders", "billing_paid"]);
 

@@ -40,6 +40,7 @@ mod filter;
 mod params;
 mod pending;
 mod ranges;
+mod tally;
 mod target;
 mod window;
 
@@ -48,6 +49,7 @@ pub use dialect::{Ddl, Dialect, Stage, Swap};
 pub use filter::Where;
 pub use params::{named, positional};
 pub use ranges::{cuts, ranges};
+pub use tally::Tally;
 pub use target::{swap, SqlTarget};
 pub use window::{condition, Cursor};
 
