@@ -14,11 +14,12 @@ use rustls::{
 use std::path::Path;
 use std::sync::Arc;
 
-/// `protocol` is the name that some systems want to hear before they talk.
-pub fn config(server: &Server, protocol: Option<&[u8]>) -> Result<ClientConfig> {
+/// `protocol` is the name that some systems want to hear before they talk. With `old`, certificates
+/// that nobody checks may be of the first version.
+pub fn config(server: &Server, protocol: Option<&[u8]>, old: bool) -> Result<ClientConfig> {
     let provider = Arc::new(default_provider());
     let failed = |e: rustls::Error| Error::config(format!("TLS cannot be set up: {e}"));
-    let verifier = Arc::new(Verifier::new(server, provider.clone())?);
+    let verifier = Arc::new(Verifier::new(server, provider.clone(), old)?);
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(failed)?
@@ -56,14 +57,17 @@ struct Verifier {
     /// itself, and naming that very certificate means trusting it.
     named: Vec<CertificateDer<'static>>,
     algorithms: WebPkiSupportedAlgorithms,
+    /// Accept certificates that cannot be read, because they are of the first version. Only if they
+    /// are not checked.
+    old: bool,
 }
 
 impl Verifier {
-    fn new(server: &Server, provider: Arc<CryptoProvider>) -> Result<Self> {
+    fn new(server: &Server, provider: Arc<CryptoProvider>, old: bool) -> Result<Self> {
         let algorithms = provider.signature_verification_algorithms;
         let mode = server.tls;
         if !matches!(mode, Tls::VerifyCa | Tls::VerifyFull) {
-            return Ok(Self { mode, chain: None, named: vec![], algorithms });
+            return Ok(Self { mode, chain: None, named: vec![], algorithms, old });
         }
         let mut roots = RootCertStore::empty();
         let named = match &server.root_cert {
@@ -83,7 +87,21 @@ impl Verifier {
         let chain = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .map_err(|e| Error::config(format!("TLS cannot be set up: {e}")))?;
-        Ok(Self { mode, chain: Some(chain), named, algorithms })
+        Ok(Self { mode, chain: Some(chain), named, algorithms, old: false })
+    }
+
+    fn read(
+        &self,
+        checked: Result<HandshakeSignatureValid, rustls::Error>,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        match checked {
+            Err(rustls::Error::InvalidCertificate(CertificateError::Other(why)))
+                if self.old && why.0.to_string() == "UnsupportedCertVersion" =>
+            {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            checked => checked,
+        }
     }
 }
 
@@ -118,7 +136,7 @@ impl ServerCertVerifier for Verifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+        self.read(rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms))
     }
 
     fn verify_tls13_signature(
@@ -127,7 +145,7 @@ impl ServerCertVerifier for Verifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+        self.read(rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms))
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

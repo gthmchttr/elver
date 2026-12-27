@@ -13,7 +13,7 @@ mod stream;
 #[cfg(feature = "net")]
 mod tls;
 #[cfg(feature = "net")]
-pub use stream::Stream;
+pub use stream::{Duplex, Stream, Wrap};
 
 /// The names and meanings are those of Postgres, for every server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

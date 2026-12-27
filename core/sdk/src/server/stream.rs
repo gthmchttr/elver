@@ -81,6 +81,13 @@ enum Kind {
 
 pub struct Stream(Kind);
 
+/// Whatever can be read and written.
+pub trait Duplex: Read + Write {}
+impl<T: Read + Write> Duplex for T {}
+
+/// Puts what is said until both sides have a key into packets of the system's own.
+pub type Wrap = for<'a> fn(&'a mut dyn Duplex) -> Box<dyn Duplex + 'a>;
+
 impl Server {
     /// Opens a socket. A host that starts with `/` is one of this machine, at `local`. Reading
     /// fails after `connect_timeout` until [`Stream::set_read_timeout`] says otherwise.
@@ -181,14 +188,35 @@ impl Stream {
         host: &(String, u16),
         protocol: Option<&[u8]>,
     ) -> Result<Self> {
+        let config = tls::config(server, protocol, false)?;
+        self.shake_hands(server, host, config, |socket| Box::new(socket))
+    }
+
+    /// Like [`encrypt`](Self::encrypt), for systems whose protocol goes on until both have a key.
+    ///
+    /// Where `sslmode` has nobody check the certificate, it may be of the first version, which no
+    /// signature can be checked with. SQL Server makes such a one for itself. So
+    /// [`certificate`](Self::certificate) proves nothing here: do not bind a login to it.
+    pub fn encrypt_within(self, server: &Server, host: &(String, u16), wrap: Wrap) -> Result<Self> {
+        self.shake_hands(server, host, tls::config(server, None, true)?, wrap)
+    }
+
+    fn shake_hands(
+        self,
+        server: &Server,
+        host: &(String, u16),
+        config: rustls::ClientConfig,
+        wrap: Wrap,
+    ) -> Result<Self> {
         let Kind::Plain(socket) = self.0 else { return Err(Error::fatal("encrypted twice")) };
         let name = ServerName::try_from(host.0.trim_end_matches('.').to_string())
             .map_err(|_| Error::config(format!("{:?} is not a name that TLS can check", host.0)))?;
-        let connection = ClientConnection::new(Arc::new(tls::config(server, protocol)?), name)
+        let connection = ClientConnection::new(Arc::new(config), name)
             .map_err(|e| Error::config(format!("TLS cannot be set up: {e}")))?;
         let mut stream = StreamOwned::new(connection, socket);
+        let mut wrapped = wrap(&mut stream.sock);
         while stream.conn.is_handshaking() {
-            stream.conn.complete_io(&mut stream.sock).map_err(|e| {
+            stream.conn.complete_io(&mut wrapped).map_err(|e| {
                 let certificate = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
                 match certificate {
                     Some(e) => Error::config(format!(
@@ -200,7 +228,16 @@ impl Stream {
                 }
             })?;
         }
+        drop(wrapped);
         Ok(Self(Kind::Tls(Box::new(stream))))
+    }
+
+    /// Goes on without encryption, if both sides have agreed that only the login needs it.
+    pub fn decrypt(self) -> Self {
+        match self.0 {
+            Kind::Tls(s) => Self(Kind::Plain(s.sock)),
+            plain => Self(plain),
+        }
     }
 
     fn socket(&self) -> &Socket {
