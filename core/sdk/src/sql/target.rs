@@ -408,12 +408,15 @@ impl<D: Dialect> Inner<D> {
         };
         let durable = match load.mode {
             WriteMode::Replace => true,
+            // The connection is busy with the rows, and the target is there.
+            WriteMode::Append if self.direct.is_some() => false,
             // A new table is not worth copying either, see `pending`.
             WriteMode::Append => self.separate() && !self.db.exists(&target)?,
             WriteMode::Merge => false,
         };
         let batches = convert::to_arrow(&schema);
-        Ok(Stage { table, target, batches, schema, durable, direct: false })
+        let key = if load.mode == WriteMode::Merge { load.key.clone() } else { vec![] };
+        Ok(Stage { table, target, batches, schema, durable, key, direct: false })
     }
 
     /// Where this chunk is staged.
@@ -732,7 +735,7 @@ impl<D: Dialect> Inner<D> {
         };
         check_history(load, &now, &self.places[i].label)?;
         let (changes, after) = fit(schema, &now, &load.alter)?;
-        if swap && same_columns(schema, &after) && self.db.can_swap(&table)? {
+        if swap && same_columns(schema, &after) && self.db.can_swap(from, &table)? {
             let (changes, relaxed) = relax(schema, &now);
             work.steps.extend(alter(from, schema.clone(), &relaxed, changes));
             work.swap = Some(from.clone());

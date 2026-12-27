@@ -15,6 +15,7 @@ on:
           - csv
           - duckdb
           - json
+          - mysql
           - parquet
           - postgres
           - sqlite

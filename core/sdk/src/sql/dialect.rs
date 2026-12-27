@@ -14,6 +14,8 @@ pub struct Stage {
     pub batches: SchemaRef,
     /// May become the target itself, or be needed after a crash: do not make it unlogged.
     pub durable: bool,
+    /// Of a merge: the columns that identify a row, which is a good reason to index them.
+    pub key: Vec<String>,
     /// `table` is the target and its rows belong to the transaction already open. See
     /// [`Dialect::direct`].
     pub direct: bool,
@@ -224,8 +226,9 @@ pub trait Dialect: Send + 'static {
     }
     /// Can this target be dropped and another table renamed to it, without breaking or changing
     /// what depends on it: views, grants, foreign keys, indexes, triggers? Otherwise a replace
-    /// empties and refills it. Not asked if the columns differ, because then it cannot.
-    fn can_swap(&mut self, _target: &Table) -> Result<bool> {
+    /// empties and refills it. Not asked if the columns differ, because then it cannot. `new` is the
+    /// table that would take its place.
+    fn can_swap(&mut self, _new: &Table, _target: &Table) -> Result<bool> {
         Ok(false)
     }
     /// Puts `new` in the place of `target`, which may not exist. To do this in

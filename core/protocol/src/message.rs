@@ -254,6 +254,9 @@ pub struct Capabilities {
     /// The namespace that is meant where none is given, as `public` in Postgres.
     #[serde(default)]
     pub default_namespace: Option<String>,
+    /// The settings name it instead, such as the database in a URL. Streams in it have none then.
+    #[serde(default)]
+    pub default_in_settings: bool,
     /// As a sink it has no namespaces, so they become a part of the name.
     #[serde(default)]
     pub flat: bool,

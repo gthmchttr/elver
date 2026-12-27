@@ -42,3 +42,27 @@ ready = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 environment = { POSTGRES_PASSWORD = "secret" }
 macos = "tools/postgres-macos.sh"
 args = ["-c", "wal_level=logical", "-c", "max_connections=300", "-c", "max_replication_slots=60", "-c", "max_wal_senders=60"]
+
+[[connector]]
+name = "mysql"
+path = "connectors/mysql"
+
+[[connector.service]]
+image = "mysql"
+versions = ["8.4", "9.7"]
+port = 3306
+variable = "ELVER_TEST_MYSQL"
+url = "mysql://root:secret@127.0.0.1:3306"
+ready = ["mysqladmin", "ping", "-h", "127.0.0.1"]
+environment = { MYSQL_ROOT_PASSWORD = "secret" }
+args = ["--local-infile=ON", "--max-connections=500", "--loose-mysql-native-password=ON"]
+
+[[connector.service]]
+image = "mariadb"
+versions = ["10.11", "11.4", "11.8", "12.3"]
+port = 3306
+variable = "ELVER_TEST_MARIADB"
+url = "mysql://root:secret@127.0.0.1:3306"
+ready = ["mariadb-admin", "ping", "-h", "127.0.0.1"]
+environment = { MARIADB_ROOT_PASSWORD = "secret" }
+args = ["--local-infile=ON", "--max-connections=500"]

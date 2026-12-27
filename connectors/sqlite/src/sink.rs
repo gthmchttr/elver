@@ -734,7 +734,7 @@ impl Dialect for Sqlite {
 
     /// Only a table that is nothing but the columns we would give it can be dropped without losing
     /// something. Views and foreign keys name their tables, so they find the new one.
-    fn can_swap(&mut self, target: &Table) -> Result<bool> {
+    fn can_swap(&mut self, _: &Table, target: &Table) -> Result<bool> {
         let info = self.existing(target)?;
         let extras = "SELECT (SELECT count(*) FROM pragma_index_list($1)) + (SELECT count(*) \
                       FROM sqlite_schema WHERE type = 'trigger' AND lower(tbl_name) = lower($1))";

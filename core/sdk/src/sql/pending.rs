@@ -37,6 +37,10 @@ impl<D: Dialect> Inner<D> {
     /// Commits the targets from `first` on: one before it was appended to directly, in the
     /// transaction that is open.
     pub(super) fn commit_separately(&mut self, first: usize, spec: &CommitSpec) -> Result<()> {
+        // Until then the connection is busy with the rows.
+        if first > 0 {
+            self.finish_direct(spec)?;
+        }
         for i in first..self.places.len() {
             let stage = self.stage_of(i, spec)?;
             self.check_staged(i, &stage, spec).map_err(|e| self.about(i, e))?;
@@ -70,9 +74,8 @@ impl<D: Dialect> Inner<D> {
             swaps.push(Swap { new, target, old });
         }
 
-        match first {
-            0 => self.db.begin()?,
-            _ => self.finish_direct(spec)?,
+        if first == 0 {
+            self.db.begin()?;
         }
         for (i, work) in works.iter().enumerate() {
             let mut steps = work.steps.iter().filter(|s| !s.changes_table());

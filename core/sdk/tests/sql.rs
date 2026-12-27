@@ -294,7 +294,7 @@ impl Dialect for Sqlite {
         self.step(|_| Ok(()))?;
         Ok(self.added.swap(0, SeqCst).into())
     }
-    fn can_swap(&mut self, _: &Table) -> Result<bool> {
+    fn can_swap(&mut self, _: &Table, _: &Table) -> Result<bool> {
         Ok(self.switches.lock().unwrap().swap)
     }
     fn sort_key(&self, column: &str, ty: &ColumnType) -> String {
@@ -1729,7 +1729,7 @@ fn a_dialect_that_adds_nothing_speaks_standard_sql() {
     ];
     assert_eq!(plain.statements, expected);
     // Without proof that it can, it takes the slower and safer way.
-    assert!(!plain.can_swap(&table).unwrap());
+    assert!(!plain.can_swap(&table, &table).unwrap());
     assert!(!plain.direct(&simple(WriteMode::Append)));
     plain.finish_direct(&table).unwrap_err();
     // Whether a commit without an answer happened is not for the dialect to guess.

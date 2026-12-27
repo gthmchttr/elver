@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Postgres, SQLite and DuckDB each have a connector that is both source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Postgres, MySQL (also for MariaDB), SQLite and DuckDB each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, Windows.
 
@@ -72,7 +72,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 
 | Sink | Replace | Append | Merge |
 |---|---|---|---|
-| Postgres, DuckDB, SQLite | yes | yes | yes |
+| Postgres, DuckDB, SQLite, MySQL | yes | yes | yes |
 | CSV/JSON/Parquet directory | yes | yes, as new files | refused |
 | CSV/JSON/Parquet single file | yes | refused | refused |
 
@@ -99,7 +99,9 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **Parquet:** a connector of its own, so every source can write it without having it built in, and it can be read as well. Writing in a second process costs at most about 0.2 s for each GB in memory. Each lane encodes whole row groups; joining chunks copies them. Reading skips row groups by their statistics.
 - **Postgres (15–19, direct connection):** binary `COPY`. Append is one direct `COPY` in the committing transaction. Replace loads a logged table and swaps it by rename, unless views, grants or foreign keys depend on the target (a rename leaves views reading the old table); then truncate and insert. Merge uses unlogged staging, whose count is checked inside the commit because it is emptied by a server crash.
 - **Postgres change capture:** logical replication with `pgoutput`; the slot advances on acknowledge. Needs `wal_level=logical`.
+- **MySQL and MariaDB:** `LOAD DATA LOCAL`, or many rows in one `INSERT` where the server does not allow it. DDL ends a transaction there, so tables are made and changed before it. Append and merge commit in one transaction; a new table and a replace commit with one `RENAME TABLE`, and a mark in the comment of the table says so. The connector speaks the protocol itself: the available client decodes each value on its own, and brings a second TLS.
 - **SQLite:** one writer, one transaction.
+- **MySQL** changes would come from its binary log, which the connector does not read yet.
 - **SQLite and DuckDB** keep no change log, so resuming is a declared limit there; use a cursor.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.
 

@@ -697,8 +697,11 @@ dependencies = [
  "arrow",
  "elver-protocol",
  "rusqlite",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
+ "socket2",
 ]
 
 [[package]]

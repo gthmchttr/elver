@@ -148,7 +148,7 @@ impl DuckDb {
         }
         let any =
             format!("SELECT CAST(count(*) AS VARCHAR) FROM (FROM {} LIMIT 1)", load.target.sql());
-        Ok(self.count(&any, &[])? == 0 && self.can_swap(&load.target)?)
+        Ok(self.count(&any, &[])? == 0 && self.can_swap(&load.staged, &load.target)?)
     }
 
     fn mark_numeric(&mut self, table: &Table, column: &str) -> Result<()> {
@@ -328,7 +328,7 @@ impl Dialect for DuckDb {
     /// Only a table that is nothing more than its columns can be swapped without losing something:
     /// keys, checks, indexes, defaults, comments and the user's own types would go with it. Views
     /// name their tables, so they read the new one.
-    fn can_swap(&mut self, target: &Table) -> Result<bool> {
+    fn can_swap(&mut self, _: &Table, target: &Table) -> Result<bool> {
         let columns = self.columns(target)?;
         let ours = |c: &Column| {
             let ty = types::target(&c.duck, c.comment.as_deref());

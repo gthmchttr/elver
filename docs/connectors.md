@@ -6,7 +6,7 @@ Written for AI agents, and useful to people. Read `core/sdk/src/traits.rs` first
 1. **One project per system** in `connectors/<name>/`, with its own `Cargo.lock`, building one program, `elver-connector-<name>`, that is both source and sink.
 2. **Support every `Feature`.** If the system makes one impossible, declare it with `Capabilities::limit` and a reason a user would understand. Being hard, slow or unfinished is not a reason.
 3. **Describe every setting** with a type, a default where a sensible one exists, and one line of help. Mark passwords, tokens and URLs containing them `secret()`. Give numbers their limits with `between` or `at_least`, so that wrong ones are refused the same way everywhere. Users can set each of them for single streams, unless it is marked `shared()`: do that only for what belongs to the connection or the whole database. Read shared settings with `config.all()` and all others with `config.each(…)`, which gives the right ones for a stream with `of(stream)`. File connectors get this from `elver-files`.
-4. **Say what the system calls its tables.** `default_namespace` is the one meant where none is given, as `public` in Postgres. A sink without namespaces sets `flat`, and gets `sales_orders` for `sales.orders`.
+4. **Say what the system calls its tables.** `default_namespace` is the one meant where none is given, as `public` in Postgres. If the settings name it, as the database in a URL, set `default_in_settings`, and give and take streams in it without a namespace. A sink without namespaces sets `flat`, and gets `sales_orders` for `sales.orders`.
 5. **Never write to stdout.** It carries the protocol. Log to stderr, without secrets or row contents.
 
 ## What is already there
@@ -16,7 +16,7 @@ Look here before writing any of it again. What two connectors need belongs in on
 |---|---|
 | Any connector | `LaneWriter::rows` for typed rows, `convert` for types, `ColumnType::parse` for types that users write, `reject` for bad rows and their content |
 | A database in one file | `file` for the setting `path` and `Sink::check` |
-| A connector to a database server | `server::System`: the settings `url`, `host`, `user`, `sslmode` and so on, and what they mean. Check certificates as `server::Tls` says; `read` hands over the URL parameters that only your system has |
+| A connector to a database server | `server::System`: the settings `url`, `host`, `user`, `sslmode` and so on, and what they mean. Check certificates as `server::Tls` says; `read` hands over the URL parameters that only your system has. If it speaks its protocol itself, `server::Stream` (feature `net`) is the connection, with hosts, sockets, encryption and cancelling |
 | A SQL source | `sql::Where` for the setting `where`, `sql::Cursor` for what can be a cursor, `sql::condition` for the rows of a window, `sql::not_own` to leave out Elver's own tables, `sql::cuts` and `ranges` for partitions by a number, `sql::quote` and `literal` |
 | A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks, columns that stay nullable. Implement `sql::Dialect`, with `sql::definitions` and `alteration` where its SQL differs, `sql::swap` to replace a table in `append`, `sql::hash` for names that must not change, and `sql::named` or `positional` if parameters are not written `$1` |
 | A source of files | `elver_files::open` for finding, resuming, keys and plans, `cursor` for windows. For text also `source::Format`, which does all the rest |

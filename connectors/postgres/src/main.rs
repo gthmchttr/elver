@@ -1,5 +1,6 @@
 //! PostgreSQL 15 to 19, as a source and a sink. See docs/connectors.md for the rules.
 
+mod bind;
 mod catalog;
 mod cdc;
 mod changes;
@@ -11,7 +12,6 @@ mod settings;
 mod sink;
 mod source;
 mod text;
-mod tls;
 mod types;
 mod wire;
 

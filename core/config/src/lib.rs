@@ -150,12 +150,14 @@ impl Pipeline {
 ///
 /// The default namespace of the source becomes that of the destination: `public.orders` of Postgres
 /// is `main.orders` in DuckDB. A destination without namespaces gets `orders`, and `sales_orders` for
-/// `sales.orders`. One that knows no default, such as a folder, keeps every name.
+/// `sales.orders`, and `orders` in the database of the URL if that is where its default comes from.
+/// One that knows no default, such as a folder, keeps every name.
 #[derive(Debug, Clone, Default)]
 pub struct Names {
     source: Option<String>,
     sink: Option<String>,
     flat: bool,
+    in_settings: bool,
 }
 
 impl Names {
@@ -164,6 +166,7 @@ impl Names {
             source: source.default_namespace.clone(),
             sink: sink.default_namespace.clone(),
             flat: sink.flat,
+            in_settings: sink.default_in_settings,
         }
     }
 
@@ -174,6 +177,7 @@ impl Names {
             (_, true) if default => (None, name.clone()),
             (_, true) => (None, format!("{namespace}_{name}")),
             (Some(sink), _) if default => (Some(sink.clone()), name.clone()),
+            (None, _) if default && self.in_settings => (None, name.clone()),
             _ => return source.clone(),
         };
         StreamId { namespace, name }
@@ -275,7 +279,7 @@ mod tests {
                     - all: { to: { x: 1 } }\n- billing.*: { to: { x: 2 } }\n\
                     - public.orders: { to: { x: 3 } }\n- billing.paid: { as: paid, to: { x: 4 } }\n";
         let pipeline = Pipeline::parse(text, "p", |_| None).unwrap();
-        let names = Names { source: Some("public".into()), sink: None, flat: true };
+        let names = Names { source: Some("public".into()), flat: true, ..Names::default() };
         let id = |name: &str| StreamId { namespace: None, name: name.into() };
         let found = |role, name: &str| {
             let Request::Configure { streams, .. } = pipeline.configure(role, &names) else {
