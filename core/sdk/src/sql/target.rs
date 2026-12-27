@@ -1,4 +1,6 @@
-use super::{hash, quote, Apply, Assign, Dialect, Stage, Table, KEPT, POSITION, RECEIPTS, STAGING};
+use super::{
+    hash, quote, Apply, Assign, Dialect, Stage, Table, KEPT, PENDING, POSITION, RECEIPTS, STAGING,
+};
 use crate::protocol::*;
 use crate::{convert, Cancel, StageWriter, Target};
 use arrow::array::{Array, ArrayRef, Int64Array};
@@ -17,24 +19,25 @@ const OURS: &str = "\"pipeline\" = $1 AND \"target\" = $2";
 /// A [`Target`] for any database with a [`Dialect`].
 pub struct SqlTarget<D>(Mutex<Inner<D>>);
 
-struct Inner<D> {
-    db: D,
-    pipeline: String,
-    run_id: String,
-    places: Vec<Place>,
+pub(super) struct Inner<D> {
+    pub db: D,
+    pub pipeline: String,
+    pub run_id: String,
+    pub places: Vec<Place>,
     loads: Vec<StreamLoad>,
     /// Staging tables by chunk and stream.
     stages: HashMap<(u32, u32), Stage>,
     /// The chunk that is being written straight into the target, in a transaction already open.
     direct: Option<u32>,
-    /// A transaction may still be open, so nothing this connection says can be trusted.
-    broken: bool,
+    /// A transaction may still be open, or a commit half recorded, so nothing this connection says
+    /// can be trusted.
+    pub broken: bool,
 }
 
-struct Place {
-    table: Table,
+pub(super) struct Place {
+    pub table: Table,
     /// Names the target in receipts.
-    label: String,
+    pub label: String,
     /// Starts the name of every staging table of this target, in any run.
     prefix: String,
     /// Where a replace collects its chunks until the last one.
@@ -42,7 +45,7 @@ struct Place {
 }
 
 /// One step from the staged rows to the target.
-enum Step {
+pub(super) enum Step {
     Create {
         table: Table,
         schema: Schema,
@@ -65,13 +68,19 @@ enum Step {
     Count(Table, u64),
 }
 
+impl Step {
+    pub fn changes_table(&self) -> bool {
+        matches!(self, Self::Create { .. } | Self::Alter { .. } | Self::AddKey { .. })
+    }
+}
+
 /// What one target needs, in this order.
 #[derive(Default)]
-struct Work {
-    steps: Vec<Step>,
+pub(super) struct Work {
+    pub steps: Vec<Step>,
     /// Takes the place of the target.
-    swap: Option<Table>,
-    drops: Vec<Table>,
+    pub swap: Option<Table>,
+    pub drops: Vec<Table>,
 }
 
 fn lock_again() -> Error {
@@ -90,7 +99,7 @@ impl<D: Dialect> SqlTarget<D> {
                 check_name(&db, "schema", n)?;
             }
             let name = table.name.to_lowercase();
-            if name == RECEIPTS || name.starts_with(STAGING) {
+            if [RECEIPTS, PENDING].contains(&&*name) || name.starts_with(STAGING) {
                 return Err(Error::config(format!("table name {name:?} is reserved")));
             }
             let mut label = table.label();
@@ -117,10 +126,17 @@ impl<D: Dialect> SqlTarget<D> {
             direct: None,
             broken: false,
         };
-        for i in 0..inner.places.len() {
-            inner.create_receipts(i)?;
-            inner.clear_dead_staging(i)?;
+        let places = 0..inner.places.len();
+        places.clone().try_for_each(|i| inner.create_receipts(i))?;
+        if inner.separate() {
+            places.clone().try_for_each(|i| inner.create_pending(i))?;
+            inner.settle().map_err(|e| match e.class {
+                // Nobody waits for the outcome of this one: the next to take the lock settles it.
+                ErrorClass::CommitUnknown => Error::new(ErrorClass::Transient, e.message),
+                _ => e,
+            })?;
         }
+        places.clone().try_for_each(|i| inner.clear_dead_staging(i))?;
         Ok(Self(Mutex::new(inner)))
     }
 
@@ -153,11 +169,7 @@ impl<D: Dialect> Target for SqlTarget<D> {
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
         let mut inner = self.inner()?;
         let streams = inner.places.len();
-        let find = |i| {
-            let which = format!("AND run_id = $3 AND chunk = {chunk}");
-            inner.receipt(i, &which, &[run_id])
-        };
-        (0..streams).map(find).collect()
+        (0..streams).map(|i| inner.receipt(i, run_id, chunk)).collect()
     }
 
     fn prepare(&self, streams: &[StreamLoad], _: &[SchemaRef]) -> Result<()> {
@@ -179,9 +191,9 @@ impl<D: Dialect> Target for SqlTarget<D> {
     fn writer(&self, slot: Slot, cancel: &Cancel) -> Result<Box<dyn StageWriter>> {
         let mut inner = self.inner()?;
         let load = inner.load(slot.stream as usize)?;
-        let stage = match inner.stages.get(&(slot.chunk, slot.stream)) {
-            Some(stage) => stage.clone(),
-            None if inner.goes_direct(&load) => inner.open_direct(slot, &load)?,
+        let stage = match inner.stages.get(&(slot.chunk, slot.stream)).cloned() {
+            Some(stage) => stage,
+            None if inner.goes_direct(&load)? => inner.open_direct(slot, &load)?,
             None => {
                 let stage = inner.stage(slot.stream as usize, slot.chunk, &load)?;
                 inner.db.create_stage(&stage)?;
@@ -208,12 +220,12 @@ impl<D: Dialect> Target for SqlTarget<D> {
 
     fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
         let mut inner = self.inner()?;
-        let done = inner.apply(spec).and_then(|()| inner.db.commit());
+        let done = inner.apply(spec);
         // Rows written directly are either in the target now or gone.
         inner.direct = None;
         if let Err(e) = done {
             // Otherwise a later lookup could see a receipt that was never committed.
-            inner.broken = inner.db.rollback().is_err();
+            inner.broken |= inner.db.rollback().is_err();
             return Err(e);
         }
         inner.stages.retain(|(chunk, _), _| *chunk != spec.chunk);
@@ -255,45 +267,59 @@ impl<D: Dialect> Inner<D> {
         created
     }
 
-    /// `which` may use parameters from `$3`.
-    fn receipt(&mut self, i: usize, which: &str, more: &[&str]) -> Result<Option<CommitReceipt>> {
-        let text = |column| self.db.as_text(column);
-        let (chunk, last, rows) = (text("\"chunk\""), text("\"last\""), text("\"rows\""));
-        let sql = format!(
-            "SELECT \"run_id\", {chunk}, {last}, {rows}, \"state\" FROM {} WHERE {OURS} {which}",
-            self.receipts(i).sql()
-        );
+    /// What [`parse_receipt`] reads.
+    pub(super) fn receipt_columns(&self) -> String {
+        let [chunk, last, rows] = ["chunk", "last", "rows"].map(|c| self.db.as_text(&quote(c)));
+        format!("\"run_id\", {chunk}, {last}, {rows}, \"state\"")
+    }
+
+    /// The one for which `which` is true. It may use parameters from `$3`.
+    fn find_receipt(
+        &mut self,
+        i: usize,
+        which: &str,
+        more: &[&str],
+    ) -> Result<Option<CommitReceipt>> {
+        let (columns, table) = (self.receipt_columns(), self.receipts(i).sql());
+        let sql = format!("SELECT {columns} FROM {table} WHERE {OURS} AND {which}");
         let params = [&[&*self.pipeline, &*self.places[i].label], more].concat();
-        let Some(row) = self.db.query(&sql, &params)?.into_iter().next() else { return Ok(None) };
-        let bad = || Error::fatal(format!("table {RECEIPTS} contains an unreadable receipt"));
-        let row: Option<Vec<String>> = row.into_iter().collect();
-        let Ok([run_id, chunk, last, rows, state]) = <[String; 5]>::try_from(row.ok_or_else(bad)?)
-        else {
-            return Err(bad());
-        };
-        Ok(Some(CommitReceipt {
-            run_id,
-            chunk: chunk.parse().map_err(|_| bad())?,
-            last: ["1", "t", "true"].contains(&&*last.to_lowercase()),
-            rows: rows.parse().map_err(|_| bad())?,
-            state: serde_json::from_str(&state).map_err(|_| bad())?,
-        }))
+        let row = self.db.query(&sql, &params)?.into_iter().next();
+        row.map(|row| parse_receipt(row, RECEIPTS)).transpose()
+    }
+
+    pub(super) fn receipt(
+        &mut self,
+        i: usize,
+        run_id: &str,
+        chunk: u32,
+    ) -> Result<Option<CommitReceipt>> {
+        self.find_receipt(i, &format!("\"run_id\" = $3 AND \"chunk\" = {chunk}"), &[run_id])
     }
 
     fn last_receipt(&mut self, i: usize) -> Result<Option<CommitReceipt>> {
         let table = self.receipts(i).sql();
-        let newest = format!("AND \"seq\" = (SELECT max(\"seq\") FROM {table} WHERE {OURS})");
-        self.receipt(i, &newest, &[])
+        let newest = format!("\"seq\" = (SELECT max(\"seq\") FROM {table} WHERE {OURS})");
+        self.find_receipt(i, &newest, &[])
+    }
+
+    pub(super) fn write_own_receipt(&mut self, i: usize, r: &CommitReceipt) -> Result<()> {
+        let (pipeline, target) = (self.pipeline.clone(), self.places[i].label.clone());
+        self.write_receipt(&self.receipts(i), &pipeline, &target, r)
     }
 
     /// Fails if this chunk already has one: the primary key is the last line against a double load.
-    fn write_receipt(&mut self, i: usize, r: &CommitReceipt) -> Result<()> {
-        let table = self.receipts(i).sql();
-        let (pipeline, target) = (self.pipeline.clone(), self.places[i].label.clone());
+    pub(super) fn write_receipt(
+        &mut self,
+        table: &Table,
+        pipeline: &str,
+        target: &str,
+        r: &CommitReceipt,
+    ) -> Result<()> {
+        let table = table.sql();
         // Asked for on its own, because some databases refuse to read the table that they change.
         let newest = ["coalesce(max(\"seq\"), 0)".into()];
         let from = format!("{table} WHERE {OURS}");
-        let seq = self.numbers(&newest, &from, &[&pipeline, &target])?[0] + 1;
+        let seq = self.numbers(&newest, &from, &[pipeline, target])?[0] + 1;
         // As text, because not every database has a word for true.
         let last = u8::from(r.last);
         let sql = format!(
@@ -302,7 +328,7 @@ impl<D: Dialect> Inner<D> {
              VALUES ($1, $2, $3, $4, {}, '{last}', {}, {seq}, CURRENT_TIMESTAMP)",
             r.chunk, r.rows
         );
-        self.db.execute(&sql, &[&pipeline, &target, &r.run_id, &r.state.to_string()])?;
+        self.db.execute(&sql, &[pipeline, target, &r.run_id, &r.state.to_string()])?;
 
         // Only the newest receipt is ever continued from, and states can be large. Of the others, a
         // run may still ask whether they are there, and a replace needs all of its own at the end.
@@ -310,11 +336,11 @@ impl<D: Dialect> Inner<D> {
             "UPDATE {table} SET \"state\" = 'null' \
              WHERE {OURS} AND \"seq\" < {seq} AND \"state\" <> 'null'"
         );
-        self.db.execute(&sql, &[&pipeline, &target])?;
+        self.db.execute(&sql, &[pipeline, target])?;
         let Some(old) = seq.checked_sub(KEPT) else { return Ok(()) };
         let sql =
             format!("DELETE FROM {table} WHERE {OURS} AND \"seq\" <= {old} AND \"run_id\" <> $3");
-        self.db.execute(&sql, &[&pipeline, &target, &r.run_id])
+        self.db.execute(&sql, &[pipeline, target, &r.run_id])
     }
 
     /// Numbers from a query with one row.
@@ -360,34 +386,64 @@ impl<D: Dialect> Inner<D> {
         dead.iter().try_for_each(|t| self.db.drop_table(t))
     }
 
-    /// Every table gets a name that was never used before: MariaDB can lose its data files if it is
-    /// killed while names go from one table to another.
-    fn stage(&self, i: usize, chunk: u32, load: &StreamLoad) -> Result<Stage> {
+    /// A name that was never used before: MariaDB can lose its data files if it is killed while names
+    /// go from one table to another.
+    pub(super) fn unused(&self, i: usize) -> Table {
+        let place = &self.places[i];
+        place.table.sibling(format!("{}{:016x}", place.prefix, random()))
+    }
+
+    fn stage(&mut self, i: usize, chunk: u32, load: &StreamLoad) -> Result<Stage> {
         let mut schema = load.lane_schema()?;
         if load.mode == WriteMode::Merge {
             schema.fields.push(Field::new(POSITION, ColumnType::Int64, false));
         }
-        let replaces = load.mode == WriteMode::Replace;
-        // The first chunk of a replace stays where it is, and the others are added to it.
-        let prefix = match replaces && chunk == 0 {
-            true => self.collecting(i),
-            false => self.places[i].prefix.clone(),
+        let target = self.places[i].table.clone();
+        let table = match load.mode {
+            // The first chunk of a replace stays where it is, and the others are added to it.
+            WriteMode::Replace if chunk == 0 => {
+                target.sibling(format!("{}{:016x}", self.collecting(i), random()))
+            }
+            _ => self.unused(i),
         };
-        let place = &self.places[i].table;
-        Ok(Stage {
-            table: place.sibling(format!("{prefix}{:016x}", random())),
-            target: place.clone(),
-            batches: convert::to_arrow(&schema),
-            schema,
-            durable: replaces,
-            direct: false,
-        })
+        let durable = match load.mode {
+            WriteMode::Replace => true,
+            // A new table is not worth copying either, see `pending`.
+            WriteMode::Append => self.separate() && !self.db.exists(&target)?,
+            WriteMode::Merge => false,
+        };
+        let batches = convert::to_arrow(&schema);
+        Ok(Stage { table, target, batches, schema, durable, direct: false })
     }
 
-    fn goes_direct(&self, load: &StreamLoad) -> bool {
+    /// Where this chunk is staged.
+    pub(super) fn stage_of(&mut self, i: usize, spec: &CommitSpec) -> Result<Stage> {
+        let at = (spec.chunk, i as u32);
+        if let Some(stage) = self.stages.get(&at) {
+            return Ok(stage.clone());
+        }
+        // No lane wrote anything, but a replace must still empty the target.
+        let stage = self.stage(i, spec.chunk, &self.load(i)?)?;
+        self.db.create_stage(&stage)?;
+        // Otherwise it goes with the transaction if that fails.
+        if self.separate() {
+            self.stages.insert(at, stage.clone());
+        }
+        Ok(stage)
+    }
+
+    fn goes_direct(&mut self, load: &StreamLoad) -> Result<bool> {
         let simple = load.mode == WriteMode::Append && load.alter.is_empty() && !load.errors;
         // Rejected rows come after these, and wait in a table made before.
-        simple && self.loads.iter().filter(|l| !l.errors).count() == 1 && self.db.direct(load)
+        let alone = simple && self.loads.iter().filter(|l| !l.errors).count() == 1;
+        if alone && self.separate() && self.direct.is_none() {
+            // A new table would be there long before its rows, and can have them all at once.
+            let target = self.places[0].table.clone();
+            if !self.db.exists(&target)? {
+                return Ok(false);
+            }
+        }
+        Ok(alone && self.db.direct(load))
     }
 
     fn open_direct(&mut self, slot: Slot, load: &StreamLoad) -> Result<Stage> {
@@ -404,11 +460,13 @@ impl<D: Dialect> Inner<D> {
                     self.db.create_stage(&stage)?;
                     self.stages.insert((slot.chunk, i as u32), stage);
                 }
-                let opened = self.db.begin().and_then(|()| {
-                    let mut steps = vec![];
-                    self.fit_target(0, load, &mut steps)?;
-                    steps.iter().try_for_each(|s| self.run(s))
-                });
+                // Those for rejected rows too, if that ends the transaction later.
+                let opened = match self.separate() {
+                    true => (0..self.places.len())
+                        .try_for_each(|i| self.fit_now(i))
+                        .and_then(|()| self.db.begin()),
+                    false => self.db.begin().and_then(|()| self.fit_now(0)),
+                };
                 if let Err(e) = opened {
                     self.broken = self.db.rollback().is_err();
                     return Err(e);
@@ -421,47 +479,46 @@ impl<D: Dialect> Inner<D> {
     }
 }
 
-// The commit transaction.
+// The commit.
 impl<D: Dialect> Inner<D> {
     fn apply(&mut self, spec: &CommitSpec) -> Result<()> {
         let first = match self.direct {
-            None => {
-                self.db.begin()?;
-                0
-            }
-            Some(chunk) if chunk == spec.chunk => {
-                let table = self.places[0].table.clone();
-                same_count(self.db.finish_direct(&table)?, spec.streams[0].staged_rows)?;
-                self.write_receipt(0, &spec.receipts(&self.run_id)[0])?;
-                1
-            }
+            None => 0,
+            Some(chunk) if chunk == spec.chunk => 1,
             Some(chunk) => {
                 return Err(Error::fatal(format!("chunk {chunk} must be committed first")))
             }
         };
+        if self.separate() {
+            return self.commit_separately(first, spec);
+        }
+        match first {
+            0 => self.db.begin()?,
+            _ => self.finish_direct(spec)?,
+        }
         for i in first..self.places.len() {
-            let load = self.load(i)?;
-            self.apply_one(i, &load, spec)
-                .map_err(|e| e.context(format!("table {}", self.places[i].label)))?;
+            self.apply_one(i, spec).map_err(|e| self.about(i, e))?;
         }
         for (i, receipt) in spec.receipts(&self.run_id).iter().enumerate().skip(first) {
-            self.write_receipt(i, receipt)?;
+            self.write_own_receipt(i, receipt)?;
         }
-        Ok(())
+        self.db.commit()
     }
 
-    fn apply_one(&mut self, i: usize, load: &StreamLoad, spec: &CommitSpec) -> Result<()> {
-        let stage = match self.stages.get(&(spec.chunk, i as u32)) {
-            Some(stage) => stage.clone(),
-            None => {
-                // No lane wrote anything, but a replace must still empty the target.
-                let stage = self.stage(i, spec.chunk, load)?;
-                self.db.create_stage(&stage)?;
-                stage
-            }
-        };
-        self.check_staged(&stage, load, spec.streams[i].staged_rows)?;
-        let work = self.plan(i, load, &stage, spec)?;
+    pub(super) fn about(&self, i: usize, e: Error) -> Error {
+        e.context(format!("table {}", self.places[i].label))
+    }
+
+    pub(super) fn finish_direct(&mut self, spec: &CommitSpec) -> Result<()> {
+        let table = self.places[0].table.clone();
+        same_count(self.db.finish_direct(&table)?, spec.streams[0].staged_rows)?;
+        self.write_own_receipt(0, &spec.receipts(&self.run_id)[0])
+    }
+
+    fn apply_one(&mut self, i: usize, spec: &CommitSpec) -> Result<()> {
+        let stage = self.stage_of(i, spec)?;
+        self.check_staged(i, &stage, spec)?;
+        let work = self.plan(i, &stage, spec, true)?;
         work.steps.iter().try_for_each(|s| self.run(s))?;
         if let Some(new) = &work.swap {
             self.db.swap(new, &self.places[i].table)?;
@@ -469,7 +526,7 @@ impl<D: Dialect> Inner<D> {
         work.drops.iter().try_for_each(|t| self.db.drop_table(t))
     }
 
-    fn run(&mut self, step: &Step) -> Result<()> {
+    pub(super) fn run(&mut self, step: &Step) -> Result<()> {
         match step {
             Step::Create { table, schema, key } => self.db.create_table(table, schema, key),
             Step::Alter { table, now, after, changes } => self.db.alter(table, now, after, changes),
@@ -481,21 +538,28 @@ impl<D: Dialect> Inner<D> {
         }
     }
 
-    /// Only reads.
-    fn plan(
+    /// Changes nothing. `swap` says whether staged tables may take the place of their targets.
+    pub(super) fn plan(
         &mut self,
         i: usize,
-        load: &StreamLoad,
         stage: &Stage,
         spec: &CommitSpec,
+        swap: bool,
     ) -> Result<Work> {
+        let load = &self.load(i)?;
+        // In a transaction of its own there is no need to move nothing.
+        let moves = !self.separate() || spec.streams[i].staged_rows > 0;
         let mut work = Work::default();
         let table = self.places[i].table.clone();
         match load.mode {
+            WriteMode::Append if swap && stage.durable && !self.db.exists(&table)? => {
+                work.swap = Some(stage.table.clone());
+            }
             WriteMode::Append => {
                 let (target, _) = self.fit_target(i, load, &mut work.steps)?;
                 let from = (&stage.table, &stage.schema);
-                work.steps.push(Step::Append(self.assign(from, (&table, &target), load)));
+                let apply = self.assign(from, (&table, &target), load);
+                work.steps.extend(moves.then_some(Step::Append(apply)));
                 work.drops.push(stage.table.clone());
             }
             WriteMode::Merge => {
@@ -503,24 +567,30 @@ impl<D: Dialect> Inner<D> {
                 let from = (&stage.table, &load.schema);
                 let mut apply = self.assign(from, (&table, &target), load);
                 apply.fresh = fresh;
-                work.steps.push(Step::Merge(apply));
-                if fresh && self.db.adds_key_later() {
+                work.steps.extend(moves.then_some(Step::Merge(apply)));
+                if fresh && self.adds_key_later() {
                     work.steps.push(Step::AddKey { table, key: load.key.clone() });
                 }
                 work.drops.push(stage.table.clone());
             }
             WriteMode::Replace if spec.chunk > 0 => {
-                self.collect(i, load, stage, spec, &mut work)?
+                self.collect(i, load, stage, spec, swap, &mut work)?;
             }
             WriteMode::Replace if spec.last => {
-                self.publish(i, load, &stage.table, &stage.schema, &mut work)?;
+                self.publish(i, load, (&stage.table, &stage.schema), swap, &mut work)?;
             }
             WriteMode::Replace => self.places[i].collected = Some(stage.table.clone()),
         }
         Ok(work)
     }
 
-    fn check_staged(&mut self, stage: &Stage, load: &StreamLoad, rows: u64) -> Result<()> {
+    pub(super) fn check_staged(
+        &mut self,
+        i: usize,
+        stage: &Stage,
+        spec: &CommitSpec,
+    ) -> Result<()> {
+        let (load, rows) = (self.load(i)?, spec.streams[i].staged_rows);
         // A merge also needs to know about its keys.
         if load.mode != WriteMode::Merge {
             if let Some(staged) = self.db.staged(stage)? {
@@ -541,6 +611,17 @@ impl<D: Dialect> Inner<D> {
         }
     }
 
+    /// Afterwards it would end the transaction, so then it comes first.
+    fn adds_key_later(&self) -> bool {
+        self.db.adds_key_later() && !self.separate()
+    }
+
+    fn fit_now(&mut self, i: usize) -> Result<()> {
+        let mut steps = vec![];
+        self.fit_target(i, &self.load(i)?, &mut steps)?;
+        steps.iter().try_for_each(|s| self.run(s)).map_err(|e| self.about(i, e))
+    }
+
     /// Adds the steps that create or alter the target so the load fits. Returns its schema after
     /// them, and whether it is new.
     fn fit_target(
@@ -554,7 +635,7 @@ impl<D: Dialect> Inner<D> {
         let want = if is_history { load.lane_schema()? } else { load.schema.clone() };
         let Some(now) = self.db.describe(&table)? else {
             // Only a merge guarantees that keys are unique.
-            let keyed = load.mode == WriteMode::Merge && !self.db.adds_key_later();
+            let keyed = load.mode == WriteMode::Merge && !self.adds_key_later();
             let key = if keyed { load.key.clone() } else { vec![] };
             steps.push(Step::Create { table, schema: want.clone(), key });
             return Ok((want, true));
@@ -593,6 +674,7 @@ impl<D: Dialect> Inner<D> {
         load: &StreamLoad,
         stage: &Stage,
         spec: &CommitSpec,
+        swap: bool,
         work: &mut Work,
     ) -> Result<()> {
         let from = format!(
@@ -614,13 +696,15 @@ impl<D: Dialect> Inner<D> {
         let needed = load.schema.changes_for(&now)?;
         let (changes, schema) = fit(&load.schema, &now, &needed)?;
         work.steps.extend(alter(&all, now, &schema, changes));
-        let apply = self.assign((&stage.table, &stage.schema), (&all, &schema), load);
-        work.steps.push(Step::Append(apply));
+        if !self.added(i, &spec.receipts(&self.run_id)[i])? {
+            let apply = self.assign((&stage.table, &stage.schema), (&all, &schema), load);
+            work.steps.push(Step::Append(apply));
+        }
         work.drops.push(stage.table.clone());
         if spec.last {
             let rows = earlier[1] + spec.streams[i].staged_rows;
             work.steps.push(Step::Count(all.clone(), rows));
-            self.publish(i, load, &all, &schema, work)?;
+            self.publish(i, load, (&all, &schema), swap, work)?;
         }
         Ok(())
     }
@@ -630,18 +714,25 @@ impl<D: Dialect> Inner<D> {
         &mut self,
         i: usize,
         load: &StreamLoad,
-        from: &Table,
-        schema: &Schema,
+        (from, schema): (&Table, &Schema),
+        swap: bool,
         work: &mut Work,
     ) -> Result<()> {
         let table = self.places[i].table.clone();
         let Some(now) = self.db.describe(&table)? else {
-            work.swap = Some(from.clone());
+            if swap {
+                work.swap = Some(from.clone());
+                return Ok(());
+            }
+            let apply = self.assign((from, schema), (&table, schema), load);
+            work.steps.push(Step::Create { table, schema: schema.clone(), key: vec![] });
+            work.steps.push(Step::Append(apply));
+            work.drops.push(from.clone());
             return Ok(());
         };
         check_history(load, &now, &self.places[i].label)?;
         let (changes, after) = fit(schema, &now, &load.alter)?;
-        if same_columns(schema, &after) && self.db.can_swap(&table)? {
+        if swap && same_columns(schema, &after) && self.db.can_swap(&table)? {
             let (changes, relaxed) = relax(schema, &now);
             work.steps.extend(alter(from, schema.clone(), &relaxed, changes));
             work.swap = Some(from.clone());
@@ -675,7 +766,7 @@ fn relax(new: &Schema, old: &Schema) -> (Vec<SchemaChange>, Schema) {
 }
 
 /// Different every time, in every process.
-fn random() -> u64 {
+pub(super) fn random() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
@@ -689,6 +780,21 @@ pub fn swap(db: &mut impl Dialect, new: &Table, target: &Table) -> Result<()> {
         }
     }
     db.swap(new, target)
+}
+
+/// One row of [`Inner::receipt_columns`].
+pub(super) fn parse_receipt(row: Vec<Option<String>>, table: &str) -> Result<CommitReceipt> {
+    let bad = || Error::fatal(format!("table {table} contains an unreadable receipt"));
+    let row: Option<Vec<String>> = row.into_iter().collect();
+    let row = <[String; 5]>::try_from(row.ok_or_else(bad)?).map_err(|_| bad())?;
+    let [run_id, chunk, last, rows, state] = row;
+    Ok(CommitReceipt {
+        run_id,
+        chunk: chunk.parse().map_err(|_| bad())?,
+        last: ["1", "t", "true"].contains(&&*last.to_lowercase()),
+        rows: rows.parse().map_err(|_| bad())?,
+        state: serde_json::from_str(&state).map_err(|_| bad())?,
+    })
 }
 
 fn check_name(db: &impl Dialect, what: &str, name: &str) -> Result<()> {

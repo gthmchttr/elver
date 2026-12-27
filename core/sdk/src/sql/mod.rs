@@ -33,12 +33,13 @@ mod apply;
 mod dialect;
 mod filter;
 mod params;
+mod pending;
 mod ranges;
 mod target;
 mod window;
 
 pub use apply::{Apply, Assign};
-pub use dialect::{Dialect, Stage};
+pub use dialect::{Ddl, Dialect, Stage, Swap};
 pub use filter::Where;
 pub use params::{named, positional};
 pub use ranges::{cuts, ranges};
@@ -49,6 +50,8 @@ use crate::protocol::{ColumnType, Field, Schema, SchemaChange, StreamId};
 
 /// Holds the receipts, in the namespace of each target.
 pub const RECEIPTS: &str = "_etl_commits";
+/// Holds receipts whose commit has not been confirmed yet, see `pending.rs`.
+const PENDING: &str = "_etl_pending";
 /// How many receipts of a pipeline each target keeps.
 const KEPT: u64 = 100;
 const STAGING: &str = "_elver_stage_";

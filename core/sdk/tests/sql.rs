@@ -4,13 +4,15 @@
 use elver_sdk::arrow::array::*;
 use elver_sdk::arrow::datatypes::{DataType, SchemaRef};
 use elver_sdk::protocol::{ColumnType::*, *};
-use elver_sdk::sql::{quote, Dialect, SqlTarget, Stage, Table};
+use elver_sdk::sql::{definitions, quote, Ddl, Dialect, SqlTarget, Stage, Swap, Table};
 use elver_sdk::{convert, Cancel, Error, ErrorClass, Result, StageWriter, Target};
 use rusqlite::{params_from_iter, types::Value as Lite, Connection};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 // ---- The dialect
 
@@ -18,14 +20,33 @@ use std::sync::{Arc, Mutex, MutexGuard};
 struct Switches {
     direct: bool,
     swap: bool,
+    /// Statements that change tables end the transaction.
+    separate: bool,
     /// Fail the statement after this many others.
     fail_after: Option<u32>,
+    fault: Fault,
     /// Report a failed commit, after really doing it or not.
     commit: Option<bool>,
     rollback_fails: bool,
+    /// The same for a rename.
+    publish: Option<bool>,
     /// Says that a stage has this many rows.
     staged: Option<u64>,
     locked: Vec<String>,
+    /// Every name that a staging table ever had.
+    names: HashSet<String>,
+}
+
+/// What `fail_after` does.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum Fault {
+    /// The connection is gone before the statement, so all after it fail too.
+    #[default]
+    Dead,
+    /// The connection is gone after the statement was run.
+    Lost,
+    /// The database refuses this one statement.
+    Refused,
 }
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -47,30 +68,114 @@ fn failed(e: rusqlite::Error) -> Error {
 }
 
 impl Sqlite {
-    fn step(&self) -> Result<MutexGuard<'_, Connection>> {
-        if let Some(n) = &mut self.switches.lock().unwrap().fail_after {
-            if *n == 0 {
-                return Err(Error::new(ErrorClass::Transient, "injected"));
+    /// Runs one statement, or fails as the switches say.
+    fn step<T>(&self, run: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let injected = || Error::new(ErrorClass::Transient, "injected");
+        let mut lost = false;
+        {
+            let mut switches = self.switches.lock().unwrap();
+            match switches.fail_after {
+                Some(0) if switches.fault == Fault::Refused => {
+                    switches.fail_after = None;
+                    return Err(injected());
+                }
+                Some(0) if switches.fault == Fault::Lost => {
+                    switches.fault = Fault::Dead;
+                    lost = true;
+                }
+                Some(0) => return Err(injected()),
+                Some(n) => switches.fail_after = Some(n - 1),
+                None => {}
             }
-            *n -= 1;
         }
-        Ok(self.conn.lock().unwrap())
+        let done = run(&self.conn.lock().unwrap());
+        if lost {
+            Err(injected())
+        } else {
+            done
+        }
+    }
+
+    /// Several statements that a database with separate DDL would have as one.
+    fn at_once(&mut self, sql: &str) -> Result<()> {
+        self.step(|conn| {
+            assert!(conn.is_autocommit(), "this would commit: {sql}");
+            let done = conn.execute_batch(&format!("BEGIN; {sql}; COMMIT"));
+            if done.is_err() && !conn.is_autocommit() {
+                conn.execute_batch("ROLLBACK").unwrap();
+            }
+            done.map_err(|e| failed(e).context(sql))
+        })
+    }
+
+    /// Whether the statement that failed last had no answer.
+    fn is_dead(&self) -> bool {
+        self.switches.lock().unwrap().fail_after == Some(0)
+    }
+
+    fn new_name(&self, table: &Table) {
+        let new = self.switches.lock().unwrap().names.insert(table.name.clone());
+        assert!(new, "{} was used before", table.name);
     }
 }
 
 impl Dialect for Sqlite {
     fn execute(&mut self, sql: &str, params: &[&str]) -> Result<()> {
-        let done = self.step()?.execute(sql, params_from_iter(params));
-        done.map(drop).map_err(|e| failed(e).context(sql))
+        let changes_table = ["CREATE", "ALTER", "DROP"].iter().any(|w| sql.starts_with(w));
+        let separate = changes_table && self.ddl() == Ddl::Separate;
+        self.step(|conn| {
+            assert!(!separate || conn.is_autocommit(), "this would commit: {sql}");
+            conn.execute(sql, params_from_iter(params)).map_err(|e| failed(e).context(sql))
+        })?;
+        Ok(())
     }
     fn query(&mut self, sql: &str, params: &[&str]) -> Result<Vec<Vec<Option<String>>>> {
-        let conn = self.step()?;
-        let mut query = conn.prepare(sql).map_err(|e| failed(e).context(sql))?;
-        let columns = query.column_count();
-        let rows = query.query_map(params_from_iter(params), |r| {
-            (0..columns).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<_>>>()
-        });
-        rows.and_then(Iterator::collect).map_err(|e| failed(e).context(sql))
+        self.step(|conn| {
+            let mut query = conn.prepare(sql).map_err(|e| failed(e).context(sql))?;
+            let columns = query.column_count();
+            let rows = query.query_map(params_from_iter(params), |r| {
+                (0..columns).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<_>>>()
+            });
+            rows.and_then(Iterator::collect).map_err(|e| failed(e).context(sql))
+        })
+    }
+    fn ddl(&self) -> Ddl {
+        match self.switches.lock().unwrap().separate {
+            true => Ddl::Separate,
+            false => Ddl::InTransaction,
+        }
+    }
+    fn publish(&mut self, swaps: &[Swap]) -> Result<()> {
+        let mut sql = vec![];
+        for Swap { new, target, old } in swaps {
+            if let Some(old) = old {
+                self.new_name(old);
+                sql.push(format!("ALTER TABLE {} RENAME TO {}", target.sql(), old.sql()));
+            }
+            sql.push(format!("ALTER TABLE {} RENAME TO {}", new.sql(), target.sql()));
+        }
+        let unknown = |e: Error| Error::new(ErrorClass::CommitUnknown, e.message);
+        let fault = self.switches.lock().unwrap().publish;
+        if fault != Some(false) {
+            let done = self.at_once(&sql.join("; "));
+            done.map_err(|e| if self.is_dead() { unknown(e) } else { e })?;
+        }
+        fault.map_or(Ok(()), |_| Err(unknown(Error::fatal("connection lost"))))
+    }
+    /// As the name of an index, which goes with its table.
+    fn mark(&mut self, table: &Table, token: &str) -> Result<()> {
+        let index = quote(&format!("mark {token} {}", table.name));
+        self.at_once(&format!("CREATE INDEX {index} ON {} (1)", table.sql()))
+    }
+    fn marked(&mut self, table: &Table) -> Result<Option<String>> {
+        // The newest one, as marks are never removed here.
+        let sql = "SELECT substr(name, 6, 16) FROM sqlite_schema WHERE type = 'index' \
+                   AND tbl_name = $1 AND name LIKE 'mark %' ORDER BY rowid DESC";
+        Ok(self.query(sql, &[&table.name])?.into_iter().next().and_then(|mut r| r.remove(0)))
+    }
+    fn create_stage(&mut self, stage: &Stage) -> Result<()> {
+        self.new_name(&stage.table);
+        self.create_table(&stage.table, &stage.schema, &[])
     }
     fn lock(&mut self, targets: &[Table]) -> Result<()> {
         let names = targets.iter().map(|t| t.name.clone()).collect();
@@ -132,12 +237,15 @@ impl Dialect for Sqlite {
         let unknown = |e| Error::new(ErrorClass::CommitUnknown, format!("{e}"));
         let fault = self.switches.lock().unwrap().commit;
         if fault != Some(false) {
-            self.execute("COMMIT", &[]).map_err(unknown)?;
+            let done = self.execute("COMMIT", &[]);
+            let refused = self.ddl() == Ddl::Separate && !self.is_dead();
+            done.map_err(|e| if refused { e } else { unknown(e) })?;
         }
         fault.map_or(Ok(()), |_| Err(unknown(Error::fatal("connection lost"))))
     }
     fn rollback(&mut self) -> Result<()> {
-        if self.switches.lock().unwrap().rollback_fails {
+        let dead = self.ddl() == Ddl::Separate && self.is_dead();
+        if dead || self.switches.lock().unwrap().rollback_fails {
             return Err(Error::fatal("connection lost"));
         }
         self.added.store(0, SeqCst);
@@ -153,11 +261,19 @@ impl Dialect for Sqlite {
         let keys = self.query(keys, &[&t.name])?;
         let keys: Vec<String> = keys.into_iter().flatten().flatten().collect();
         let rebuilt = t.sibling("rebuilding");
-        self.create_table(&rebuilt, new, &keys)?;
         let names: Vec<_> = now.fields.iter().map(|f| quote(&f.name)).collect();
         let (names, from, to) = (names.join(", "), t.sql(), rebuilt.sql());
-        self.execute(&format!("INSERT INTO {to} ({names}) SELECT {names} FROM {from}"), &[])?;
-        self.swap(&rebuilt, t)
+        let columns = definitions(new, &keys, |ty| self.type_name(ty));
+        let steps = [
+            format!("CREATE TABLE {to} ({columns})"),
+            format!("INSERT INTO {to} ({names}) SELECT {names} FROM {from}"),
+            format!("DROP TABLE {from}"),
+            format!("ALTER TABLE {to} RENAME TO {from}"),
+        ];
+        if self.ddl() == Ddl::Separate {
+            return self.at_once(&steps.join("; "));
+        }
+        steps.iter().try_for_each(|sql| self.execute(sql, &[]))
     }
     fn staged(&mut self, _: &Stage) -> Result<Option<u64>> {
         Ok(self.switches.lock().unwrap().staged)
@@ -166,7 +282,7 @@ impl Dialect for Sqlite {
         self.switches.lock().unwrap().direct
     }
     fn finish_direct(&mut self, _: &Table) -> Result<u64> {
-        drop(self.step()?);
+        self.step(|_| Ok(()))?;
         Ok(self.added.swap(0, SeqCst).into())
     }
     fn can_swap(&mut self, _: &Table) -> Result<bool> {
@@ -218,8 +334,16 @@ impl StageWriter for Writer {
 
 // ---- Helpers
 
+thread_local! {
+    /// Every database of this test has separate DDL.
+    static SEPARATE: Cell<bool> = const { Cell::new(false) };
+}
+
 struct Db {
     dir: PathBuf,
+    /// Sees only what was committed. Stays open, which spares SQLite from tidying up every time
+    /// that another connection closes.
+    reader: Connection,
     switches: Shared<Switches>,
 }
 
@@ -229,44 +353,52 @@ impl Drop for Db {
     }
 }
 
+fn connect(dir: &Path) -> Connection {
+    let conn = Connection::open(dir.join("db")).unwrap();
+    conn.pragma_update(None, "journal_mode", "wal").unwrap();
+    // The tests kill connections, not the machine.
+    conn.pragma_update(None, "synchronous", "off").unwrap();
+    conn
+}
+
 type Rows<'a> = &'a [Value];
 
 impl Db {
     fn new() -> Self {
         Self::with(Switches::default())
     }
-    fn with(switches: Switches) -> Self {
+    fn with(mut switches: Switches) -> Self {
+        switches.separate |= SEPARATE.get();
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name = format!("elver-sql-{}-{}", std::process::id(), NEXT.fetch_add(1, SeqCst));
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        Self { dir, switches: Arc::new(Mutex::new(switches)) }
+        let reader = connect(&dir);
+        Self { dir, reader, switches: Arc::new(Mutex::new(switches)) }
     }
     fn set(&self, change: impl FnOnce(&mut Switches)) {
         change(&mut self.switches.lock().unwrap());
     }
-    /// A connection of its own, so it sees only what was committed.
-    fn connect(&self) -> Connection {
-        let conn = Connection::open(self.dir.join("db")).unwrap();
-        conn.pragma_update(None, "journal_mode", "wal").unwrap();
-        conn
-    }
     fn try_open(&self, streams: &[&str], run: &str) -> Result<SqlTarget<Sqlite>> {
+        self.open_as("p", streams, run)
+    }
+    fn open_as(&self, p: &str, streams: &[&str], run: &str) -> Result<SqlTarget<Sqlite>> {
         let id = |s: &&str| StreamId { namespace: None, name: s.to_string() };
         let streams: Vec<_> = streams.iter().map(id).collect();
-        let (conn, switches) = (Arc::new(Mutex::new(self.connect())), self.switches.clone());
-        SqlTarget::open(Sqlite { conn, switches, added: Arc::default() }, "p", &streams, run)
+        let (conn, switches) = (Arc::new(Mutex::new(connect(&self.dir))), self.switches.clone());
+        SqlTarget::open(Sqlite { conn, switches, added: Arc::default() }, p, &streams, run)
     }
     fn open(&self, streams: &[&str], run: &str) -> SqlTarget<Sqlite> {
         self.try_open(streams, run).unwrap()
     }
     fn sql(&self, sql: &str) {
-        self.connect().execute_batch(sql).unwrap();
+        self.reader.execute_batch(sql).unwrap();
     }
     /// Rows as text, sorted.
     fn rows(&self, sql: &str) -> Vec<String> {
-        let conn = self.connect();
-        let mut query = conn.prepare(sql).unwrap();
+        // Only running a statement notices that another connection has changed a table.
+        self.reader.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(())).unwrap();
+        let mut query = self.reader.prepare(sql).unwrap();
         let columns = query.column_count();
         let text = |v: Lite| match v {
             Lite::Null => "-".into(),
@@ -432,7 +564,7 @@ fn old_receipts_and_their_states_are_forgotten() {
     drop(other);
     let count = |which: &str| -> u32 {
         let sql = format!("SELECT count(*) FROM _etl_commits WHERE {which}");
-        db.connect().query_row(&sql, [], |r| r.get(0)).unwrap()
+        db.reader.query_row(&sql, [], |r| r.get(0)).unwrap()
     };
     assert_eq!(count("true"), 100);
     assert_eq!(count("run_id IN ('r5', 'r1')"), 0);
@@ -441,7 +573,7 @@ fn old_receipts_and_their_states_are_forgotten() {
     // One that has lost its state can still be asked for.
     assert!(db.open(&["t"], "next").lookup("r6", 0).unwrap()[0].is_some());
     // Those of another table stay.
-    db.connect().execute("UPDATE _etl_commits SET target = 'u'", []).unwrap();
+    db.reader.execute("UPDATE _etl_commits SET target = 'u'", []).unwrap();
     load("again");
     assert_eq!((count("target = 'u'"), count("target = 't'")), (100, 1));
 }
@@ -450,7 +582,7 @@ fn old_receipts_and_their_states_are_forgotten() {
 fn state_belongs_to_one_pipeline() {
     let db = Db::new();
     db.load("r1", &simple(Append), &[json!([1, "a"])]).unwrap();
-    let conn = Arc::new(Mutex::new(db.connect()));
+    let conn = Arc::new(Mutex::new(connect(&db.dir)));
     let other = Sqlite { conn, switches: db.switches.clone(), added: Arc::default() };
     let t = StreamId { namespace: None, name: "t".into() };
     let other = SqlTarget::open(other, "another", &[t], "r2").unwrap();
@@ -974,7 +1106,9 @@ fn a_chunk_lost_from_a_replace_is_noticed() {
     let n = write(&target, slot(0, 0, 0), &l, &[json!([1, "a"]), json!([2, "b"])]).unwrap();
     commit(&target, 0, false, &[n]).unwrap();
     assert!(commit(&target, 2, true, &[0]).unwrap_err().message.contains("start it again"));
-    db.sql(&format!("DELETE FROM {} WHERE id = 1", quote(&db.staging()[0])));
+    for table in db.staging() {
+        db.sql(&format!("DELETE FROM {} WHERE id = 1", quote(&table)));
+    }
     assert!(commit(&target, 1, true, &[0]).unwrap_err().message.contains("rows expected"));
 }
 
@@ -1025,6 +1159,454 @@ fn a_group_commits_together() {
     let found: Vec<_> = target.lookup("r1", 0).unwrap().into_iter().flatten().collect();
     assert_eq!(found, receipts);
     assert_eq!((db.table("b").len(), db.table("a").len()), (1, 2));
+}
+
+// ---- Where changing a table ends the transaction
+
+#[test]
+fn what_holds_in_one_transaction_holds_with_separate_ddl() {
+    SEPARATE.set(true);
+    every_mode_loads_and_leaves_a_receipt();
+    old_receipts_and_their_states_are_forgotten();
+    state_belongs_to_one_pipeline();
+    merge_keeps_one_row_per_key();
+    a_table_of_only_keys_can_be_merged();
+    changes_are_applied_in_sequence_across_lanes();
+    appended_changes_are_a_history();
+    an_alter_planned_for_every_chunk_happens_once();
+    schema_changes_happen_with_the_data();
+    hostile_names_are_only_names();
+    null_keys_are_refused_not_dropped_or_duplicated();
+    staging_of_dead_runs_is_cleared_but_only_for_locked_targets();
+    abort_leaves_nothing_behind();
+    a_wrong_count_or_a_second_commit_is_refused();
+    a_reported_count_must_match_and_never_stands_for_the_keys_of_a_merge();
+    a_column_that_allowed_null_still_does_after_a_replace();
+    a_chunked_replace_appears_only_at_the_end();
+    a_replace_may_have_more_chunks_than_receipts_are_kept();
+    a_chunk_lost_from_a_replace_is_noticed();
+    an_empty_load_still_counts();
+    a_group_commits_together();
+}
+
+/// Loads into the tables `t`, `u` and so on, as a runner would.
+struct Scenario {
+    switches: Switches,
+    loads: Vec<StreamLoad>,
+    rows: Vec<Vec<Value>>,
+    chunks: u32,
+    /// The tables that are there before, with two rows.
+    old: Vec<&'static str>,
+}
+
+const NAMES: [&str; 3] = ["t", "u", "v"];
+
+impl Scenario {
+    fn names(&self) -> &'static [&'static str] {
+        &NAMES[..self.loads.len()]
+    }
+
+    fn before(&self) -> Db {
+        let db = Db::with(Switches { separate: true, ..self.switches.clone() });
+        for name in &self.old {
+            let i = NAMES.iter().position(|n| n == name).unwrap();
+            let load = StreamLoad { changes: self.loads[i].changes, ..simple(Append) };
+            let load = StreamLoad { changes: load.changes && self.loads[i].mode == Append, ..load };
+            let target = db.open(&[name], "r0");
+            prepare(&target, std::slice::from_ref(&load)).unwrap();
+            let row = |id: i64| match load.changes {
+                true => json!([id, "old", false, id]),
+                false => json!([id, "old"]),
+            };
+            let n = write(&target, slot(0, 0, 0), &load, &[row(1), row(2)]).unwrap();
+            commit(&target, 0, true, &[n]).unwrap();
+        }
+        db
+    }
+
+    /// Goes on after the newest receipt of this run. Returns how many chunks were committed for
+    /// certain, and how it ended.
+    fn run(&self, db: &Db, run: &str) -> (u32, Result<()>) {
+        let mut done = 0;
+        let result = self.try_run(db, run, &mut done);
+        (done, result)
+    }
+
+    fn try_run(&self, db: &Db, run: &str, done: &mut u32) -> Result<()> {
+        let target = db.try_open(self.names(), run)?;
+        let status = target.status()?;
+        let newest = status[0].last_commit.as_ref().filter(|r| r.run_id == run);
+        *done = newest.map_or(0, |r| r.chunk + 1);
+        if newest.is_some_and(|r| r.last) {
+            return Ok(());
+        }
+        let mut loads = self.loads.clone();
+        for (load, status) in loads.iter_mut().zip(status) {
+            if let Some(now) = status.schema {
+                load.alter = load.schema.changes_for(&now)?;
+            }
+        }
+        prepare(&target, &loads)?;
+        for chunk in *done..self.chunks {
+            let mut counts = vec![];
+            for (i, load) in loads.iter().enumerate() {
+                counts.push(match &self.rows[i][..] {
+                    [] => 0,
+                    rows => write(&target, slot(i as u32, 0, chunk), load, rows)?,
+                });
+            }
+            let last = chunk + 1 == self.chunks;
+            commit(&target, chunk, last, &counts).or_else(|e| {
+                // One that promises that nothing changed can be tried again.
+                let refused = db.switches.lock().unwrap().fault == Fault::Refused
+                    && e.class != ErrorClass::CommitUnknown;
+                if refused {
+                    commit(&target, chunk, last, &counts)
+                } else {
+                    Err(e)
+                }
+            })?;
+            *done += 1;
+        }
+        Ok(())
+    }
+
+    /// What readers see. Tables without rows and columns with nulls may come before their time.
+    fn seen(&self, db: &Db) -> Vec<Vec<String>> {
+        let rows = |name: &&str| {
+            let found = format!("SELECT name FROM sqlite_schema WHERE name = '{name}'");
+            let rows = if db.rows(&found).is_empty() { vec![] } else { db.table(name) };
+            rows.iter().map(|r| r.trim_end_matches(" -").to_string()).collect()
+        };
+        self.names().iter().map(rows).collect()
+    }
+
+    fn receipts(&self, db: &Db) -> Vec<String> {
+        db.rows(
+            "SELECT pipeline, target, run_id, chunk, last, \"rows\", state FROM _etl_commits \
+             WHERE run_id <> 'other'",
+        )
+    }
+
+    /// The contents after each chunk, and the receipts at the end.
+    fn expected(&self) -> (Vec<Vec<Vec<String>>>, Vec<String>) {
+        let db = self.before();
+        let mut seen = vec![self.seen(&db)];
+        for chunks in 1..=self.chunks {
+            let target = db.open(self.names(), "r1");
+            let mut loads = self.loads.clone();
+            for (load, status) in loads.iter_mut().zip(target.status().unwrap()) {
+                if let Some(now) = status.schema {
+                    load.alter = load.schema.changes_for(&now).unwrap();
+                }
+            }
+            prepare(&target, &loads).unwrap();
+            let write = |(i, load): (usize, &StreamLoad)| match &self.rows[i][..] {
+                [] => 0,
+                rows => write(&target, slot(i as u32, 0, chunks - 1), load, rows).unwrap(),
+            };
+            let counts: Vec<_> = loads.iter().enumerate().map(write).collect();
+            commit(&target, chunks - 1, chunks == self.chunks, &counts).unwrap();
+            seen.push(self.seen(&db));
+        }
+        self.nothing_left(&db);
+        (seen, self.receipts(&db))
+    }
+
+    fn nothing_left(&self, db: &Db) {
+        assert!(db.staging().is_empty(), "{:?}", db.staging());
+        assert!(db.table("_etl_pending").is_empty());
+    }
+
+    /// Lets every statement fail in turn, also those of the run that then puts things right, and
+    /// looks at what is there each time. Returns how many there were.
+    fn survives(&self, faults: &[Fault]) -> u32 {
+        let (seen, receipts) = self.expected();
+        assert_ne!(seen[0], seen[self.chunks as usize]);
+        let mut steps = 0;
+        for fault in faults {
+            for step in 0.. {
+                let at = format!("{fault:?} at {step}");
+                let db = self.before();
+                db.set(|s| (s.fail_after, s.fault) = (Some(step), *fault));
+                let (done, result) = self.run(&db, "r1");
+                let hit = db.switches.lock().unwrap().fail_after.is_none_or(|n| n == 0);
+                db.set(|s| s.fail_after = None);
+                let now = self.seen(&db);
+                match &result {
+                    Ok(()) => assert_eq!(now, seen[self.chunks as usize], "{at}"),
+                    // Either all of the next chunk is there or nothing of it.
+                    Err(e) if e.class == ErrorClass::CommitUnknown => {
+                        let next = [&seen[done as usize], &seen[done as usize + 1]];
+                        assert!(next.contains(&&now), "{at}: {now:?}");
+                    }
+                    Err(e) => {
+                        assert_eq!(e.class, ErrorClass::Transient, "{at}: {e}");
+                        assert_eq!(now, seen[done as usize], "{at}");
+                    }
+                }
+                self.recover(&db, &seen, &receipts, step, &at);
+                if !hit {
+                    assert!(result.is_ok());
+                    steps = steps.max(step);
+                    break;
+                }
+            }
+        }
+        steps
+    }
+
+    fn recover(
+        &self,
+        db: &Db,
+        seen: &[Vec<Vec<String>>],
+        receipts: &[String],
+        step: u32,
+        at: &str,
+    ) {
+        let now = self.seen(db);
+        // Two more runs die while they take the lock, each time at another statement.
+        for step in [step % 19, step * 7 % 19] {
+            db.set(|s| (s.fail_after, s.fault) = (Some(step), Fault::Lost));
+            let _ = db.try_open(self.names(), "r1").map(drop);
+            db.set(|s| s.fail_after = None);
+            assert_eq!(self.seen(db), now, "{at}, then {step}");
+        }
+        assert_eq!(now, seen[self.committed(db, at)], "{at}");
+        let (_, result) = self.run(db, "r1");
+        result.unwrap_or_else(|e| panic!("{at}, then {e}"));
+        assert_eq!(self.seen(db), seen[self.chunks as usize], "{at}");
+        assert_eq!(self.receipts(db), receipts, "{at}");
+        self.nothing_left(db);
+    }
+
+    /// How many chunks have receipts, which must be the case for all tables or for none.
+    fn committed(&self, db: &Db, at: &str) -> usize {
+        let target = db.open(self.names(), "r1");
+        let has_receipts = |chunk: &u32| {
+            let found = target.lookup("r1", *chunk).unwrap();
+            let all = found.iter().all(Option::is_some);
+            assert!(all || found.iter().all(Option::is_none), "{at}: {found:?}");
+            all
+        };
+        (0..self.chunks).take_while(has_receipts).count()
+    }
+}
+
+fn scenario(loads: &[StreamLoad], old: &[&'static str]) -> Scenario {
+    let row = |load: &StreamLoad, id: i64, text: &str, n: i64| {
+        let mut row = vec![json!(id), json!(text)];
+        row.extend((load.schema.fields.len() == 3).then(|| json!(text)));
+        row.extend(load.changes.then(|| json!(text == "gone")));
+        row.extend(load.changes.then(|| json!(n)));
+        Value::Array(row)
+    };
+    let rows = |l: &StreamLoad| {
+        vec![row(l, 2, "new", 1), row(l, 3, "new", 2), row(l, 1, "gone", 3), row(l, 3, "newer", 4)]
+    };
+    Scenario {
+        switches: Switches::default(),
+        rows: loads.iter().map(rows).collect(),
+        loads: loads.to_vec(),
+        chunks: 1,
+        old: old.to_vec(),
+    }
+}
+
+/// Another type, a new column, and nulls where there were none.
+fn wider(mode: WriteMode) -> StreamLoad {
+    load(mode, &[("id", Int64, false), ("v", Text, true), ("more", Text, true)], &["id"])
+}
+
+const FAULTS: [Fault; 3] = [Fault::Dead, Fault::Lost, Fault::Refused];
+
+#[test]
+fn separate_ddl_survives_a_failure_anywhere_for_one_table() {
+    for old in [&["t"][..], &[]] {
+        for l in [simple(Append), simple(Merge), changes(Merge), changes(Append)] {
+            let steps = scenario(&[l], old).survives(&FAULTS);
+            assert!(steps > 20, "only {steps} steps");
+        }
+        for l in [wider(Append), wider(Merge), wider(Replace), simple(Replace)] {
+            scenario(&[l], old).survives(&FAULTS);
+        }
+    }
+}
+
+#[test]
+fn separate_ddl_survives_a_failure_anywhere_in_a_swap() {
+    let swap = Switches { swap: true, ..Switches::default() };
+    let old = [&["t"][..], &["t", "u"], &[], &["u"]];
+    for (old, with) in old.into_iter().zip([Replace, Replace, Replace, Append]) {
+        let two = scenario(&[simple(Replace), simple(with)], old);
+        let steps = Scenario { switches: swap.clone(), ..two }.survives(&FAULTS);
+        assert!(steps > 40, "only {steps} steps");
+    }
+    Scenario { switches: swap, ..scenario(&[simple(Replace)], &["t"]) }.survives(&FAULTS);
+}
+
+#[test]
+fn separate_ddl_survives_a_failure_anywhere_in_chunks() {
+    // Rows written directly are gone after a failure, so nothing can be tried again.
+    let direct = Switches { direct: true, ..Switches::default() };
+    let straight = scenario(&[simple(Append)], &["t"]);
+    Scenario { switches: direct, chunks: 2, ..straight }.survives(&FAULTS[..2]);
+    for swap in [false, true] {
+        for (l, old) in [
+            (simple(Replace), &["t"][..]),
+            (simple(Replace), &[]),
+            (wider(Replace), &["t"]),
+            (simple(Append), &[]),
+            (simple(Merge), &["t"]),
+        ] {
+            let switches = Switches { swap, ..Switches::default() };
+            Scenario { switches, chunks: 3, ..scenario(&[l], old) }.survives(&FAULTS);
+        }
+    }
+}
+
+#[test]
+fn separate_ddl_survives_a_failure_anywhere_with_rejected_rows() {
+    let errors = StreamLoad { errors: true, ..simple(Append) };
+    for (mode, direct) in [(Replace, false), (Append, false), (Append, true)] {
+        for old in [&["t"][..], &["t", "u"], &[]] {
+            for (chunks, rejected) in [(1, false), (1, true), (2, false)] {
+                let mut s = scenario(&[simple(mode), errors.clone()], old);
+                s.switches = Switches { direct, swap: true, ..Switches::default() };
+                s.chunks = chunks;
+                if !rejected {
+                    s.rows[1] = vec![];
+                }
+                s.survives(&FAULTS[..1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn another_pipeline_settles_what_a_dead_one_left() {
+    let swap = Switches { swap: true, ..Switches::default() };
+    let two = scenario(&[simple(Replace), simple(Append)], &["t"]);
+    let chunks = Scenario { chunks: 2, ..scenario(&[simple(Replace)], &["t"]) };
+    for s in [two, chunks] {
+        let s = Scenario { switches: swap.clone(), ..s };
+        let (seen, _) = s.expected();
+        let mut committed = 0;
+        for step in 0.. {
+            let db = s.before();
+            db.set(|s| (s.fail_after, s.fault) = (Some(step), Fault::Lost));
+            let (_, result) = s.run(&db, "r1");
+            db.set(|s| s.fail_after = None);
+            if result.is_ok() {
+                break;
+            }
+            // It only takes one of the tables.
+            let other = db.open_as("other", &["t"], "r9").unwrap();
+            assert!(other.status().unwrap()[0].last_commit.is_none());
+            drop(other);
+            assert_eq!(db.rows("SELECT * FROM _etl_pending WHERE owner = 't'"), [""; 0]);
+            let done = s.committed(&db, &step.to_string());
+            assert_eq!(s.seen(&db), seen[done], "at {step}");
+            committed += u32::from(done == s.chunks as usize);
+            // What was collected is gone, so an unfinished replace has to start again.
+            let (_, again) = s.run(&db, "r1");
+            if let Err(e) = again {
+                assert!(s.chunks > 1 && done == 1 && e.message.contains("start it again"), "{e}");
+                s.run(&db, "r2").1.unwrap();
+            }
+            assert_eq!(s.seen(&db), seen[s.chunks as usize]);
+            s.nothing_left(&db);
+        }
+        assert!(committed > 5, "the rename was hardly ever done before");
+    }
+}
+
+/// A replace of `t` and `u` where the answer to the rename did not come.
+fn cut_off(applied: bool) -> Db {
+    let s = scenario(&[simple(Replace), simple(Replace)], &["t", "u"]);
+    let switches = Switches { swap: true, ..Switches::default() };
+    let s = Scenario { switches, ..s };
+    let db = s.before();
+    db.set(|s| s.publish = Some(applied));
+    let target = db.open(&["t", "u"], "r1");
+    prepare(&target, &s.loads).unwrap();
+    for i in 0..2 {
+        write(&target, slot(i, 0, 0), &s.loads[0], &[json!([5, "new"])]).unwrap();
+    }
+    let e = commit(&target, 0, true, &[1, 1]).unwrap_err();
+    assert_eq!(e.class, ErrorClass::CommitUnknown);
+    // This connection has no receipt, but cannot say that there is none.
+    assert_eq!(target.lookup("r1", 0).unwrap_err().class, ErrorClass::Transient);
+    assert_eq!(target.status().unwrap_err().class, ErrorClass::Transient);
+    db
+}
+
+#[test]
+fn an_unknown_rename_is_reported_and_can_be_looked_up() {
+    for applied in [false, true] {
+        let db = cut_off(applied);
+        let target = db.open(&["t", "u"], "r1");
+        let found = target.lookup("r1", 0).unwrap();
+        assert!(found.iter().all(|r| r.is_some() == applied));
+        for name in ["t", "u"] {
+            assert_eq!(db.table(name) == ["5 new"], applied);
+        }
+        assert!(db.staging().is_empty() && db.table("_etl_pending").is_empty());
+    }
+}
+
+#[test]
+fn a_table_changed_before_its_commit_was_recorded_is_reported() {
+    let db = cut_off(true);
+    db.sql("DROP TABLE u");
+    for _ in 0..2 {
+        let e = db.try_open(&["t", "u"], "r1").err().unwrap();
+        assert_eq!(e.class, ErrorClass::Fatal);
+        assert!(e.message.contains("table u was loaded together with t"), "{e}");
+    }
+    // As the message says.
+    db.sql("DROP TABLE t");
+    let target = db.open(&["t", "u"], "r1");
+    assert_eq!(target.lookup("r1", 0).unwrap(), [None, None]);
+}
+
+#[test]
+fn a_last_chunk_that_changed_since_it_was_collected_is_not_used() {
+    let switches = Switches { swap: true, separate: true, ..Switches::default() };
+    for same in [true, false] {
+        let db = Db::with(switches.clone());
+        let l = simple(Replace);
+        let write = |target: &SqlTarget<Sqlite>, chunk, rows: Rows| {
+            prepare(target, std::slice::from_ref(&l)).unwrap();
+            write(target, slot(0, 0, chunk), &l, rows).unwrap()
+        };
+        let target = db.open(&["t"], "r1");
+        let n = write(&target, 0, &[json!([1, "a"])]);
+        commit(&target, 0, false, &[n]).unwrap();
+        let n = write(&target, 1, &[json!([2, "b"])]);
+        // The rows are with those of the first chunk, but the table does not take its place.
+        for step in 0.. {
+            db.set(|s| (s.fail_after, s.fault) = (Some(step), Fault::Refused));
+            commit(&target, 1, true, &[n]).unwrap_err();
+            if !db.table("_etl_pending").is_empty() {
+                break;
+            }
+        }
+        drop(target);
+        db.set(|s| s.fail_after = None);
+        let target = db.open(&["t"], "r1");
+        if same {
+            // Read again, and other values meanwhile, but the same rows by what the state says.
+            let n = write(&target, 1, &[json!([2, "c"])]);
+            commit(&target, 1, true, &[n]).unwrap();
+            assert_eq!(db.table("t"), ["1 a", "2 b"]);
+        } else {
+            let n = write(&target, 1, &[json!([2, "b"]), json!([3, "c"])]);
+            let e = commit(&target, 1, true, &[n]).unwrap_err();
+            assert!(e.message.contains("start it again"), "{e}");
+            assert!(db.rows("SELECT name FROM sqlite_schema WHERE name = 't'").is_empty());
+        }
+    }
 }
 
 /// Only what every dialect must say. The rest is what a new connector starts with.
