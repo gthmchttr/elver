@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Bits of a position that number the rows of one partition.
 const ROW_BITS: u32 = 40;
+/// Receipts of this pipeline for one target.
+const OURS: &str = "\"pipeline\" = $1 AND \"target\" = $2";
 
 /// A [`Target`] for any database with a [`Dialect`].
 pub struct SqlTarget<D>(Mutex<Inner<D>>);
@@ -54,7 +56,10 @@ impl<D: Dialect> SqlTarget<D> {
             if name == RECEIPTS || name.starts_with(STAGING) {
                 return Err(Error::config(format!("table name {name:?} is reserved")));
             }
-            let label = fold(&db, &table.label());
+            let mut label = table.label();
+            if db.ignores_case_of_tables() {
+                label = label.to_lowercase();
+            }
             if !labels.insert(label.clone()) {
                 return Err(Error::config(format!("two streams would load into table {label}")));
             }
@@ -205,17 +210,7 @@ impl<D: Dialect> Inner<D> {
         if self.db.exists(&table)? {
             return Ok(());
         }
-        let ty = |t| self.db.type_name(&t);
-        let (text, int, bool) = (ty(ColumnType::Text), ty(ColumnType::Int64), ty(ColumnType::Bool));
-        let sql = format!(
-            "CREATE TABLE {} (\"pipeline\" {text} NOT NULL, \"target\" {text} NOT NULL, \
-             \"run_id\" {text} NOT NULL, \"chunk\" {int} NOT NULL, \"last\" {bool} NOT NULL, \
-             \"rows\" {int} NOT NULL, \"state\" {text} NOT NULL, \"seq\" {int} NOT NULL, \
-             \"committed_at\" TIMESTAMP WITH TIME ZONE NOT NULL, \
-             PRIMARY KEY (\"pipeline\", \"target\", \"run_id\", \"chunk\"))",
-            table.sql()
-        );
-        let created = self.db.execute(&sql, &[]);
+        let created = self.db.create_receipts(&table);
         // Another pipeline, with other targets, may have been faster.
         if created.is_err() && self.db.describe(&table)?.is_some() {
             return Ok(());
@@ -225,11 +220,10 @@ impl<D: Dialect> Inner<D> {
 
     /// `which` may use parameters from `$3`.
     fn receipt(&mut self, i: usize, which: &str, more: &[&str]) -> Result<Option<CommitReceipt>> {
-        let text = self.db.type_name(&ColumnType::Text);
+        let text = |column| self.db.as_text(column);
+        let (chunk, last, rows) = (text("\"chunk\""), text("\"last\""), text("\"rows\""));
         let sql = format!(
-            "SELECT \"run_id\", CAST(\"chunk\" AS {text}), CAST(\"last\" AS {text}), \
-             CAST(\"rows\" AS {text}), \"state\" FROM {} \
-             WHERE \"pipeline\" = $1 AND \"target\" = $2 {which}",
+            "SELECT \"run_id\", {chunk}, {last}, {rows}, \"state\" FROM {} WHERE {OURS} {which}",
             self.receipts(i).sql()
         );
         let params = [&[&*self.pipeline, &*self.places[i].label], more].concat();
@@ -250,44 +244,44 @@ impl<D: Dialect> Inner<D> {
     }
 
     fn last_receipt(&mut self, i: usize) -> Result<Option<CommitReceipt>> {
-        self.receipt(i, "ORDER BY \"seq\" DESC LIMIT 1", &[])
+        let table = self.receipts(i).sql();
+        let newest = format!("AND \"seq\" = (SELECT max(\"seq\") FROM {table} WHERE {OURS})");
+        self.receipt(i, &newest, &[])
     }
 
     /// Fails if this chunk already has one: the primary key is the last line against a double load.
     fn write_receipt(&mut self, i: usize, r: &CommitReceipt) -> Result<()> {
         let table = self.receipts(i).sql();
+        let (pipeline, target) = (self.pipeline.clone(), self.places[i].label.clone());
+        // Asked for on its own, because some databases refuse to read the table that they change.
+        let newest = ["coalesce(max(\"seq\"), 0)".into()];
+        let from = format!("{table} WHERE {OURS}");
+        let seq = self.numbers(&newest, &from, &[&pipeline, &target])?[0] + 1;
+        // As text, because not every database has a word for true.
+        let last = u8::from(r.last);
         let sql = format!(
             "INSERT INTO {table} (\"pipeline\", \"target\", \"run_id\", \"state\", \"chunk\", \
-             \"last\", \"rows\", \"seq\", \"committed_at\") VALUES ($1, $2, $3, $4, {}, {}, {}, \
-             (SELECT coalesce(max(\"seq\"), 0) + 1 FROM {table} \
-             WHERE \"pipeline\" = $1 AND \"target\" = $2), CURRENT_TIMESTAMP)",
-            r.chunk, r.last, r.rows
+             \"last\", \"rows\", \"seq\", \"committed_at\") \
+             VALUES ($1, $2, $3, $4, {}, '{last}', {}, {seq}, CURRENT_TIMESTAMP)",
+            r.chunk, r.rows
         );
-        let state = r.state.to_string();
-        let params = [&self.pipeline, &self.places[i].label, &r.run_id, &state];
-        self.db.execute(&sql, &params.map(|p| p.as_str()))?;
-        self.forget(&table, i)
-    }
+        self.db.execute(&sql, &[&pipeline, &target, &r.run_id, &r.state.to_string()])?;
 
-    /// Only the newest receipt is ever continued from, and states can be large. Of the others, a
-    /// run may still ask whether they are there.
-    fn forget(&mut self, table: &str, i: usize) -> Result<()> {
-        let ours = "\"pipeline\" = $1 AND \"target\" = $2";
-        let newest = format!("(SELECT max(\"seq\") FROM {table} WHERE {ours})");
-        let params = [&*self.pipeline.clone(), &*self.places[i].label.clone()];
+        // Only the newest receipt is ever continued from, and states can be large. Of the others, a
+        // run may still ask whether they are there.
         let sql = format!(
             "UPDATE {table} SET \"state\" = 'null' \
-             WHERE {ours} AND \"seq\" < {newest} AND \"state\" <> 'null'"
+             WHERE {OURS} AND \"seq\" < {seq} AND \"state\" <> 'null'"
         );
-        self.db.execute(&sql, &params)?;
-        let old = format!("{ours} AND \"seq\" <= {newest} - {KEPT}");
-        self.db.execute(&format!("DELETE FROM {table} WHERE {old}"), &params)
+        self.db.execute(&sql, &[&pipeline, &target])?;
+        let Some(old) = seq.checked_sub(KEPT) else { return Ok(()) };
+        let sql = format!("DELETE FROM {table} WHERE {OURS} AND \"seq\" <= {old}");
+        self.db.execute(&sql, &[&pipeline, &target])
     }
 
     /// Numbers from a query with one row.
     fn numbers(&mut self, columns: &[String], from: &str, params: &[&str]) -> Result<Vec<u64>> {
-        let text = self.db.type_name(&ColumnType::Text);
-        let columns: Vec<_> = columns.iter().map(|c| format!("CAST({c} AS {text})")).collect();
+        let columns: Vec<_> = columns.iter().map(|c| self.db.as_text(c)).collect();
         let sql = format!("SELECT {} FROM {from}", columns.join(", "));
         let row = self.db.query(&sql, params)?.into_iter().next().unwrap_or_default();
         let numbers: Option<Vec<u64>> = row.into_iter().map(|v| v?.parse().ok()).collect();
@@ -297,7 +291,7 @@ impl<D: Dialect> Inner<D> {
     }
 
     fn count(&mut self, table: &Table) -> Result<u64> {
-        Ok(self.numbers(&["count(*)".into()], &table.sql(), &[])?[0])
+        Ok(self.numbers(&[self.db.count("*")], &table.sql(), &[])?[0])
     }
 }
 
@@ -454,9 +448,9 @@ impl<D: Dialect> Inner<D> {
         }
         // `count(column)` leaves out nulls, so one scan answers both questions. The writers refused
         // nulls already, but a database may store other values as null: SQLite does that to NaN.
-        let mut columns = vec!["count(*)".to_string()];
+        let mut columns = vec![self.db.count("*")];
         if load.mode == WriteMode::Merge {
-            columns.extend(load.key.iter().map(|k| format!("count({})", quote(k))));
+            columns.extend(load.key.iter().map(|k| self.db.count(&quote(k))));
         }
         let counts = self.numbers(&columns, &stage.table.sql(), &[])?;
         same_count(counts[0], rows)?;
@@ -495,7 +489,7 @@ impl<D: Dialect> Inner<D> {
             Assign { column: f.name.clone(), value }
         };
         let cursor = load.dedup_cursor.as_ref().and_then(|c| column(from.1, c));
-        let cursor = cursor.map(|f| self.db.sort_key(&quote(&f.name), &f.ty));
+        let cursor = cursor.map(|f| self.db.newest(&self.db.sort_key(&quote(&f.name), &f.ty)));
         Apply {
             target: to.0.clone(),
             staged: from.0.clone(),
@@ -522,11 +516,11 @@ impl<D: Dialect> Inner<D> {
         }
         // If another run took the lock in between, the earlier chunks are gone.
         let from = format!(
-            "{} WHERE \"pipeline\" = $1 AND \"target\" = $2 AND \"run_id\" = $3 AND \"chunk\" < {}",
+            "{} WHERE {OURS} AND \"run_id\" = $3 AND \"chunk\" < {}",
             self.receipts(i).sql(),
             spec.chunk
         );
-        let columns = ["count(*)".into(), "coalesce(sum(\"rows\"), 0)".into()];
+        let columns = [self.db.count("*"), "coalesce(sum(\"rows\"), 0)".into()];
         let params = [self.pipeline.clone(), self.places[i].label.clone(), self.run_id.clone()];
         let earlier = self.numbers(&columns, &from, &params.each_ref().map(|p| p.as_str()))?;
         let now = self.db.describe(&all)?;
@@ -596,14 +590,6 @@ pub fn swap(db: &mut impl Dialect, new: &Table, target: &Table) -> Result<()> {
     db.swap(new, target)
 }
 
-fn fold(db: &impl Dialect, name: &str) -> String {
-    if db.ignores_case() {
-        name.to_lowercase()
-    } else {
-        name.into()
-    }
-}
-
 fn check_name(db: &impl Dialect, what: &str, name: &str) -> Result<()> {
     let why = if name.is_empty() {
         "is empty".into()
@@ -622,7 +608,7 @@ fn check_columns(db: &impl Dialect, load: &StreamLoad) -> Result<()> {
     for f in &load.schema.fields {
         check_name(db, "column", &f.name)?;
         // The protocol compares names exactly; the database may not.
-        let name = fold(db, &f.name);
+        let name = if db.ignores_case() { f.name.to_lowercase() } else { f.name.clone() };
         let why = if name.starts_with("_elver_") {
             "is reserved"
         } else if !seen.insert(name) {

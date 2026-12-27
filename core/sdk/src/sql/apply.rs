@@ -5,7 +5,9 @@ use crate::protocol::{DELETED, SEQUENCE};
 const T: &str = "_elver_t";
 const S: &str = "_elver_s";
 
-/// A staged load and where it goes, as portable statements. A dialect may run others instead.
+/// A staged load and where it goes, as portable statements. A dialect may run others instead, made
+/// of the same parts. In all of them the alias of the staged table is `_elver_s`, and that of the
+/// target `_elver_t`.
 #[derive(Debug, Clone)]
 pub struct Apply {
     pub target: Table,
@@ -37,22 +39,24 @@ impl Apply {
         format!("{} DESC", quote(POSITION))
     }
 
-    fn values(&self) -> String {
+    /// The staged values of all columns, in the order of [`names`](Self::names).
+    pub fn values(&self) -> String {
         self.columns.iter().map(|c| c.value.as_str()).collect::<Vec<_>>().join(", ")
     }
 
-    fn names(&self) -> String {
+    pub fn names(&self) -> String {
         self.columns.iter().map(|c| quote(&c.column)).collect::<Vec<_>>().join(", ")
     }
 
-    /// Uses the cast value, so both sides have the same type.
-    fn same_key(&self) -> String {
+    /// Joins both tables. Uses the cast value, so both sides have the same type.
+    pub fn same_key(&self) -> String {
         let keys = self.columns.iter().filter(|c| self.key.contains(&c.column));
         let same = keys.map(|c| format!("{T}.{} = {}", quote(&c.column), c.value));
         same.collect::<Vec<_>>().join(" AND ")
     }
 
-    fn kept(&self) -> String {
+    /// ` AND` and what is true for staged rows that are not deletes, or nothing.
+    pub fn kept(&self) -> String {
         match self.changes {
             true => format!(" AND NOT {S}.{}", quote(DELETED)),
             false => String::new(),
@@ -127,8 +131,9 @@ impl Apply {
         )
     }
 
+    /// `cursor` is the term for the `dedup_cursor`.
     pub(super) fn newest_first(changes: bool, cursor: Option<String>) -> String {
-        let cursor = cursor.filter(|_| !changes).map(|c| format!("{c} DESC NULLS LAST, "));
+        let cursor = cursor.filter(|_| !changes).map(|c| c + ", ");
         let sequence = changes.then(|| format!("{} DESC, ", quote(SEQUENCE)));
         let first = sequence.or(cursor).unwrap_or_default();
         first + &Self::position_order()

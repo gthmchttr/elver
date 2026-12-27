@@ -78,6 +78,11 @@ pub trait Dialect: Send + 'static {
     fn ignores_case(&self) -> bool {
         false
     }
+    /// The same for the names of tables and namespaces, where the database tells them apart another
+    /// way than those of columns.
+    fn ignores_case_of_tables(&self) -> bool {
+        self.ignores_case()
+    }
 
     // Transactions.
 
@@ -99,6 +104,21 @@ pub trait Dialect: Send + 'static {
 
     // Tables.
 
+    /// Makes the table [`RECEIPTS`](super::RECEIPTS). Another may do it with other types, but with
+    /// the same columns and key.
+    fn create_receipts(&mut self, table: &Table) -> Result<()> {
+        let ty = |t| self.type_name(&t);
+        let (text, int, bool) = (ty(ColumnType::Text), ty(ColumnType::Int64), ty(ColumnType::Bool));
+        let sql = format!(
+            "CREATE TABLE {} (\"pipeline\" {text} NOT NULL, \"target\" {text} NOT NULL, \
+             \"run_id\" {text} NOT NULL, \"chunk\" {int} NOT NULL, \"last\" {bool} NOT NULL, \
+             \"rows\" {int} NOT NULL, \"state\" {text} NOT NULL, \"seq\" {int} NOT NULL, \
+             \"committed_at\" TIMESTAMP WITH TIME ZONE NOT NULL, \
+             PRIMARY KEY (\"pipeline\", \"target\", \"run_id\", \"chunk\"))",
+            table.sql()
+        );
+        self.execute(&sql, &[])
+    }
     /// `key` is only given for tables created by a merge, where it is known to be unique. Leave the
     /// primary key out if merging is faster without, or if it would block [`alter`](Self::alter):
     /// DuckDB cannot widen a column that is part of one.
@@ -195,6 +215,18 @@ pub trait Dialect: Send + 'static {
 
     // Expressions.
 
+    /// Counts `what`: a column, or `*`.
+    fn count(&self, what: &str) -> String {
+        format!("count({what})")
+    }
+    /// A number or truth value as text.
+    fn as_text(&self, value: &str) -> String {
+        format!("CAST({value} AS {})", self.type_name(&ColumnType::Text))
+    }
+    /// The `ORDER BY` term that puts the highest first and nulls last.
+    fn newest(&self, value: &str) -> String {
+        format!("{value} DESC NULLS LAST")
+    }
     /// Only called if the types differ, and `to` holds every value of `from`.
     fn cast(&self, value: &str, _from: &ColumnType, to: &ColumnType) -> String {
         format!("CAST({value} AS {})", self.type_name(to))

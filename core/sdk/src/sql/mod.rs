@@ -1,4 +1,5 @@
-//! What SQL connectors share. Sources have [`Where`], [`Cursor`], [`condition`] and [`not_own`].
+//! What SQL connectors share. Sources have [`Where`], [`Cursor`], [`condition`], [`ranges`] and
+//! [`not_own`]. Both have [`named`] and [`positional`] for parameters.
 //! Sinks share receipts, staging, and what happens inside the one transaction that makes a load
 //! visible.
 //!
@@ -31,12 +32,16 @@
 mod apply;
 mod dialect;
 mod filter;
+mod params;
+mod ranges;
 mod target;
 mod window;
 
 pub use apply::{Apply, Assign};
 pub use dialect::{Dialect, Stage};
 pub use filter::Where;
+pub use params::{named, positional};
+pub use ranges::{cuts, ranges};
 pub use target::{swap, SqlTarget};
 pub use window::{condition, Cursor};
 
@@ -45,7 +50,7 @@ use crate::protocol::{ColumnType, Field, Schema, SchemaChange, StreamId};
 /// Holds the receipts, in the namespace of each target.
 pub const RECEIPTS: &str = "_etl_commits";
 /// How many receipts of a pipeline each target keeps.
-const KEPT: u32 = 100;
+const KEPT: u64 = 100;
 const STAGING: &str = "_elver_stage_";
 /// Staging tables for a merge only: where a row was in the load.
 const POSITION: &str = "_elver_pos";
