@@ -171,7 +171,7 @@ fn values_that_do_not_fit_the_users_columns_exactly_are_refused() {
             "timestamp NULL",
             T::Timestamp { utc: true },
             Cell::Int(year),
-            Cell::Int(4_102_444_800_000_000),
+            Cell::Int(7_258_118_400_000_000),
         ),
         ("year", T::Int16, Cell::Int(1999), Cell::Int(24)),
         ("tinyint", T::Int16, Cell::Int(-128), Cell::Int(128)),

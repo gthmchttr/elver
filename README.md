@@ -2,7 +2,7 @@
 
 A fast, reliable tool for loading data from A to B. No server, no scheduler, no containers.
 
-**Status:** early, version 0.1.0. It loads CSV, JSON and Parquet files, and DuckDB, Postgres and SQLite databases, in any direction. From Postgres it can also follow changes.
+**Status:** early, version 0.1.0. It loads CSV, JSON and Parquet files, and DuckDB, MySQL, MariaDB, Postgres and SQLite databases, in any direction. From Postgres it can also follow changes.
 
 ```yaml
 # orders.yaml
@@ -30,7 +30,7 @@ For Linux and, [after version 0.1.0](docs/releasing.md#where-it-runs), macOS, on
 ## Build
 ```sh
 (cd core && cargo build --release --locked)
-for c in csv json parquet duckdb postgres sqlite; do (cd connectors/$c && cargo build --release --locked); done
+for c in csv json parquet duckdb mysql postgres sqlite; do (cd connectors/$c && cargo build --release --locked); done
 ```
 On a Mac this needs the command line tools: `xcode-select --install`.
 
@@ -47,7 +47,7 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/sdk` | What every connector is built on |
 | `core/files` | What connectors for files have in common |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
-| `connectors/` | One independent project per connector: `csv`, `json`, `parquet`, `duckdb`, `postgres`, `sqlite` |
+| `connectors/` | One independent project per connector: `csv`, `json`, `parquet`, `duckdb`, `mysql`, `postgres`, `sqlite` |
 | `docker/` | The Docker images and their test |
 | `docs/cli.md` | The command, its output and exit codes |
 | `docs/pipeline-file.md` | Everything a pipeline file can say |
@@ -66,7 +66,7 @@ CI fails if the tests run less than 90% of the lines of `core` or of any connect
 ```sh
 rustup component add llvm-tools
 tools/get-cargo-llvm-cov.sh ~/.cargo/bin
-python3 tools/coverage.py                          # everything; needs ELVER_TEST_POSTGRES, see connectors/index.toml
+python3 tools/coverage.py                          # everything; needs ELVER_TEST_POSTGRES and ELVER_TEST_MYSQL, see connectors/index.toml
 python3 tools/coverage.py measure csv              # or only what you changed
 python3 tools/coverage.py report
 python3 tools/coverage.py missing core/files/src/sink.rs   # the lines no test ran

@@ -1,7 +1,7 @@
 //! MySQL or MariaDB through another client, so that no test lets the connector grade itself.
 //!
-//! `ELVER_TEST_MYSQL` must name a server that tests may do anything to, as its administrator:
-//! `mysql://root:secret@127.0.0.1:3306`. See the README for what it needs.
+//! `ELVER_TEST_MYSQL` or `ELVER_TEST_MARIADB` must name a server that tests may do anything to, as
+//! its administrator: `mysql://root:secret@127.0.0.1:3306`. See the README for what it needs.
 #![allow(dead_code)] // each test program uses its own part
 
 use elver_sdk::protocol::{client::Client, *};
@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 pub const PROGRAM: &str = env!("CARGO_BIN_EXE_elver-connector-mysql");
 
 pub fn server() -> String {
-    let url = std::env::var("ELVER_TEST_MYSQL");
+    let url = std::env::var("ELVER_TEST_MYSQL").or(std::env::var("ELVER_TEST_MARIADB"));
     let url = url.expect("set ELVER_TEST_MYSQL to the URL of a server for tests, see README");
     url.trim_end_matches('/').to_string()
 }

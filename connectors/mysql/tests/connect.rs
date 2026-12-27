@@ -134,8 +134,8 @@ fn every_way_to_log_in_works() {
                 check(&config)
             };
             let what = format!("{plugin}, password {n}");
-            if plugin == "ed25519" && password.is_empty() {
-                // The server lets nobody in, not even its own client.
+            // Before 11.8, the server lets nobody in like that, not even its own client.
+            if plugin == "ed25519" && password.is_empty() && version().1 < (11, 8) {
                 assert_eq!(log_in("", "disable", false).unwrap_err().class, ErrorClass::Config);
                 admin.query_drop(format!("DROP USER {user}")).unwrap();
                 continue;
