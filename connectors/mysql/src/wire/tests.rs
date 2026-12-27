@@ -14,9 +14,9 @@ fn versions() {
     assert_eq!(read("5.5.5-10.11.9-MariaDB"), maria(10, 11, 9));
     assert_eq!(Version::read("new"), None);
     read("8.0.40").check().unwrap();
-    maria(10, 6, 0).check().unwrap();
-    let e = maria(10, 5, 9).check().unwrap_err();
-    assert_eq!(e.message, "this server is MariaDB 10.5; 10.6 or newer is needed");
+    maria(10, 11, 0).check().unwrap();
+    let e = maria(10, 6, 9).check().unwrap_err();
+    assert_eq!(e.message, "this server is MariaDB 10.6; 10.11 or newer is needed");
     read("5.7.44").check().unwrap_err();
 }
 

@@ -148,7 +148,7 @@ impl DuckDb {
         }
         let any =
             format!("SELECT CAST(count(*) AS VARCHAR) FROM (FROM {} LIMIT 1)", load.target.sql());
-        Ok(self.count(&any, &[])? == 0 && self.can_swap(&load.target)?)
+        Ok(self.count(&any, &[])? == 0 && self.can_swap(&load.staged, &load.target)?)
     }
 
     fn mark_numeric(&mut self, table: &Table, column: &str) -> Result<()> {

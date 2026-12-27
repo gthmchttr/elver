@@ -1,6 +1,6 @@
 # elver-connector-mysql
 
-Reads from and writes to MySQL and MariaDB. Tested with MySQL 8.4 and 9.7, and MariaDB 10.11, 11.4, 11.8 and 12.3; it refuses servers older than MySQL 8.0 and MariaDB 10.6.
+Reads from and writes to MySQL and MariaDB. Tested with MySQL 8.4 and 9.7, and MariaDB 10.11, 11.4, 11.8 and 12.3; it refuses servers older than MySQL 8.0 and MariaDB 10.11.
 
 It cannot follow changes yet: `read: resume` is refused, as the binary log of the server is not read. Read with a cursor, or in full.
 

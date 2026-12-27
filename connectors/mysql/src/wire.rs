@@ -88,7 +88,7 @@ impl Version {
     fn check(self) -> Result<()> {
         let (name, oldest) = match self.flavour {
             Flavour::MySql => ("MySQL", (8, 0, 0)),
-            Flavour::MariaDb => ("MariaDB", (10, 6, 0)),
+            Flavour::MariaDb => ("MariaDB", (10, 11, 0)),
         };
         if self.number >= oldest {
             return Ok(());

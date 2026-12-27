@@ -1,4 +1,4 @@
-//! MySQL 8.0 and MariaDB 10.6 and newer, as a source and a sink. See docs/connectors.md for the
+//! MySQL 8.0 and MariaDB 10.11 and newer, as a source and a sink. See docs/connectors.md for the
 //! rules.
 
 mod catalog;
