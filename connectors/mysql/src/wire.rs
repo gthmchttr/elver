@@ -5,7 +5,7 @@
 //! thread, and certificates checked as `sslmode` says. Encryption comes from the SDK.
 
 use crate::login;
-use crate::settings::{Settings, MYSQL};
+use crate::settings::{Settings, MYSQL, PUBLIC_KEY};
 use elver_sdk::cancel::HookGuard;
 use elver_sdk::server::{Stream, Tls};
 use elver_sdk::sql::{literal, named};
@@ -19,6 +19,12 @@ use std::time::Duration;
 const READ: usize = 256 << 10;
 /// The most that one packet holds. Whatever is longer goes on in the next.
 const PACKET: usize = 0xff_ffff;
+/// The most that `max_allowed_packet` can be, and so the longest message that a server sends.
+const LONGEST: usize = if cfg!(test) { 40 << 20 } else { 1 << 30 };
+/// The most columns that a table or a query can have.
+const COLUMNS: usize = 4096;
+/// A server needs one or two steps to log somebody in.
+const STEPS: usize = 8;
 /// As long as the server allows it to wait for us, in seconds: a year.
 const FOREVER: u32 = 31_536_000;
 
@@ -51,7 +57,7 @@ pub enum Flavour {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version {
     pub flavour: Flavour,
-    pub number: (u32, u32),
+    pub number: (u32, u32, u32),
 }
 
 impl Version {
@@ -69,19 +75,20 @@ impl Version {
         let text = text.strip_prefix("5.5.5-").unwrap_or(text);
         let mut parts = text.split(|c: char| !c.is_ascii_digit()).map(str::parse);
         let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else { return None };
-        Some(Self { flavour, number: (major, minor) })
+        let patch = parts.next().and_then(|p| p.ok()).unwrap_or(0);
+        Some(Self { flavour, number: (major, minor, patch) })
     }
 
     /// The oldest whose behaviour this connector relies on.
     fn check(self) -> Result<()> {
         let (name, oldest) = match self.flavour {
-            Flavour::MySql => ("MySQL", (8, 0)),
-            Flavour::MariaDb => ("MariaDB", (10, 6)),
+            Flavour::MySql => ("MySQL", (8, 0, 0)),
+            Flavour::MariaDb => ("MariaDB", (10, 6, 0)),
         };
         if self.number >= oldest {
             return Ok(());
         }
-        let ((a, b), (c, d)) = (self.number, oldest);
+        let ((a, b, _), (c, d, _)) = (self.number, oldest);
         Err(Error::config(format!("this server is {name} {a}.{b}; {c}.{d} or newer is needed")))
     }
 }
@@ -254,7 +261,7 @@ impl Connection {
             stream,
             host: host.clone(),
             settings: settings.clone(),
-            version: Version { flavour: Flavour::MySql, number: (0, 0) },
+            version: Version { flavour: Flavour::MySql, number: (0, 0, 0) },
             id: String::new(),
             sequence: sequence + 1,
             no_eof: capabilities & can::NO_EOF != 0,
@@ -304,7 +311,7 @@ impl Connection {
             answer.extend(attributes);
         }
         self.send(&answer)?;
-        loop {
+        for _ in 0..STEPS {
             let packet = self.packet()?.to_vec();
             match packet.split_first().ok_or_else(garbled)? {
                 (0x00, _) => return Ok(()),
@@ -327,9 +334,12 @@ impl Connection {
                     let proof = login::parsec(&self.password()?, &nonce, salt)?;
                     self.send(&proof)?;
                 }
+                // Nobody has asked for data yet.
+                (0xfb, _) => return Err(self.refuse_data()),
                 _ => return Err(garbled()),
             }
         }
+        Err(garbled())
     }
 
     fn password(&self) -> Result<Vec<u8>> {
@@ -350,11 +360,11 @@ impl Connection {
             // First it says how it stores the password.
             "parsec" => vec![],
             // For PAM, LDAP and the tokens of cloud providers.
-            "mysql_clear_password" | "dialog" if !self.is_private() => {
+            "mysql_clear_password" if !self.is_private() => {
                 return Err(Error::config(format!(
-                    "the server wants the password in readable form ({plugin}). Elver sends it only \
+                "the server wants the password in readable form ({plugin}). Elver sends it only \
                      over a connection that is safe: set sslmode to verify-full or verify-ca"
-                )))
+            )))
             }
             "mysql_clear_password" => [&password[..], &[0]].concat(),
             "mysql_old_password" => return Err(old_password()),
@@ -378,6 +388,14 @@ impl Connection {
         let password = self.password()?;
         if self.stream.is_encrypted() || !self.stream.is_tcp() {
             return self.send(&[&password[..], &[0]].concat());
+        }
+        if !self.settings.trust_public_key {
+            return Err(Error::config(format!(
+                "the server does not remember the password from an earlier login and wants all of \
+                 it, which Elver does not send without TLS. Turn on TLS on the server and set \
+                 sslmode to require or verify-full, or set {PUBLIC_KEY} to true if nobody can \
+                 change traffic on this network"
+            )));
         }
         self.send(&[2])?;
         let packet = self.packet()?.to_vec();
@@ -406,7 +424,7 @@ impl Connection {
             "SET NAMES utf8mb4, sql_mode = 'ANSI_QUOTES,STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES,\
              NO_AUTO_VALUE_ON_ZERO', time_zone = '+00:00', autocommit = 1, lc_messages = 'en_US', \
              sql_safe_updates = 0, sql_select_limit = DEFAULT, sql_notes = 1, \
-             max_sort_length = 8192, net_read_timeout = {FOREVER}, net_write_timeout = {FOREVER}, \
+             max_sort_length = 8192, max_error_count = 64, net_read_timeout = {FOREVER}, net_write_timeout = {FOREVER}, \
              wait_timeout = {FOREVER}, {own}"
         ))?;
         Ok(())
@@ -494,6 +512,10 @@ impl Connection {
         self.long.extend_from_slice(&self.input[body]);
         while !last {
             let (body, end) = self.part()?;
+            if self.long.len() + body.len() > LONGEST {
+                self.lost = true;
+                return Err(garbled());
+            }
             self.long.extend_from_slice(&self.input[body]);
             last = end;
         }
@@ -572,6 +594,10 @@ impl Connection {
     }
 
     fn columns(&mut self, count: usize) -> Result<Vec<Sent>> {
+        if count > COLUMNS {
+            self.lost = true;
+            return Err(garbled());
+        }
         let mut columns = vec![];
         for _ in 0..count {
             let mut values = Values(self.packet()?);
@@ -665,6 +691,10 @@ impl Connection {
         };
         let (columns, parameters) =
             (u16::from_le_bytes([*c0, *c1]), u16::from_le_bytes([*p0, *p1]));
+        if usize::from(parameters) > COLUMNS {
+            self.command(0x19, id)?;
+            return Err(Error::config("the statement has too many parameters"));
+        }
         self.columns(parameters.into())?;
         self.columns(columns.into())?;
         Ok((*id, parameters, columns))
@@ -677,7 +707,8 @@ impl Connection {
         self.command(0x17, &[&id[..], &[0, 1, 0, 0, 0]].concat())?;
         let count = match self.answer()? {
             Answer::Columns(count) => count,
-            _ => return Err(garbled()),
+            Answer::WantsData => return Err(self.refuse_data()),
+            Answer::Done(_) => return Err(garbled()),
         };
         let columns = self.columns(count)?;
         if self.input.len() < READ {
@@ -693,7 +724,8 @@ impl Connection {
 
     // LOAD DATA.
 
-    /// Starts a `LOAD DATA LOCAL`, which then waits for data.
+    /// Starts a `LOAD DATA LOCAL`, which then waits for data. The name of a file that the server
+    /// answers with means nothing: it gets what the caller hands to [`load`](Self::load).
     pub fn start_load(&mut self, sql: &str) -> Result<()> {
         self.command(3, sql.as_bytes())?;
         match self.answer()? {
@@ -717,7 +749,8 @@ impl Connection {
         self.send(&[])?;
         match self.answer()? {
             Answer::Done(done) => Ok(done),
-            _ => Err(garbled()),
+            Answer::WantsData => Err(self.refuse_data()),
+            Answer::Columns(_) => Err(garbled()),
         }
     }
 }
@@ -925,90 +958,4 @@ pub fn was_stopped(e: &Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn versions() {
-        let read = |text| Version::read(text).unwrap();
-        let maria = |a, b| Version { flavour: Flavour::MariaDb, number: (a, b) };
-        assert_eq!(read("8.4.13"), Version { flavour: Flavour::MySql, number: (8, 4) });
-        assert_eq!(read("9.7.0-commercial").number, (9, 7));
-        assert_eq!(read("11.4.14-MariaDB-ubu2404"), maria(11, 4));
-        assert_eq!(read("5.5.5-10.11.9-MariaDB"), maria(10, 11));
-        assert_eq!(Version::read("new"), None);
-        read("8.0.40").check().unwrap();
-        maria(10, 6).check().unwrap();
-        let e = maria(10, 5).check().unwrap_err();
-        assert_eq!(e.message, "this server is MariaDB 10.5; 10.6 or newer is needed");
-        read("5.7.44").check().unwrap_err();
-    }
-
-    #[test]
-    fn errors_name_columns_but_never_show_values() {
-        for (code, message, expected) in [
-            (
-                1062,
-                "Duplicate entry 'it' for key '1' for key 't.a'",
-                "Duplicate entry '...' for key 't.a'",
-            ),
-            (
-                1366,
-                "Incorrect integer value: 'a' for b' for column 'c' at row 1",
-                "Incorrect integer value: '...' for column 'c' at row 1",
-            ),
-            (
-                1292,
-                "Truncated incorrect DOUBLE value: 'x'",
-                "Truncated incorrect DOUBLE value: '...'",
-            ),
-            (1366, "Incorrect value: 'cut", "Incorrect value: '..."),
-            (
-                1690,
-                "BIGINT value is out of range in '(5 + 1)'",
-                "BIGINT value is out of range in '...'",
-            ),
-            (
-                1406,
-                "Data too long for column 'c' at row 1",
-                "Data too long for column 'c' at row 1",
-            ),
-        ] {
-            assert_eq!(without_values(code, message), expected);
-        }
-    }
-
-    #[test]
-    fn errors_have_a_class_and_a_number() {
-        let packet = |code: u16, state: &str| {
-            [&[0xff][..], &code.to_le_bytes(), b"#", state.as_bytes(), b"why"].concat()
-        };
-        for (number, state, class) in [
-            (1045, "28000", ErrorClass::Config),
-            (1213, "40001", ErrorClass::Transient),
-            (1064, "42000", ErrorClass::Schema),
-            (1406, "22001", ErrorClass::BadData),
-            (9999, "08S01", ErrorClass::Transient),
-            (9999, "HY000", ErrorClass::Fatal),
-        ] {
-            let e = server_error(&packet(number, state), "MySQL");
-            assert_eq!((e.class, code(&e)), (class, number), "{e}");
-        }
-        assert_eq!(
-            server_error(b"\xff\x10\x04Too many", "MySQL").message,
-            "MySQL says: Too many [1040]"
-        );
-        assert_eq!(code(&Error::fatal("no number")), 0);
-    }
-
-    #[test]
-    fn what_is_no_answer_is_an_error_and_not_a_panic() {
-        assert!(Greeting::read(b"").is_none());
-        assert!(Greeting::read(b"\x0a8.4\0abc").is_none());
-        assert!(Values(b"\xfc\x01").bytes().is_err());
-        assert!(Values(b"\x05ab").bytes().is_err());
-        assert_eq!(Values(b"\xfd\x01\x00\x00z").bytes().unwrap(), Some(&b"z"[..]));
-        assert_eq!(Values(b"\xfb").bytes().unwrap(), None);
-        assert!(done(b"\0").is_err());
-    }
-}
+mod tests;

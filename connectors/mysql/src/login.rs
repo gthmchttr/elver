@@ -1,13 +1,15 @@
 //! What each way to log in wants to see of the password. None of it goes over the network readable,
 //! unless the connection itself is safe.
 
-use aws_lc_rs::digest::{digest, Digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA512};
+use aws_lc_rs::digest::{digest, Digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use aws_lc_rs::rsa::{OaepPublicEncryptingKey, PublicEncryptingKey, OAEP_SHA1_MGF1SHA1};
 use aws_lc_rs::signature::Ed25519KeyPair;
 use aws_lc_rs::{pbkdf2, rand};
-use curve25519_dalek::scalar::clamp_integer;
-use curve25519_dalek::{EdwardsPoint, Scalar};
+use ed25519_dalek::hazmat::{raw_sign, ExpandedSecretKey};
+use ed25519_dalek::VerifyingKey;
 use elver_sdk::{Error, Result};
+use rustls_pki_types::{pem::PemObject, SubjectPublicKeyInfoDer};
+use sha2::{Digest as _, Sha512};
 use std::num::NonZeroU32;
 
 fn failed(what: &str) -> Error {
@@ -39,7 +41,8 @@ pub fn cached(password: &[u8], nonce: &[u8]) -> Vec<u8> {
 
 /// The whole password, for whoever has the private key to this public one.
 pub fn sealed(password: &[u8], nonce: &[u8], pem: &[u8]) -> Result<Vec<u8>> {
-    let der = der(pem).ok_or_else(|| failed("the server's public key is unreadable"))?;
+    let der = SubjectPublicKeyInfoDer::from_pem_slice(pem)
+        .map_err(|_| failed("the server's public key is unreadable"))?;
     let key = PublicEncryptingKey::from_der(&der).ok();
     let key = key.and_then(|key| OaepPublicEncryptingKey::new(key).ok());
     let key = key.ok_or_else(|| failed("the server's public key cannot be used"))?;
@@ -51,46 +54,12 @@ pub fn sealed(password: &[u8], nonce: &[u8], pem: &[u8]) -> Result<Vec<u8>> {
     Ok(sealed.to_vec())
 }
 
-/// The content of a PEM file.
-fn der(pem: &[u8]) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(pem).ok()?;
-    let digits = text.lines().filter(|l| !l.starts_with('-')).flat_map(|l| l.trim().bytes());
-    let (mut out, mut bits, mut held) = (vec![], 0u32, 0);
-    for digit in digits.take_while(|d| *d != b'=') {
-        let value = match digit {
-            b'A'..=b'Z' => digit - b'A',
-            b'a'..=b'z' => digit - b'a' + 26,
-            b'0'..=b'9' => digit - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        bits = bits << 6 | u32::from(value);
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            out.push((bits >> held) as u8);
-        }
-    }
-    Some(out)
-}
-
-/// `client_ed25519` of MariaDB: a signature as in RFC 8032, but the password takes the place of the
-/// 32 random bytes that libraries expect.
+/// `client_ed25519` of MariaDB: a signature as in RFC 8032, but with the hash of the password where
+/// libraries expect that of 32 random bytes.
 pub fn ed25519(password: &[u8], nonce: &[u8]) -> Vec<u8> {
-    let wide = |d: Digest| {
-        let bytes: [u8; 64] = d.as_ref().try_into().expect("SHA-512 has 64 bytes");
-        bytes
-    };
-    let secret = wide(hash(&SHA512, &[password]));
-    let (scalar, prefix) = secret.split_first_chunk::<32>().expect("64 bytes");
-    let s = Scalar::from_bytes_mod_order(clamp_integer(*scalar));
-    let public = EdwardsPoint::mul_base(&s).compress();
-    let r = Scalar::from_bytes_mod_order_wide(&wide(hash(&SHA512, &[prefix, nonce])));
-    let commitment = EdwardsPoint::mul_base(&r).compress();
-    let k = wide(hash(&SHA512, &[commitment.as_bytes(), public.as_bytes(), nonce]));
-    let answer = Scalar::from_bytes_mod_order_wide(&k) * s + r;
-    [commitment.to_bytes(), answer.to_bytes()].concat()
+    let key = ExpandedSecretKey::from_bytes(&Sha512::digest(password).into());
+    let public = VerifyingKey::from(&key);
+    raw_sign::<Sha512>(&key, nonce, &public).to_bytes().to_vec()
 }
 
 /// `parsec` of MariaDB. `salt` is how the server stores the password: `P`, how often to hash it as
@@ -125,8 +94,6 @@ mod tests {
             hex(cached(b"secret", &nonce)),
             "746ebe205d56a0707acb3e796e834e0dd7b1d61743b26bd5202c7a623230c7c9"
         );
-        assert_eq!(der(b"-----BEGIN X-----\nTWFu\nTWE=\n-----END X-----\n").unwrap(), b"ManMa");
-        assert_eq!(der(b"T!"), None);
         assert!(parsec(b"", &[], b"X").is_err());
         assert!(sealed(b"", &[1], b"TWFu").is_err());
     }
