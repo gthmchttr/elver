@@ -177,8 +177,11 @@ mod tests {
             has_snapshots: true,
             columns: vec![column("a", "int"), column("b,", "decimal(10,2)")],
             row: None,
+            row_at: 0,
             primary_key: vec![],
             indexes: vec![],
+            has_history: false,
+            cascades: None,
             rows: None,
             bytes: None,
         };

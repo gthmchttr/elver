@@ -664,17 +664,21 @@ name = "elver-connector-mysql"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "crc32fast",
  "ed25519-dalek",
  "elver-sdk",
  "elver-testkit",
+ "flate2",
  "itoa",
  "memchr",
  "mysql",
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
+ "zstd",
 ]
 
 [[package]]
@@ -697,6 +701,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

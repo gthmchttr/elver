@@ -16,7 +16,7 @@ pub fn days(year: u16, month: u8, day: u8) -> Option<i32> {
 }
 
 /// Year, month and day of a day since 1970.
-fn civil(days: i64) -> (i64, u8, u8) {
+pub fn civil(days: i64) -> (i64, u8, u8) {
     let days = days + 719_468;
     let (era, of_era) = (days.div_euclid(146_097), days.rem_euclid(146_097));
     let of_400 = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;

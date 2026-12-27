@@ -13,7 +13,7 @@ pub mod reject;
 pub mod rows;
 mod serve;
 pub mod server;
-#[cfg(feature = "spool")]
+#[cfg(any(feature = "spool", test))]
 pub mod spool;
 pub mod sql;
 pub mod traits;

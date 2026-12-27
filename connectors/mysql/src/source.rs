@@ -1,6 +1,8 @@
-//! The source: whole tables and cursor windows, all read as they were at one moment.
+//! The source: whole tables and cursor windows, all read as they were at one moment. Changes are in
+//! [`cdc`].
 
 use crate::catalog::{self, Column, Relation};
+use crate::cdc::{self, Outlook};
 use crate::decode::{Bad, Reader};
 use crate::raw;
 use crate::settings::Settings;
@@ -30,9 +32,6 @@ const PART: u64 = 25_000;
 const SPLIT_BY_INDEX: u64 = 1_000_000;
 /// Seconds to wait for a lock that others may be in the way of. Meanwhile, they wait for us.
 const PATIENCE: u32 = 5;
-pub const NO_RESUME: &str =
-    "this connector does not read the binary log of the server; read with a cursor or in \
-                             full";
 
 pub struct MySqlSource {
     pub settings: Settings,
@@ -47,15 +46,15 @@ pub struct Options {
 }
 
 /// A table and how it is read.
-struct Stream {
-    relation: Relation,
-    options: Options,
+pub struct Stream {
+    pub relation: Relation,
+    pub options: Options,
     /// The type of each column, in the same order.
     types: Vec<T>,
 }
 
 impl Stream {
-    fn new(relation: Relation, options: &Options) -> Result<Self> {
+    pub fn new(relation: Relation, options: &Options) -> Result<Self> {
         let types = relation.columns.iter().map(|c| types::read(c, &options.types));
         let types = types
             .collect::<Result<_>>()
@@ -63,10 +62,20 @@ impl Stream {
         Ok(Self { relation, options: options.clone(), types })
     }
 
-    fn column(&self, name: &str) -> Result<(&Column, &T)> {
+    pub fn column(&self, name: &str) -> Result<(&Column, &T)> {
         let column = self.relation.column(name)?;
         let at = self.relation.columns.iter().position(|c| c.name == name).ok_or_else(garbled)?;
         Ok((column, &self.types[at]))
+    }
+
+    /// How to read the values of a column.
+    pub fn reader(&self, column: &Column, ty: &T) -> Reader {
+        Reader {
+            zero_is_null: self.options.zero_is_null,
+            trim: *ty == T::NumericText && types::is_widest(column),
+            zerofill: *ty == T::NumericText && column.ty.contains("zerofill"),
+            check_json: *ty == T::Json && column.kind != "json" && !column.is_json,
+        }
     }
 
     fn sql(&self) -> String {
@@ -77,7 +86,7 @@ impl Stream {
         Where::and(self.options.filter.as_ref(), condition)
     }
 
-    fn schema(&self, names: &Option<Vec<String>>) -> Result<Schema> {
+    pub fn schema(&self, names: &Option<Vec<String>>) -> Result<Schema> {
         let field = |(c, ty): (&Column, &T)| {
             // Dates that are none become null.
             let dates = matches!(ty, T::Date | T::Timestamp { .. });
@@ -117,6 +126,7 @@ impl Source for MySqlSource {
         let mut db = Connection::open(&self.settings, cancel)?;
         let _guard = db.cut_on(cancel)?;
         let mut found = vec![];
+        let mut outlook = Outlook::new(&mut db, cancel)?;
         for relation in catalog::list(&mut db, self.settings.database())? {
             // Those of the database that was asked for need no more than their name.
             let namespace = match self.settings.database() {
@@ -132,7 +142,8 @@ impl Source for MySqlSource {
             let mut stream = Stream::new(relation, self.options.of(&id)?)?;
             let filter = stream.options.filter.clone();
             let filter = filter.map(|f| f.told(estimate(&mut db, &mut stream))).transpose()?;
-            let no_resume = Some(NO_RESUME.to_string());
+            let no_resume = Some(cdc::NO_WHERE.to_string());
+            let resume = outlook.of(&mut db, &stream.relation, &stream.options)?;
             found.push(StreamInfo {
                 id,
                 schema: stream.schema(&None)?,
@@ -140,22 +151,29 @@ impl Source for MySqlSource {
                 est_rows: stream.relation.rows,
                 est_bytes: stream.relation.bytes,
                 filter: filter.map(|f| Filter { no_resume, ..f }),
+                resume,
             });
         }
         Ok(found)
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
-        if let ReadMode::Resume { .. } = spec.mode {
-            return Err(Error::config(NO_RESUME));
-        }
         let db = Connection::open(&self.settings, cancel)?;
         let _guard = db.cut_on(cancel)?;
         let mut tables = vec![];
         for stream in &spec.streams {
             tables.push((self.table(&stream.stream)?, self.options.of(&stream.stream)?.clone()));
         }
-        let view = View::open(db, &tables, cancel)?;
+        match &spec.mode {
+            ReadMode::Table => {}
+            ReadMode::Resume { position: None, .. } => {
+                return cdc::first_copy(db, &tables, cancel);
+            }
+            ReadMode::Resume { position: Some(position), max_rows } => {
+                return cdc::changes(db, &tables, position, *max_rows, cancel);
+            }
+        }
+        let view = View::open(db, &tables, None, cancel)?;
         let streams = spec.streams.iter().zip(&view.streams);
         let bounds = view.pool.with(cancel, |db| {
             let one = |(wanted, stream): (&StreamOpen, &Stream)| {
@@ -200,7 +218,7 @@ fn estimate(db: &mut Connection, stream: &mut Stream) -> Result<()> {
 // One moment.
 
 /// Connections that all see the same moment.
-struct Pool {
+pub struct Pool {
     idle: Mutex<Idle>,
     given: Condvar,
 }
@@ -233,7 +251,11 @@ impl Pool {
     }
 
     /// Lends one that nobody else uses.
-    fn with<T>(&self, cancel: &Cancel, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    pub fn with<T>(
+        &self,
+        cancel: &Cancel,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
         let mut connection = self.take(cancel)?;
         let guard = connection.cut_on(cancel)?;
         let done = f(&mut connection);
@@ -250,10 +272,10 @@ impl Pool {
 }
 
 /// One open read of one or more streams, as they were at one moment.
-struct View {
-    streams: Vec<Stream>,
+pub struct View {
+    pub streams: Vec<Stream>,
     bounds: Vec<Option<CursorBounds>>,
-    pool: Pool,
+    pub pool: Pool,
     /// Keeps others from writing to tables that have no snapshots.
     keeper: Mutex<Option<Connection>>,
 }
@@ -290,6 +312,17 @@ fn lock_tables<'a>(
     }
 }
 
+/// Runs while nobody can write to the tables.
+pub type Note<'a> = &'a mut dyn FnMut(&mut Connection) -> Result<()>;
+
+/// Keeps the tables from being changed until the transaction of this connection ends.
+pub fn hold<'a>(db: &mut Connection, tables: impl Iterator<Item = &'a Table>) -> Result<()> {
+    for table in tables {
+        db.query(&format!("SELECT 1 FROM {} LIMIT 0", table.sql()), &[])?;
+    }
+    Ok(())
+}
+
 /// Starts a transaction on each connection, between two moments without a single write.
 ///
 /// Snapshots that are taken one after the other do not agree. So a connection of its own keeps
@@ -299,14 +332,15 @@ fn lock_tables<'a>(
 /// Each also touches every table, which keeps it from being changed or dropped until the read ends.
 fn begin(
     lanes: &mut [Connection],
-    coordinator: Option<&mut Connection>,
+    mut coordinator: Option<&mut Connection>,
     relations: &[Relation],
+    note: Option<Note>,
 ) -> std::result::Result<(), Missed> {
-    let mut locked = None;
     let mut lockable = relations.iter().filter(|r| r.has_snapshots).peekable();
-    if let Some(db) = coordinator.filter(|_| lockable.peek().is_some()) {
+    if let Some(db) = coordinator.as_mut().filter(|_| lockable.peek().is_some()) {
+        // Only then InnoDB also waits for transactions that were prepared and left alone.
+        db.execute("SET autocommit = 0, innodb_table_locks = 1")?;
         lock_tables(db, lockable)?;
-        locked = Some(db);
     }
     let mut start = || -> Result<()> {
         for db in lanes.iter_mut() {
@@ -315,15 +349,17 @@ fn begin(
             db.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")?;
         }
         for db in lanes.iter_mut() {
-            for r in relations {
-                db.query(&format!("SELECT 1 FROM {} LIMIT 0", r.table.sql()), &[])?;
-            }
+            hold(db, relations.iter().map(|r| &r.table))?;
         }
         Ok(())
     };
-    let started = start();
-    if let Some(db) = locked {
+    let mut started = start();
+    if let Some(db) = coordinator {
+        if let (Ok(()), Some(note)) = (&started, note) {
+            started = note(db);
+        }
         db.execute("UNLOCK TABLES")?;
+        db.execute("COMMIT")?;
     }
     if started.is_err() {
         for db in lanes.iter_mut().filter(|db| !db.is_lost()) {
@@ -334,7 +370,13 @@ fn begin(
 }
 
 impl View {
-    fn open(mut db: Connection, tables: &[(Table, Options)], cancel: &Cancel) -> Result<Self> {
+    /// `note` needs a moment without writes, so without a lock there is no view.
+    pub fn open(
+        mut db: Connection,
+        tables: &[(Table, Options)],
+        mut note: Option<Note>,
+        cancel: &Cancel,
+    ) -> Result<Self> {
         let find = |db: &mut Connection| -> Result<Vec<Stream>> {
             let find = |(table, options): &(Table, Options)| {
                 Stream::new(catalog::find(db, table)?, options)
@@ -368,9 +410,10 @@ impl View {
         let wanted = parts.min(LANES).min(cores.max(2));
         let mut lanes = vec![db];
         let mut coordinator = None;
-        if wanted > 1 {
+        if wanted > 1 || note.is_some() {
             let others = std::thread::scope(|scope| {
                 let open = || Connection::open(&settings, cancel);
+                // One more for the lock.
                 let all: Vec<_> = (0..wanted).map(|_| scope.spawn(open)).collect();
                 all.into_iter()
                     .map(|t| t.join().map_err(|_| Error::fatal("a thread failed"))?)
@@ -385,15 +428,22 @@ impl View {
         loop {
             cancel.check()?;
             attempt += 1;
-            let alone = match begin(&mut lanes, coordinator.as_mut(), &relations) {
+            let alone = match begin(
+                &mut lanes,
+                coordinator.as_mut(),
+                &relations,
+                note.as_mut().map(|n| &mut **n as Note),
+            ) {
                 Ok(()) => break,
                 Err(Missed::Failed(e)) => return Err(e),
                 Err(Missed::Busy) if attempt < 3 => {
                     std::thread::sleep(Duration::from_secs(1));
                     continue;
                 }
-                Err(Missed::Busy) if coordinator.is_none() => {
-                    let why = "the tables are being changed; try again later";
+                Err(Missed::NotAllowed(e)) if note.is_some() => return Err(cdc::not_lockable(e)),
+                Err(Missed::Busy) if note.is_some() || coordinator.is_none() => {
+                    let why = "others kept the tables from being locked, such as a long \
+                               transaction or a change of a table; try again later";
                     return Err(Error::new(ErrorClass::Transient, why));
                 }
                 Err(Missed::Busy) => "others kept the tables locked".to_string(),
@@ -414,12 +464,12 @@ impl View {
         Ok(Self { streams, bounds: vec![], pool, keeper: Mutex::new(keeper) })
     }
 
-    fn stream(&self, stream: usize) -> Result<&Stream> {
+    pub fn stream(&self, stream: usize) -> Result<&Stream> {
         self.streams.get(stream).ok_or_else(|| Error::fatal("no such stream"))
     }
 
     /// Statements that together read what is asked, one for each partition.
-    fn partitions(&self, stream: &Stream, spec: &ReadSpec) -> Result<Vec<Partition>> {
+    pub fn partitions(&self, stream: &Stream, spec: &ReadSpec) -> Result<Vec<Partition>> {
         let columns = match &spec.columns {
             Some(names) => names.iter().map(|n| stream.column(n)).collect::<Result<Vec<_>>>()?,
             None => stream.relation.columns.iter().zip(&stream.types).collect(),
@@ -441,6 +491,22 @@ impl View {
         Ok(ranges.into_iter().enumerate().map(partition).collect())
     }
 
+    /// Reads one partition. `sequence` is the number that all rows get if they are changes.
+    pub fn read_part(
+        &self,
+        stream: usize,
+        partition: &Partition,
+        schema: &SchemaRef,
+        sequence: Option<i64>,
+        out: &mut LaneWriter,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let sql = partition.descriptor.get("sql").and_then(Value::as_str);
+        let sql = sql.ok_or_else(|| Error::fatal("unreadable partition"))?;
+        let stream = self.stream(stream)?;
+        self.pool.with(cancel, |db| self.copy(db, stream, sql, schema, sequence, out))
+    }
+
     /// Sends what one statement selects into a lane.
     fn copy(
         &self,
@@ -448,16 +514,15 @@ impl View {
         stream: &Stream,
         sql: &str,
         schema: &SchemaRef,
+        sequence: Option<i64>,
         out: &mut LaneWriter,
     ) -> Result<()> {
+        let extra = if sequence.is_some() { 2 } else { 0 };
         let fields = schema.fields();
+        let fields = &fields[..fields.len().checked_sub(extra).ok_or_else(garbled)?];
         let reader = |f: &elver_sdk::arrow::datatypes::FieldRef| {
             let (column, ty) = stream.column(f.name())?;
-            Ok(Reader {
-                zero_is_null: stream.options.zero_is_null,
-                trim: *ty == T::NumericText && types::is_widest(column),
-                check_json: *ty == T::Json && column.kind != "json" && !column.is_json,
-            })
+            Ok(stream.reader(column, ty))
         };
         let readers = fields.iter().map(reader).collect::<Result<Vec<_>>>()?;
         let sent = db.start(sql)?;
@@ -481,6 +546,9 @@ impl View {
                 }
                 Ok(false)
             })?;
+            if let Some(sequence) = sequence {
+                cdc::end_change(&mut rows.columns()[fields.len()..], false, sequence);
+            }
             let missing = || rows.missing().map(|i| Reject::missing(fields[i].name()));
             let Some(mut reject) = bad.or_else(missing) else {
                 rows.end_row()?;
@@ -518,10 +586,7 @@ impl Snapshot for View {
         out: &mut LaneWriter,
         cancel: &Cancel,
     ) -> Result<()> {
-        let sql = partition.descriptor.get("sql").and_then(Value::as_str);
-        let sql = sql.ok_or_else(|| Error::fatal("unreadable partition"))?;
-        let stream = self.stream(stream)?;
-        self.pool.with(cancel, |db| self.copy(db, stream, sql, &schema, out))
+        self.read_part(stream, partition, &schema, None, out, cancel)
     }
 
     /// The runner may still take long to commit. Do not keep the server from cleaning up until then.

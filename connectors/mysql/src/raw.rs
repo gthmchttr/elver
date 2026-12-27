@@ -40,7 +40,7 @@ pub fn each<'a>(
     Ok(())
 }
 
-fn printed(value: Value) -> Json {
+pub fn printed(value: Value) -> Json {
     match value {
         Value::Int(v) => v.into(),
         Value::Unsigned(v) => v.into(),
@@ -62,6 +62,12 @@ fn printed(value: Value) -> Json {
             }
         }
         Value::Time(v) => clock(v).into(),
+        Value::Decimal(v, scale) => {
+            let digits = format!("{:0length$}", v.unsigned_abs(), length = usize::from(scale) + 1);
+            let (whole, fraction) = digits.split_at(digits.len() - usize::from(scale));
+            let (sign, point) = (if v < 0 { "-" } else { "" }, if scale > 0 { "." } else { "" });
+            format!("{sign}{whole}{point}{fraction}").into()
+        }
     }
 }
 
@@ -88,6 +94,8 @@ mod tests {
         assert_eq!(printed(Value::Moment(moment)), "2024-05-06 00:00:00.000001");
         assert_eq!(printed(Value::Bytes(b"a\xff")), "0x61ff");
         assert_eq!(printed(Value::Unsigned(u64::MAX)), u64::MAX);
+        assert_eq!(printed(Value::Decimal(-5, 2)), "-0.05");
+        assert_eq!(printed(Value::Decimal(120, 0)), "120");
         assert_eq!(printed(Value::Float(0.1)), "0.1");
         assert_eq!(printed(Value::Double(1e300)), 1e300f64.to_string());
     }

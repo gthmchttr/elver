@@ -85,6 +85,12 @@ fn every_type_is_carried_exactly() {
         ),
         ("decimal(65,0)", T::NumericText, vec![&nines], text(&[&nines])),
         ("decimal(50,2)", T::NumericText, vec!["1.5"], text(&["1.50"])),
+        (
+            "decimal(40,1) unsigned zerofill",
+            T::NumericText,
+            vec!["0", "0.5", "120"],
+            text(&["0.0", "0.5", "120.0"]),
+        ),
         ("decimal(65,30)", T::NumericText, vec!["100", "1.50"], text(&["100", "1.5"])),
         (
             "float",

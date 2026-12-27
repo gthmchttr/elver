@@ -20,7 +20,7 @@ const READ: usize = 256 << 10;
 /// The most that one packet holds. Whatever is longer goes on in the next.
 const PACKET: usize = 0xff_ffff;
 /// The most that `max_allowed_packet` can be, and so the longest message that a server sends.
-const LONGEST: usize = if cfg!(test) { 40 << 20 } else { 1 << 30 };
+pub const LONGEST: usize = if cfg!(test) { 40 << 20 } else { 1 << 30 };
 /// The most columns that a table or a query can have.
 const COLUMNS: usize = 4096;
 /// A server needs one or two steps to log somebody in.
@@ -740,6 +740,35 @@ impl Connection {
         self.row()?.0.map(|row| row.get(1..).ok_or_else(garbled)).transpose()
     }
 
+    // The log.
+
+    /// Has the server send its log, with [`event`](Self::event) for each part of it. Nothing else
+    /// can be asked over this connection afterwards.
+    pub fn start_dump(&mut self, command: u8, body: &[u8]) -> Result<()> {
+        self.command(command, body)?;
+        if self.input.len() < READ {
+            self.input.resize(READ, 0);
+        }
+        Ok(())
+    }
+
+    /// The next event, or the start of one that takes several packets. `false` says that
+    /// [`more`](Self::more) follows. `None` at the end of the log.
+    pub fn event(&mut self) -> Result<Option<(&[u8], bool)>> {
+        let (place, last) = self.part()?;
+        match self.input[place.clone()].split_first() {
+            Some((0x00, _)) => Ok(Some((&self.input[place.start + 1..place.end], last))),
+            Some((0xfe, rest)) if rest.len() < 8 => Ok(None),
+            Some((0xff, _)) => Err(self.error(&self.input[place])),
+            _ => Err(garbled()),
+        }
+    }
+
+    pub fn more(&mut self) -> Result<(&[u8], bool)> {
+        let (place, last) = self.part()?;
+        Ok((&self.input[place], last))
+    }
+
     // LOAD DATA.
 
     /// Starts a `LOAD DATA LOCAL`, which then waits for data. The name of a file that the server
@@ -821,7 +850,7 @@ impl<'a> Values<'a> {
 
     /// A number written in 1 to 9 bytes. `None` stands for null.
     #[inline]
-    fn length(&mut self) -> Result<Option<u64>> {
+    pub fn length(&mut self) -> Result<Option<u64>> {
         let [first] = self.array()?;
         Ok(Some(match first {
             0xfb => return Ok(None),

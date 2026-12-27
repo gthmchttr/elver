@@ -1,22 +1,30 @@
 //! MySQL 8.0 and MariaDB 10.11 and newer, as a source and a sink. See docs/connectors.md for the
 //! rules.
 
+mod binlog;
 mod catalog;
+mod cdc;
+mod changes;
+mod ddl;
 mod decode;
 mod encode;
+mod gtid;
+mod jsonb;
 mod load;
 mod login;
 mod raw;
+mod rows;
 mod settings;
 mod sink;
 mod source;
+mod stored;
 mod table;
 mod time;
 mod types;
 mod wire;
 
 use elver_sdk::protocol::settings::{Setting, SettingKind};
-use elver_sdk::protocol::{Capabilities, Feature};
+use elver_sdk::protocol::Capabilities;
 use elver_sdk::sql::Where;
 use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
 use settings::Settings;
@@ -78,14 +86,13 @@ impl Connector for MySql {
             )
             .between(1, 86_400),
         ]);
-        let capabilities = Capabilities {
+        Capabilities {
             source_settings,
             sink_settings,
             max_readers: Some(source::LANES as u32),
             default_in_settings: true,
             ..Capabilities::default()
-        };
-        capabilities.limit(Feature::Resume, source::NO_RESUME)
+        }
     }
     fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
         let options = config.each(|c| {

@@ -28,3 +28,4 @@ spool = ["dep:tempfile"]
 
 [dev-dependencies]
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+tempfile = "3"

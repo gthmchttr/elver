@@ -43,6 +43,8 @@ pub enum Raw<'a> {
     Moment(Moment),
     /// Microseconds.
     Time(i64),
+    /// The digits, and how many of them are behind the point.
+    Decimal(i128, u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -153,6 +155,8 @@ pub struct Reader {
     pub check_json: bool,
     /// A number whose zeros at the end only fill up the column.
     pub trim: bool,
+    /// The server writes zeros in front of numbers.
+    pub zerofill: bool,
 }
 
 impl Reader {
@@ -175,10 +179,19 @@ impl Reader {
                     true => text.trim_end_matches('0').trim_end_matches('.'),
                     false => text,
                 };
+                let text = match text.trim_start_matches('0') {
+                    _ if !self.zerofill => text,
+                    // One stays before the point.
+                    digits if digits.is_empty() || digits.starts_with('.') => {
+                        &text[(text.len() - digits.len()).saturating_sub(1)..]
+                    }
+                    digits => digits,
+                };
                 b.append_value(text);
             }
             (Column::Binary(b), Raw::Bytes(v)) => b.append_value(v),
             (Column::Decimal(b), Raw::Bytes(v)) => b.append_value(unscaled(v)?),
+            (Column::Decimal(b), Raw::Decimal(v, _)) => b.append_value(v),
             (Column::Decimal(b), Raw::Int(v)) => b.append_value(v.into()),
             (Column::Decimal(b), Raw::Unsigned(v)) => b.append_value(v.into()),
             (Column::Float32(b), Raw::Float(v)) => b.append_value(v),

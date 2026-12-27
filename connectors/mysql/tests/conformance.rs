@@ -217,8 +217,11 @@ impl Sandbox for Sandboxed {
         Ok(Staged::Impossible(format!("the server checks column {column}")))
     }
 
-    fn lose_position(&self, _: &TableDef) -> Result<Staged> {
-        Err(Error::fatal("there are no positions"))
+    /// The log does not say which rows were there.
+    fn lose_position(&self, table: &TableDef) -> Result<Staged> {
+        let truncate = format!("TRUNCATE TABLE {}", quote(&table.name));
+        self.0.client().query_drop(truncate).map_err(failed)?;
+        Ok(Staged::Done)
     }
 }
 
