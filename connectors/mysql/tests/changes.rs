@@ -1059,6 +1059,58 @@ fn another_server_is_only_followed_by_transaction_ids() {
     assert!(e.message.contains("caught up"), "{e}");
 }
 
+/// With a real replica of the test server, whose URL `ELVER_TEST_REPLICA` names: the copy goes back
+/// and forth between the two while somebody writes.
+#[test]
+fn a_replica_takes_over() {
+    let Ok(replica) = std::env::var("ELVER_TEST_REPLICA") else { return };
+    let _shared = shared();
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY, v int);\nINSERT INTO t VALUES (-1, 0)");
+    let there = json!({ "url": format!("{}/{}", replica.trim_end_matches('/'), db.name) });
+    let stop = AtomicBool::new(false);
+    let mut moves = 0;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (mut client, mut random) = (db.client(), Random(7));
+            while !stop.load(Relaxed) {
+                let (id, v) = (random.below(500), random.below(1000));
+                client.query_drop("BEGIN").unwrap();
+                client.query_drop(format!("REPLACE INTO t VALUES ({id}, {v})")).unwrap();
+                client.query_drop(format!("DELETE FROM t WHERE id = {}", id / 2)).unwrap();
+                client.query_drop("COMMIT").unwrap();
+            }
+        });
+        // Also if something here fails.
+        let _stop = Stop(&stop);
+        let mut copy = Follower::new(&db, "t");
+        for round in 0..60 {
+            let max_rows = [None, Some(1), Some(50)][round % 3];
+            match copy.read(max_rows) {
+                Ok(_) => moves += 1,
+                // It lacks what was read from the other one.
+                Err(e) if e.message.contains("caught up") => {}
+                // The table did not arrive yet.
+                Err(e) if copy.position.is_none() => println!("{e}"),
+                Err(e) => panic!("round {round}: {e}"),
+            }
+            copy.config = if round % 2 == 0 { there.clone() } else { db.settings() };
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, Relaxed);
+        std::thread::sleep(Duration::from_secs(2));
+        for config in [there, db.settings()] {
+            copy.config = config;
+            while {
+                copy.read(None).unwrap();
+                copy.more
+            } {}
+            copy.check("the end");
+        }
+    });
+    assert!(moves > 30, "{moves}");
+}
+
 /// Sets something for the whole server, and back at the end of the test.
 struct Global(String);
 
