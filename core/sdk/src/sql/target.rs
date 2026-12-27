@@ -4,7 +4,9 @@ use crate::{convert, Cancel, StageWriter, Target};
 use arrow::array::{Array, ArrayRef, Int64Array};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Bits of a position that number the rows of one partition.
@@ -35,6 +37,41 @@ struct Place {
     label: String,
     /// Starts the name of every staging table of this target, in any run.
     prefix: String,
+    /// Where a replace collects its chunks until the last one.
+    collected: Option<Table>,
+}
+
+/// One step from the staged rows to the target.
+enum Step {
+    Create {
+        table: Table,
+        schema: Schema,
+        key: Vec<String>,
+    },
+    Alter {
+        table: Table,
+        now: Schema,
+        after: Schema,
+        changes: Vec<SchemaChange>,
+    },
+    AddKey {
+        table: Table,
+        key: Vec<String>,
+    },
+    Clear(Table),
+    Append(Apply),
+    Merge(Apply),
+    /// Fails unless the table has this many rows.
+    Count(Table, u64),
+}
+
+/// What one target needs, in this order.
+#[derive(Default)]
+struct Work {
+    steps: Vec<Step>,
+    /// Takes the place of the target.
+    swap: Option<Table>,
+    drops: Vec<Table>,
 }
 
 fn lock_again() -> Error {
@@ -64,7 +101,7 @@ impl<D: Dialect> SqlTarget<D> {
                 return Err(Error::config(format!("two streams would load into table {label}")));
             }
             let prefix = format!("{STAGING}{:016x}_", hash(&label));
-            places.push(Place { table, label, prefix });
+            places.push(Place { table, label, prefix, collected: None });
         }
         let mut sorted: Vec<_> = places.iter().map(|p| p.table.clone()).collect();
         sorted.sort();
@@ -302,41 +339,47 @@ impl<D: Dialect> Inner<D> {
         self.loads.get(stream).cloned().ok_or_else(|| Error::fatal("target is not prepared"))
     }
 
-    fn staging(&self, i: usize, what: &str) -> Table {
-        let run = hash(&self.run_id) as u32;
-        let place = &self.places[i];
-        place.table.sibling(format!("{}{run:08x}_{what}", place.prefix))
-    }
-
-    /// Where a replace collects its chunks until the last one.
-    fn collected(&self, i: usize) -> Table {
-        self.staging(i, "all")
+    /// Starts the name of the table in which a replace of this run collects its chunks.
+    fn collecting(&self, i: usize) -> String {
+        format!("{}{:08x}_", self.places[i].prefix, hash(&self.run_id) as u32)
     }
 
     fn clear_dead_staging(&mut self, i: usize) -> Result<()> {
         let unfinished = self.last_receipt(i)?.is_some_and(|r| r.run_id == self.run_id && !r.last);
-        let keep = unfinished.then(|| self.collected(i));
-        let prefix = self.places[i].prefix.clone();
-        for table in self.db.tables(&self.places[i].table.sibling(&prefix))? {
-            // Checked again because `_` is a wildcard in LIKE.
-            if table.name.starts_with(&prefix) && Some(&table) != keep.as_ref() {
-                self.db.drop_table(&table)?;
-            }
+        let (prefix, collecting) = (self.places[i].prefix.clone(), self.collecting(i));
+        let found = self.db.tables(&self.places[i].table.sibling(&prefix))?;
+        let (mut kept, mut dead): (Vec<_>, Vec<_>) =
+            found.into_iter().partition(|t| unfinished && t.name.starts_with(&collecting));
+        match kept.len() {
+            1 => self.places[i].collected = kept.pop(),
+            // Nobody can say which one it is, so the replace has to start again.
+            _ => dead.extend(kept),
         }
-        Ok(())
+        // Checked again because `_` is a wildcard in LIKE.
+        dead.retain(|t| t.name.starts_with(&prefix));
+        dead.iter().try_for_each(|t| self.db.drop_table(t))
     }
 
+    /// Every table gets a name that was never used before: MariaDB can lose its data files if it is
+    /// killed while names go from one table to another.
     fn stage(&self, i: usize, chunk: u32, load: &StreamLoad) -> Result<Stage> {
         let mut schema = load.lane_schema()?;
         if load.mode == WriteMode::Merge {
             schema.fields.push(Field::new(POSITION, ColumnType::Int64, false));
         }
+        let replaces = load.mode == WriteMode::Replace;
+        // The first chunk of a replace stays where it is, and the others are added to it.
+        let prefix = match replaces && chunk == 0 {
+            true => self.collecting(i),
+            false => self.places[i].prefix.clone(),
+        };
+        let place = &self.places[i].table;
         Ok(Stage {
-            table: self.staging(i, &chunk.to_string()),
-            target: self.places[i].table.clone(),
+            table: place.sibling(format!("{prefix}{:016x}", random())),
+            target: place.clone(),
             batches: convert::to_arrow(&schema),
             schema,
-            durable: load.mode == WriteMode::Replace,
+            durable: replaces,
             direct: false,
         })
     }
@@ -361,7 +404,11 @@ impl<D: Dialect> Inner<D> {
                     self.db.create_stage(&stage)?;
                     self.stages.insert((slot.chunk, i as u32), stage);
                 }
-                let opened = self.db.begin().and_then(|()| self.fit_target(0, load));
+                let opened = self.db.begin().and_then(|()| {
+                    let mut steps = vec![];
+                    self.fit_target(0, load, &mut steps)?;
+                    steps.iter().try_for_each(|s| self.run(s))
+                });
                 if let Err(e) = opened {
                     self.broken = self.db.rollback().is_err();
                     return Err(e);
@@ -413,31 +460,64 @@ impl<D: Dialect> Inner<D> {
                 stage
             }
         };
-        let rows = spec.streams[i].staged_rows;
-        self.check_staged(&stage, load, rows)?;
+        self.check_staged(&stage, load, spec.streams[i].staged_rows)?;
+        let work = self.plan(i, load, &stage, spec)?;
+        work.steps.iter().try_for_each(|s| self.run(s))?;
+        if let Some(new) = &work.swap {
+            self.db.swap(new, &self.places[i].table)?;
+        }
+        work.drops.iter().try_for_each(|t| self.db.drop_table(t))
+    }
+
+    fn run(&mut self, step: &Step) -> Result<()> {
+        match step {
+            Step::Create { table, schema, key } => self.db.create_table(table, schema, key),
+            Step::Alter { table, now, after, changes } => self.db.alter(table, now, after, changes),
+            Step::AddKey { table, key } => self.db.add_key(table, key),
+            Step::Clear(table) => self.db.clear(table),
+            Step::Append(apply) => self.db.append(apply),
+            Step::Merge(apply) => self.db.merge(apply),
+            Step::Count(table, rows) => same_count(self.count(table)?, *rows),
+        }
+    }
+
+    /// Only reads.
+    fn plan(
+        &mut self,
+        i: usize,
+        load: &StreamLoad,
+        stage: &Stage,
+        spec: &CommitSpec,
+    ) -> Result<Work> {
+        let mut work = Work::default();
+        let table = self.places[i].table.clone();
         match load.mode {
             WriteMode::Append => {
-                let (target, _) = self.fit_target(i, load)?;
+                let (target, _) = self.fit_target(i, load, &mut work.steps)?;
                 let from = (&stage.table, &stage.schema);
-                let apply = self.assign(from, (&self.places[i].table, &target), load);
-                self.db.append(&apply)?;
+                work.steps.push(Step::Append(self.assign(from, (&table, &target), load)));
+                work.drops.push(stage.table.clone());
             }
             WriteMode::Merge => {
-                let (target, fresh) = self.fit_target(i, load)?;
+                let (target, fresh) = self.fit_target(i, load, &mut work.steps)?;
                 let from = (&stage.table, &load.schema);
-                let mut apply = self.assign(from, (&self.places[i].table, &target), load);
+                let mut apply = self.assign(from, (&table, &target), load);
                 apply.fresh = fresh;
-                self.db.merge(&apply)?;
+                work.steps.push(Step::Merge(apply));
                 if fresh && self.db.adds_key_later() {
-                    self.db.add_key(&apply.target, &load.key)?;
+                    work.steps.push(Step::AddKey { table, key: load.key.clone() });
                 }
+                work.drops.push(stage.table.clone());
             }
-            WriteMode::Replace if spec.chunk == 0 && spec.last => {
-                return self.publish(i, load, &stage.table, &stage.schema);
+            WriteMode::Replace if spec.chunk > 0 => {
+                self.collect(i, load, stage, spec, &mut work)?
             }
-            WriteMode::Replace => return self.collect(i, load, &stage, spec, rows),
+            WriteMode::Replace if spec.last => {
+                self.publish(i, load, &stage.table, &stage.schema, &mut work)?;
+            }
+            WriteMode::Replace => self.places[i].collected = Some(stage.table.clone()),
         }
-        self.db.drop_table(&stage.table)
+        Ok(work)
     }
 
     fn check_staged(&mut self, stage: &Stage, load: &StreamLoad, rows: u64) -> Result<()> {
@@ -461,23 +541,27 @@ impl<D: Dialect> Inner<D> {
         }
     }
 
-    /// Creates or alters the target so the load fits. Returns its schema, and whether it is new.
-    fn fit_target(&mut self, i: usize, load: &StreamLoad) -> Result<(Schema, bool)> {
+    /// Adds the steps that create or alter the target so the load fits. Returns its schema after
+    /// them, and whether it is new.
+    fn fit_target(
+        &mut self,
+        i: usize,
+        load: &StreamLoad,
+        steps: &mut Vec<Step>,
+    ) -> Result<(Schema, bool)> {
         let table = self.places[i].table.clone();
         let is_history = load.changes && load.mode == WriteMode::Append;
         let want = if is_history { load.lane_schema()? } else { load.schema.clone() };
         let Some(now) = self.db.describe(&table)? else {
             // Only a merge guarantees that keys are unique.
-            let now = load.mode == WriteMode::Merge && !self.db.adds_key_later();
-            let key = if now { &load.key[..] } else { &[] };
-            self.db.create_table(&table, &want, key)?;
+            let keyed = load.mode == WriteMode::Merge && !self.db.adds_key_later();
+            let key = if keyed { load.key.clone() } else { vec![] };
+            steps.push(Step::Create { table, schema: want.clone(), key });
             return Ok((want, true));
         };
         check_history(load, &now, &self.places[i].label)?;
         let (changes, after) = fit(&want, &now, &load.alter)?;
-        if !changes.is_empty() {
-            self.db.alter(&table, &now, &after, &changes)?;
-        }
+        steps.extend(alter(&table, now, &after, changes));
         Ok((after, false))
     }
 
@@ -509,13 +593,8 @@ impl<D: Dialect> Inner<D> {
         load: &StreamLoad,
         stage: &Stage,
         spec: &CommitSpec,
-        rows: u64,
+        work: &mut Work,
     ) -> Result<()> {
-        let all = self.collected(i);
-        if spec.chunk == 0 {
-            return self.db.rename(&stage.table, &all);
-        }
-        // If another run took the lock in between, the earlier chunks are gone.
         let from = format!(
             "{} WHERE {OURS} AND \"run_id\" = $3 AND \"chunk\" < {}",
             self.receipts(i).sql(),
@@ -524,23 +603,24 @@ impl<D: Dialect> Inner<D> {
         let columns = [self.db.count("*"), "coalesce(sum(\"rows\"), 0)".into()];
         let params = [self.pipeline.clone(), self.places[i].label.clone(), self.run_id.clone()];
         let earlier = self.numbers(&columns, &from, &params.each_ref().map(|p| p.as_str()))?;
-        let now = self.db.describe(&all)?;
-        let (Some(now), true) = (now, earlier[0] == u64::from(spec.chunk)) else {
+        // If another run took the lock in between, the earlier chunks are gone.
+        let all = self.places[i].collected.clone().filter(|_| earlier[0] == u64::from(spec.chunk));
+        let now = all.as_ref().map_or(Ok(None), |all| self.db.describe(all))?;
+        let (Some(all), Some(now)) = (all, now) else {
             let why = "earlier chunks of this replace are missing; start it again";
             return Err(Error::fatal(why));
         };
         // These rows are not visible yet, so the table may follow the load freely.
         let needed = load.schema.changes_for(&now)?;
         let (changes, schema) = fit(&load.schema, &now, &needed)?;
-        if !changes.is_empty() {
-            self.db.alter(&all, &now, &schema, &changes)?;
-        }
+        work.steps.extend(alter(&all, now, &schema, changes));
         let apply = self.assign((&stage.table, &stage.schema), (&all, &schema), load);
-        self.db.append(&apply)?;
-        self.db.drop_table(&stage.table)?;
+        work.steps.push(Step::Append(apply));
+        work.drops.push(stage.table.clone());
         if spec.last {
-            same_count(self.count(&all)?, earlier[1] + rows)?;
-            self.publish(i, load, &all, &schema)?;
+            let rows = earlier[1] + spec.streams[i].staged_rows;
+            work.steps.push(Step::Count(all.clone(), rows));
+            self.publish(i, load, &all, &schema, work)?;
         }
         Ok(())
     }
@@ -552,38 +632,58 @@ impl<D: Dialect> Inner<D> {
         load: &StreamLoad,
         from: &Table,
         schema: &Schema,
+        work: &mut Work,
     ) -> Result<()> {
         let table = self.places[i].table.clone();
         let Some(now) = self.db.describe(&table)? else {
-            return self.db.swap(from, &table);
+            work.swap = Some(from.clone());
+            return Ok(());
         };
         check_history(load, &now, &self.places[i].label)?;
         let (changes, after) = fit(schema, &now, &load.alter)?;
         if same_columns(schema, &after) && self.db.can_swap(&table)? {
-            return swap(&mut self.db, from, &table);
-        }
-        self.db.clear(&table)?;
-        if !changes.is_empty() {
-            self.db.alter(&table, &now, &after, &changes)?;
+            let (changes, relaxed) = relax(schema, &now);
+            work.steps.extend(alter(from, schema.clone(), &relaxed, changes));
+            work.swap = Some(from.clone());
+            return Ok(());
         }
         let apply = self.assign((from, schema), (&table, &after), load);
-        self.db.append(&apply)?;
-        self.db.drop_table(from)
+        work.steps.push(Step::Clear(table.clone()));
+        work.steps.extend(alter(&table, now, &after, changes));
+        work.steps.push(Step::Append(apply));
+        work.drops.push(from.clone());
+        Ok(())
     }
+}
+
+fn alter(table: &Table, now: Schema, after: &Schema, changes: Vec<SchemaChange>) -> Option<Step> {
+    let (table, after) = (table.clone(), after.clone());
+    (!changes.is_empty()).then_some(Step::Alter { table, now, after, changes })
+}
+
+/// What makes the columns of `new` allow null where those of `old` do.
+fn relax(new: &Schema, old: &Schema) -> (Vec<SchemaChange>, Schema) {
+    let mut after = new.clone();
+    let mut changes = vec![];
+    for f in after.fields.iter_mut().filter(|f| !f.nullable) {
+        if column(old, &f.name).is_some_and(|c| c.nullable) {
+            f.nullable = true;
+            changes.push(SchemaChange::AllowNull { column: f.name.clone() });
+        }
+    }
+    (changes, after)
+}
+
+/// Different every time, in every process.
+fn random() -> u64 {
+    RandomState::new().build_hasher().finish()
 }
 
 /// Puts `new` in the place of `target`. Its columns that allowed null keep allowing it, whatever this
 /// load holds.
 pub fn swap(db: &mut impl Dialect, new: &Table, target: &Table) -> Result<()> {
     if let (Some(now), Some(old)) = (db.describe(new)?, db.describe(target)?) {
-        let mut after = now.clone();
-        let mut changes = vec![];
-        for f in after.fields.iter_mut().filter(|f| !f.nullable) {
-            if column(&old, &f.name).is_some_and(|c| c.nullable) {
-                f.nullable = true;
-                changes.push(SchemaChange::AllowNull { column: f.name.clone() });
-            }
-        }
+        let (changes, after) = relax(&now, &old);
         if !changes.is_empty() {
             db.alter(new, &now, &after, &changes)?;
         }
