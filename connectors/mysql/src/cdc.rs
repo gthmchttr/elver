@@ -299,6 +299,13 @@ fn refused(relation: &Relation, options: &Options) -> Option<String> {
     if options.filter.is_some() {
         return Some(NO_WHERE.into());
     }
+    if relation.columns.iter().any(|c| c.is_end && c.kind == "bigint") {
+        return Some(format!(
+            "cannot read changes of {name}: it is versioned by numbers of transactions, and the \
+             server logs statements instead of rows for such tables; version it by timestamps, or \
+             read with a cursor or in full"
+        ));
+    }
     if let Some(cascade) = &relation.cascades {
         return Some(format!(
             "cannot read changes of {name}: {cascade} deletes or updates its rows without a trace in \

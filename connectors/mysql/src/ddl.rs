@@ -458,6 +458,10 @@ pub fn effects(query: &Query, followed: &Followed) -> Vec<Effect> {
         }
         return vec![Effect::Altered(stream, touched, query.sql_mode & STRICT != 0)];
     }
+    if p.eat("DELETE HISTORY") {
+        // Rows of the past, which nobody follows.
+        return vec![];
+    }
     let words = ["INSERT", "REPLACE", "UPDATE", "DELETE", "LOAD", "WITH", "CALL", "SELECT", "DO"];
     if p.eat_one(&words) || p.sign('(') {
         // What the server itself writes about its own tables, and about those in memory, which are
@@ -470,9 +474,13 @@ pub fn effects(query: &Query, followed: &Followed) -> Vec<Effect> {
         if own || (emptied && into.as_ref().is_some_and(|t| p.position(t).is_none())) {
             return vec![];
         }
-        let why = "may have been changed by a statement that was logged without its rows, because \
-                   its session had binlog_format set to STATEMENT or MIXED";
-        return (0..followed.tables.len()).map(|i| Effect::Lost(i, why.into())).collect();
+        let table = into.map(|t| format!(" on {}.{}", t.database, t.name)).unwrap_or_default();
+        let why = format!(
+            "may have been changed by a statement{table} that was logged without its rows, because \
+             its session had binlog_format set to STATEMENT or MIXED, or because that table is \
+             versioned by numbers of transactions"
+        );
+        return (0..followed.tables.len()).map(|i| Effect::Lost(i, why.clone())).collect();
     }
     let why = "is part of a statement in the log that Elver does not know";
     p.mentioned().into_iter().map(|i| Effect::Lost(i, why.into())).collect()
@@ -761,10 +769,10 @@ mod tests {
             "SHRINK TABLE x",
             "DELETE FROM `db`.`x`",
             "INSERT INTO mysql.heartbeat VALUES (1)",
-            "SELECT",
+            "DELETE HISTORY FROM t BEFORE SYSTEM_TIME '2024-01-01'",
         ] {
             let seen = seen(sql);
-            assert!(seen.is_empty() || sql == "SELECT", "{sql}: {seen:?}");
+            assert!(seen.is_empty(), "{sql}: {seen:?}");
         }
     }
 

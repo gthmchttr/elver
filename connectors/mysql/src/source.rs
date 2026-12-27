@@ -339,7 +339,9 @@ fn begin(
     let mut lockable = relations.iter().filter(|r| r.has_snapshots).peekable();
     if let Some(db) = coordinator.as_mut().filter(|_| lockable.peek().is_some()) {
         // Only then InnoDB also waits for transactions that were prepared and left alone.
-        db.execute("SET autocommit = 0, innodb_table_locks = 1")?;
+        db.execute(&format!(
+            "SET autocommit = 0, innodb_table_locks = 1, innodb_lock_wait_timeout = {PATIENCE}"
+        ))?;
         lock_tables(db, lockable)?;
     }
     let mut start = || -> Result<()> {

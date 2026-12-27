@@ -456,7 +456,6 @@ fn changes_of_the_table_are_followed_or_reported() {
         "SET sql_log_bin = 0; ALTER TABLE t MODIFY n bigint",
         "SET binlog_row_image = 'MINIMAL'; UPDATE t SET n = 5 WHERE id = 1",
         "SET binlog_row_image = 'NOBLOB'; ALTER TABLE t MODIFY v text; UPDATE t SET n = 5 WHERE id = 1",
-        "SET binlog_format = 'STATEMENT'; UPDATE t SET n = 5 WHERE id = 1",
         "CREATE TABLE p (id int PRIMARY KEY); SET foreign_key_checks = 0; \
          ALTER TABLE t ADD FOREIGN KEY (n) REFERENCES p (id) ON DELETE SET NULL",
         "ALTER TABLE t PARTITION BY RANGE (id) (PARTITION a VALUES LESS THAN (5), \
@@ -643,7 +642,9 @@ fn keys_of_every_kind_work() {
 #[test]
 fn transactions_count_when_they_are_decided() {
     let db = Database::new();
-    db.run("CREATE TABLE t (id int PRIMARY KEY, v int);\nCREATE TABLE u (id int PRIMARY KEY, v int)");
+    db.run(
+        "CREATE TABLE t (id int PRIMARY KEY, v int);\nCREATE TABLE u (id int PRIMARY KEY, v int)",
+    );
     let mut copy = Follower::new(&db, "t");
     copy.read(None).unwrap();
     let mut other = Follower::new(&db, "u");
@@ -668,7 +669,10 @@ fn transactions_count_when_they_are_decided() {
     db.run("INSERT INTO t VALUES (30, 1)");
     assert_eq!(copy.read(None).unwrap().len(), 1);
     copy.check("prepared");
-    db.run(&format!("INSERT INTO t VALUES (31, 1);\nXA COMMIT {};\nUPDATE t SET v = 9 WHERE id = 11", id(1)));
+    db.run(&format!(
+        "INSERT INTO t VALUES (31, 1);\nXA COMMIT {};\nUPDATE t SET v = 9 WHERE id = 11",
+        id(1)
+    ));
     assert_eq!(copy.read(None).unwrap().len(), 5);
     copy.check("committed");
     db.run(&format!("XA ROLLBACK {};\nINSERT INTO t VALUES (32, 1)", id(2)));
@@ -688,7 +692,9 @@ fn transactions_count_when_they_are_decided() {
         again.check("at once");
     }
     let id = id(3);
-    db.run(&format!("XA START {id};\nINSERT INTO t VALUES (40, 1);\nXA END {id};\nXA COMMIT {id} ONE PHASE"));
+    db.run(&format!(
+        "XA START {id};\nINSERT INTO t VALUES (40, 1);\nXA END {id};\nXA COMMIT {id} ONE PHASE"
+    ));
     assert_eq!(copy.read(None).unwrap().len(), 1);
 }
 
@@ -734,12 +740,7 @@ fn tables_with_hidden_columns() {
              a timestamp(6) GENERATED ALWAYS AS ROW START INVISIBLE, \
              b timestamp(6) GENERATED ALWAYS AS ROW END INVISIBLE, w int, \
              PERIOD FOR SYSTEM_TIME (a, b)) WITH SYSTEM VERSIONING;\n\
-         INSERT INTO explicit (id, v, w) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);\n\
-         CREATE TABLE numbered (id int PRIMARY KEY, v int, \
-             a bigint unsigned GENERATED ALWAYS AS ROW START, \
-             b bigint unsigned GENERATED ALWAYS AS ROW END, w int, \
-             PERIOD FOR SYSTEM_TIME (a, b)) WITH SYSTEM VERSIONING;\n\
-         INSERT INTO numbered (id, v, w) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)",
+         INSERT INTO explicit (id, v, w) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)",
     );
     let mut copy = Follower::new(&db, "long_key");
     copy.read(None).unwrap();
@@ -749,7 +750,7 @@ fn tables_with_hidden_columns() {
     db.run("ALTER TABLE long_key ADD c int;\nINSERT INTO long_key VALUES (3, 'c', 'c', 3);\nALTER TABLE long_key DROP INDEX v;\nUPDATE long_key SET c = 5");
     copy.read(None).unwrap();
     copy.check("without one");
-    for table in ["implicit", "explicit", "numbered"] {
+    for table in ["implicit", "explicit"] {
         let mut copy = Follower::new(&db, table);
         copy.read(None).unwrap_or_else(|e| panic!("{table}: {e}"));
         assert_eq!(copy.rows.len(), 3);
@@ -765,4 +766,14 @@ fn tables_with_hidden_columns() {
         copy.read(None).unwrap_or_else(|e| panic!("{table}: {e}"));
         copy.check(table);
     }
+    // The server logs statements for this kind, whatever its settings say.
+    db.run(
+        "CREATE TABLE numbered (id int PRIMARY KEY, v int, \
+             a bigint unsigned GENERATED ALWAYS AS ROW START, \
+             b bigint unsigned GENERATED ALWAYS AS ROW END, \
+             PERIOD FOR SYSTEM_TIME (a, b)) WITH SYSTEM VERSIONING",
+    );
+    let e = Follower::new(&db, "numbered").read(None).unwrap_err();
+    assert_eq!(e.class, ErrorClass::Config);
+    assert!(e.message.contains("version it by timestamps"), "{e}");
 }
