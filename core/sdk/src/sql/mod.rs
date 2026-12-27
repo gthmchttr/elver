@@ -14,19 +14,24 @@
 //! 3. append, merge or replace;
 //! 4. write one receipt per target; 5. commit.
 //!
+//! Where changing a table ends the transaction, `pending.rs` does this in another way. A dialect
+//! says so with [`Dialect::ddl`].
+//!
 //! **Merge** removes duplicates itself, because DuckDB keeps the first one and Postgres fails. The
 //! highest sequence (changes) or `dedup_cursor` wins, nulls lose, then the latest position: the
 //! highest partition, then the last row in it. For that, staging tables for a merge get one extra
 //! column, which this module fills in. Columns of the target that the load lacks keep
 //! their values in rows that are updated, and are null in new ones.
 //!
-//! **Chunked replace** collects committed chunks in a hidden table, which survives a crash if the
-//! same run takes the lock again. The last chunk checks it against the receipts and publishes it.
+//! **Chunked replace** collects committed chunks in the staging table of the first one, which
+//! survives a crash if the same run takes the lock again. The last chunk checks it against the
+//! receipts and publishes it.
 //!
 //! **Direct append.** If the dialect can write straight into the target inside the transaction that
 //! will commit, a lone append needs no staging. See [`Dialect::direct`].
 //!
-//! **Staging tables** are named after the target and the run. Taking the lock drops those of other
+//! **Staging tables** are named after the target and the run, with a random part, so that no name is
+//! ever used twice. Taking the lock drops those of other
 //! runs for the same target; those of other targets belong to someone who may be alive.
 
 mod apply;

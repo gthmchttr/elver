@@ -59,6 +59,8 @@ Nothing becomes visible, and no cursor advances, until one atomic commit in the 
 ## State
 The destination holds the truth: how far each stream is loaded is stored in the same commit as the rows. Databases keep it in a small table, `_etl_commits`, and files in a hidden directory next to them.
 
+Where changing a table ends the transaction, one rename of all new tables is the commit, and it cannot write receipts. They wait in `_etl_pending` with a random token that is also on the new tables. Whoever locks the target next compares the two and either keeps the receipts or removes them. Changing that mark by hand between a crash and the next run makes a finished load look as if it had not happened.
+
 A local SQLite database records runs, commits and errors. It cannot commit together with the destination, so it only serves for `elver status` and as a hint; losing it never makes a load wrong. One exception costs time: an unfinished large replace then starts again.
 
 - **One run per pipeline.** A second one is refused. The system lets go of the lock if a run is killed, which also tells `status` that it is not running any more.

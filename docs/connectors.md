@@ -16,8 +16,9 @@ Look here before writing any of it again. What two connectors need belongs in on
 |---|---|
 | Any connector | `LaneWriter::rows` for typed rows, `convert` for types, `ColumnType::parse` for types that users write, `reject` for bad rows and their content |
 | A database in one file | `file` for the setting `path` and `Sink::check` |
-| A SQL source | `sql::Where` for the setting `where`, `sql::Cursor` for what can be a cursor, `sql::condition` for the rows of a window, `sql::not_own` to leave out Elver's own tables, `sql::quote` and `literal` |
-| A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks, columns that stay nullable. Implement `sql::Dialect`, with `sql::definitions` and `alteration` where its SQL differs, `sql::swap` to replace a table in `append`, and `sql::hash` for names that must not change |
+| A connector to a database server | `server::System`: the settings `url`, `host`, `user`, `sslmode` and so on, and what they mean. Check certificates as `server::Tls` says; `read` hands over the URL parameters that only your system has |
+| A SQL source | `sql::Where` for the setting `where`, `sql::Cursor` for what can be a cursor, `sql::condition` for the rows of a window, `sql::not_own` to leave out Elver's own tables, `sql::cuts` and `ranges` for partitions by a number, `sql::quote` and `literal` |
+| A SQL sink | `sql::SqlTarget`: receipts, staging, merge, chunks, columns that stay nullable. Implement `sql::Dialect`, with `sql::definitions` and `alteration` where its SQL differs, `sql::swap` to replace a table in `append`, `sql::hash` for names that must not change, and `sql::named` or `positional` if parameters are not written `$1` |
 | A source of files | `elver_files::open` for finding, resuming, keys and plans, `cursor` for windows. For text also `source::Format`, which does all the rest |
 | A sink of files | `sink::Format`: folders for values, splitting, commits and recovery are done. `settings::Writing` builds the sink |
 | Any connector for files | `elver_files::capabilities` with the limits all of them have |
@@ -43,6 +44,12 @@ What stays in the connector: how to talk to its system, its types, and its faste
 
 - `last_commit` belongs to the pipeline that calls `lock`. Several pipelines may load one target, each with its own position, so store receipts by pipeline and target, and never return another pipeline's.
 - A commit without rows still creates the target, with its columns, and still leaves a receipt. An empty table is a result; a missing one is not.
+
+**If changing a table ends the transaction**, as in MySQL, return `Ddl::Separate` from `Dialect::ddl`. `SqlTarget` then changes all tables before the transaction, and commits a replace, or an append to a new table, by renaming tables. Implement for that:
+- `publish`: renames all the tables it is given in one statement. This is the commit, so the rule for `CommitUnknown` holds here too.
+- `mark` and `marked`: write a token on a table and read it, for example in its comment. It must go with the table when that is renamed. After a crash it tells whether the rename happened.
+- `append`, `merge`, `clear` and the writers of a direct append must not change any table, not even a temporary one if that commits.
+- `create_table` must accept a key of texts: the table for unconfirmed receipts has one.
 
 ## Errors
 The class decides what the runner does, so choose it carefully: `Transient` is retried, `BadData`, `Config` and `Schema` are not. Say what failed and what the user can do about it.
