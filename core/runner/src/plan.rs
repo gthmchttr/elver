@@ -368,8 +368,8 @@ fn cloud(
     if stores.is_empty() {
         return choices;
     }
-    let beta = "new, and not yet tested enough on real clouds; check what it loads";
-    choices.push(choice("cloud (beta)", stores.join(", "), beta));
+    let beta = "ready for RustFS and MinIO; other stores are beta, so check what it loads";
+    choices.push(choice("store", stores.join(", "), beta));
     if to.is_some() {
         let (chosen, why) = match write {
             WriteMode::Replace => (

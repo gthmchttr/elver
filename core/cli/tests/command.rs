@@ -1090,7 +1090,7 @@ fn columns_that_do_not_fit_on_a_terminal_are_named() {
 }
 
 #[test]
-fn cloud_storage_is_called_beta_and_its_secrets_are_hidden() {
+fn what_is_beta_in_storage_is_said_and_its_secrets_are_hidden() {
     let p = Place::new(5);
     p.pipeline(
         0,
@@ -1104,13 +1104,13 @@ fn cloud_storage_is_called_beta_and_its_secrets_are_hidden() {
         finish(c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap())
     };
     let said = elver(&["check", "p.yaml"], false).code(2);
-    has(&said.out, &["storage", "(beta)", "neither the source table", "correct `storage`"]);
+    has(&said.out, &["storage", "neither the source table", "correct `storage`"]);
     let said = elver(&["plan", "p.yaml"], false).code(2);
     has(&said.err, &["neither the source table"]);
     elver(&["check", "p.yaml"], true).code(0);
     elver(&["preview", "p.yaml"], true).code(0);
     elver(&["run", "p.yaml"], true).code(0);
-    has(&elver(&["connectors", "table"], true).code(0).out, &["Azure", "This is beta"]);
+    has(&elver(&["connectors", "table"], true).code(0).out, &["Azure", "MinIO", "beta"]);
 
     let to = "to: { table: { dir: b, note: \"s3://lake/{stream}\", refuse: \"no hunter2\" } }";
     let text = std::fs::read_to_string(p.path("p.yaml")).unwrap();
@@ -1120,5 +1120,5 @@ fn cloud_storage_is_called_beta_and_its_secrets_are_hidden() {
     let text = std::fs::read_to_string(p.path("p.yaml")).unwrap();
     p.write("p.yaml", &text.replace(", refuse: \"no hunter2\"", ""));
     let said = elver(&["plan", "p.yaml"], true).code(0);
-    has(&said.out, &["cloud (beta)", "s3://lake", "NOT IN ONE STEP"]);
+    has(&said.out, &["store", "s3://lake", "NOT IN ONE STEP"]);
 }

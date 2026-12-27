@@ -176,15 +176,15 @@ A pipeline finds its place by its name. If you rename the file or change `name`,
 that the target was last loaded under the old name; keep `name: <old name>` to continue where it
 stopped. A pipeline that appends refuses to load until you do.
 
-## `storage`: files in a cloud or on the web (beta)
+## `storage`: files in object stores and on the web
 The connectors `csv`, `json` and `parquet` read and write these addresses in `path`, and nothing else
 in the pipeline changes:
 ```yaml
 from: { csv: { path: "s3://acme-lake/raw/orders/*.csv.gz" } }
 to:   { parquet: { path: gs://acme-warehouse/orders } }
 ```
-**Beta** means that it has only been tested on servers that act like the clouds, not in the clouds
-themselves. `elver plan` says so too.
+**RustFS and MinIO** are tested as they are. **The clouds and web addresses are beta**: tested only on
+servers that act like them, not on the services themselves. `elver plan` says so too.
 
 | Store | Address |
 |---|---|

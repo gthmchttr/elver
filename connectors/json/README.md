@@ -212,10 +212,11 @@ data. If the target itself is deleted, the next load starts over on its own.
 
 When a load adds a column, older files do not have it. It is null for their rows.
 
-## In a cloud or on the web (beta)
+## In object stores and on the web
 
 `path` may also be `s3://bucket/folder`, `gs://bucket/folder` or `az://container/folder`, to read and to
-write, with everything described here. RustFS and MinIO work as well. A file at an `https://` address can
+write, with everything described here. RustFS and MinIO use
+`s3://` too and are ready to use; the rest is beta. A file at an `https://` address can
 be read. The answer of an API works too, if it is a single page.
 
 ```yaml
@@ -226,7 +227,7 @@ storage:
 ```
 
 Keys, servers and what is different there are described under
-[`storage`](../../docs/pipeline-file.md#storage-files-in-a-cloud-or-on-the-web-beta). Mainly: the files of
+[`storage`](../../docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web). Mainly: the files of
 a load do not appear in one step for other programs if there are several.
 
 ## Development

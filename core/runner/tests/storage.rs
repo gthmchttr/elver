@@ -78,17 +78,17 @@ fn the_plan_says_that_it_is_beta_and_what_readers_see() {
         // The connector never looks at this one, but it could be a path.
         p.sink.settings["note"] = "s3://lake/raw/{stream}".into();
         let to = choices(&p, true);
-        let cloud = to.iter().find(|c| c.what == "cloud (beta)").unwrap();
+        let cloud = to.iter().find(|c| c.what == "store").unwrap();
         assert_eq!(cloud.chosen, "s3://lake");
         assert_eq!(to.iter().find(|c| c.what == "several files").unwrap().chosen, expected);
 
         // One stream may go somewhere else, or only come from there.
         p.streams[0].own.to = json!({"note": "here"});
-        assert!(!has(&choices(&p, true), "cloud (beta)"));
+        assert!(!has(&choices(&p, true), "store"));
         p.streams[0].own.from = json!({"note": "gs://raw/x"});
         let from = choices(&p, true);
-        assert!(has(&from, "cloud (beta)") && !has(&from, "several files"));
+        assert!(has(&from, "store") && !has(&from, "several files"));
         p.storage = Storage::default();
-        assert!(!has(&choices(&p, false), "cloud (beta)"));
+        assert!(!has(&choices(&p, false), "store"));
     }
 }

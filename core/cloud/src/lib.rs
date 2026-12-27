@@ -1,5 +1,5 @@
-//! Object stores for connectors that load files: S3, Google Cloud Storage and Azure. **Beta**: not
-//! yet tested on real clouds.
+//! Object stores for connectors that load files: RustFS, MinIO, S3, Google Cloud Storage and
+//! Azure. **Beta** for all but RustFS and MinIO: not yet tested on real clouds.
 //!
 //! - [`Stores`] opens the store of an address, with what `storage` in the pipeline file says.
 //! - [`Objects`] is everything Elver asks of a store. Calls block, and stop when cancelled.

@@ -130,6 +130,7 @@ fn describe(name: &str, info: &ConnectorInfo) -> Value {
         "version": info.version,
         "max_readers": info.capabilities.max_readers,
         "max_writers": info.capabilities.max_writers,
+        "rustfs_and_minio": if info.capabilities.storage { "yes" } else { "no" },
         "cloud_storage": if info.capabilities.storage { "beta" } else { "no" },
         "source_settings": info.capabilities.source_settings,
         "sink_settings": info.capabilities.sink_settings,
@@ -165,7 +166,10 @@ fn overview(style: Style, known: &[(&String, ConnectorInfo)]) -> String {
     let far = known.iter().filter(|(_, info)| info.capabilities.storage);
     let far: Vec<_> = far.map(|(name, _)| clean(name)).collect();
     if !far.is_empty() {
-        let line = format!("Also files in a cloud or on the web (beta): {}.", far.join(", "));
+        let line = format!(
+            "Also files in RustFS and MinIO, and in a cloud or on the web (beta): {}.",
+            far.join(", ")
+        );
         writeln!(out, "{}", style.wrap(&line, 0)).unwrap();
     }
     writeln!(out, "{}", style.wrap(&next, 0)).unwrap();
@@ -197,7 +201,7 @@ fn detail(style: Style, name: &str, info: &ConnectorInfo) -> String {
         }
     }
     if caps.storage {
-        out += "Its files may be in S3, Google Cloud Storage or Azure, or read from the web. This is beta.\n";
+        out += "Its files may be in RustFS or MinIO. In beta: S3, Google Cloud Storage, Azure and the web.\n";
     }
     if caps.source_settings == caps.sink_settings {
         out += &settings(style, "Settings in `from` and `to`", &caps.source_settings);

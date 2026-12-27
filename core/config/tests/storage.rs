@@ -67,7 +67,7 @@ fn without_it_nothing_is_sent() {
     assert!(matches!(sent, Request::Storage { storage } if storage == p.storage));
     assert!(p.storage_is_used([&no, &yes]).is_ok());
     let e = p.storage_is_used([&no, &no]).unwrap_err().message;
-    assert!(e.contains("beta") && e.contains("neither"), "{e}");
+    assert!(e.contains("neither"), "{e}");
 }
 
 #[test]

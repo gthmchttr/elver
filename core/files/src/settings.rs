@@ -75,7 +75,7 @@ impl Find {
         let help = format!("a file, a folder, or a pattern like {example}");
         let help = format!(
             "{help}; .gz and .zst files work too. Also s3://, gs:// and az:// or one file at \
-             https:// (beta)"
+             https:// (beta, except RustFS and MinIO)"
         );
         let stream = "load everything `path` finds as one stream with this name";
         vec![
@@ -301,7 +301,7 @@ impl Place {
     pub fn path(ending: &str) -> Setting {
         let help = format!(
             "a folder, where each stream gets its own, or a file like out/{{stream}}{ending}; \
-             {{schema}} and {{table}} work too. Also s3://, gs:// and az:// (beta)"
+             {{schema}} and {{table}} work too. Also s3://, gs:// and az:// (beta, except RustFS and MinIO)"
         );
         Setting::required("path", SettingKind::Text, &help)
     }

@@ -133,7 +133,7 @@ impl Pipeline {
         }
         let [from, to] = ends.map(|end| end.name.as_str());
         Err(elver_protocol::Error::config(format!(
-            "`storage` describes cloud storage (beta), but neither the source {from} nor the \
+            "`storage` describes object stores and web addresses, but neither the source {from} nor the \
              destination {to} can use that; leave it out, or load from or to files"
         )))
     }

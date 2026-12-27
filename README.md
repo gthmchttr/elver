@@ -2,7 +2,7 @@
 
 A fast, reliable tool for loading data from A to B. No server, no scheduler, no containers.
 
-**Status:** early, version 0.1.0. It loads CSV, JSON and Parquet files, and DuckDB, MySQL, MariaDB, Postgres and SQLite databases, in any direction. The files may also be in [S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-a-cloud-or-on-the-web-beta) (beta). From Postgres it can also follow changes.
+**Status:** early, version 0.1.0. It loads CSV, JSON and Parquet files, and DuckDB, MySQL, MariaDB, Postgres and SQLite databases, in any direction. The files may also be in [RustFS or MinIO, or, in beta, in S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web). From Postgres it can also follow changes.
 
 ```yaml
 # orders.yaml
@@ -46,7 +46,7 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/protocol` | Messages and data framing between the runner and connectors |
 | `core/sdk` | What every connector is built on |
 | `core/files` | What connectors for files have in common |
-| `core/cloud` | S3, Google Cloud Storage, Azure and web addresses (beta) |
+| `core/cloud` | RustFS and MinIO; in beta: S3, Google Cloud Storage, Azure and web addresses |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
 | `core/testkit-cloud` | Tests of the file connectors in object stores and on the web |
 | `connectors/` | One independent project per connector: `csv`, `json`, `parquet`, `duckdb`, `mysql`, `postgres`, `sqlite` |
