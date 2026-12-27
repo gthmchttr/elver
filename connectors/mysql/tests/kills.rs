@@ -113,6 +113,8 @@ struct Server {
     /// When the next kill is due.
     due: Mutex<Option<Instant>>,
     stop: AtomicBool,
+    /// Loads as small and as many as possible, without waiting for each other.
+    storm: bool,
 }
 
 impl Server {
@@ -120,6 +122,9 @@ impl Server {
     fn wait(&self, bit: u64, before: Duration) {
         let round = self.rounds.load(SeqCst);
         self.waiting.fetch_or(bit, SeqCst);
+        if self.storm {
+            return;
+        }
         while self.rounds.load(SeqCst) == round {
             if self.stop.load(SeqCst) {
                 return;
@@ -131,6 +136,7 @@ impl Server {
     }
 
     fn kill(&self, container: &str, rounds: u32, all: u64, failed: impl Fn() -> bool) {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
         let deadline = Instant::now() + LIMIT;
         for _ in 0..rounds {
             while self.waiting.load(SeqCst) != all && !failed() {
@@ -139,12 +145,17 @@ impl Server {
             if failed() || Instant::now() > deadline {
                 break;
             }
+            if self.storm {
+                std::thread::sleep(Duration::from_millis(random.below(500)));
+            }
             self.waiting.store(0, SeqCst);
             let due = Instant::now() + Duration::from_secs(1);
             *self.due.lock().unwrap() = Some(due);
             self.rounds.fetch_add(1, SeqCst);
-            // Docker takes a while.
-            std::thread::sleep(due - Instant::now() - Duration::from_millis(70));
+            if !self.storm {
+                // Docker takes a while.
+                std::thread::sleep(due - Instant::now() - Duration::from_millis(70));
+            }
             docker(&["kill", container]);
             docker(&["start", container]);
         }
@@ -235,7 +246,11 @@ impl Worker<'_> {
         let mode = self.path.mode;
         let mut next = i64::from(run) * 100_000 + 10;
         // The server is not killed as precisely, so that takes larger loads.
-        let (least, most) = if self.server.is_some() { (10_000, 15_000) } else { (1, 1500) };
+        let (least, most) = match self.server {
+            Some(server) if server.storm => (1, 5),
+            Some(_) => (10_000, 15_000),
+            None => (1, 1500),
+        };
         let mut one = |random: &mut Random| {
             let rows = least + random.below(most - least);
             let row = |random: &mut Random| {
@@ -493,21 +508,40 @@ fn docker(arguments: &[&str]) {
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
 }
 
+fn rounds() -> u32 {
+    std::env::var("ELVER_KILL_ROUNDS").map_or(5, |n| n.parse().unwrap())
+}
+
 #[test]
 fn every_path_survives_kills() {
-    let rounds: u32 = std::env::var("ELVER_KILL_ROUNDS").map_or(5, |n| n.parse().unwrap());
     let container = std::env::var("ELVER_KILL_SERVER").ok();
+    let hits = series(&PATHS.iter().collect::<Vec<_>>(), container.as_deref(), false);
+    assert!(hits.iter().all(|hit| *hit > rounds() / 4), "a path was not hit");
+}
+
+/// Many swaps at once, so that the server dies in the middle of some.
+#[test]
+fn renames_survive_kills_of_the_server() {
+    let Ok(container) = std::env::var("ELVER_KILL_SERVER") else { return };
+    let swaps = ["append, new table", "replace", "replace, two tables", "merge, new table"];
+    let paths: Vec<_> = PATHS.iter().filter(|p| swaps.contains(&p.name)).collect();
+    series(&paths.repeat(4), Some(&container), true);
+}
+
+/// Loads on all of these paths at once. Tells how often each was hit.
+fn series(paths: &[&Path], container: Option<&str>, storm: bool) -> Vec<u32> {
+    let rounds = rounds();
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     let seed = started.as_nanos() as u64 | 1;
     println!("seed {seed}");
     let deadline = Instant::now() + LIMIT;
-    let hits: Vec<_> = PATHS.iter().map(|_| Hits::default()).collect();
-    let server = Server::default();
+    let hits: Vec<_> = paths.iter().map(|_| Hits::default()).collect();
+    let server = Server { storm, ..Server::default() };
     let hit = |h: &Hits| h.loading.load(SeqCst) + h.committing.load(SeqCst);
     std::thread::scope(|scope| {
         let mut workers = vec![];
-        for (i, (path, hits)) in PATHS.iter().zip(&hits).enumerate() {
-            let server = container.as_ref().map(|_| &server);
+        for (i, (path, hits)) in paths.iter().zip(&hits).enumerate() {
+            let server = container.map(|_| &server);
             workers.push(scope.spawn(move || {
                 let mut worker = Worker {
                     path,
@@ -536,12 +570,12 @@ fn every_path_survives_kills() {
                 drop_database(&worker.database);
             }));
         }
-        if let Some(container) = &container {
-            let all = (1 << PATHS.len()) - 1;
+        if let Some(container) = container {
+            let all = (1 << paths.len()) - 1;
             server.kill(container, rounds, all, || workers.iter().any(|w| w.is_finished()));
         }
     });
-    for (path, h) in PATHS.iter().zip(&hits) {
+    for (path, h) in paths.iter().zip(&hits) {
         let [loading, committing, committed, runs] =
             [&h.loading, &h.committing, &h.committed, &h.runs].map(|n| n.load(SeqCst));
         println!(
@@ -550,6 +584,6 @@ fn every_path_survives_kills() {
             path.name,
             hit(h),
         );
-        assert!(hit(h) > rounds / 4, "{} was never hit", path.name);
     }
+    hits.iter().map(hit).collect()
 }

@@ -75,7 +75,12 @@ fn serve(config: ServerConfig) -> u16 {
                 let mut client = client.unwrap();
                 let (host, port, ..) = address();
                 let mut server = TcpStream::connect((host, port)).unwrap();
-                client.write_all(&packet(&mut server)).unwrap();
+                let mut greeting = packet(&mut server);
+                // The server may have no TLS of its own. What it can do comes after its version,
+                // the number of the connection and 9 bytes more.
+                let version = greeting[5..].iter().position(|b| *b == 0).unwrap();
+                greeting[5 + version + 1 + 4 + 9 + 1] |= TLS;
+                client.write_all(&greeting).unwrap();
                 assert_eq!(packet(&mut client).len(), 4 + 32);
                 let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), client);
                 let mut login = packet(&mut tls);
