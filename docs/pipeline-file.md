@@ -155,6 +155,36 @@ elver errors orders.yaml orders > fix.csv
 
 Files that cannot be read to the end, such as one with a quote that is never closed, always fail.
 
+## A program as the source or destination: `command`
+```yaml
+from:
+  command:
+    run: ["./export-orders", "--since", "{position}"]
+    format: json
+to: { sqlite: { path: app.db } }
+streams: [orders]
+```
+**A pipeline file with a command in it is code execution**: whoever can write the pipeline can run
+that program as the user running Elver. Only run pipelines you trust. `elver plan` shows the exact
+`run` before anything runs, and `elver check` never runs it.
+
+- As a source, the program's **stdout is the data** (`format: json`, `csv` or `arrow`) and its
+  stderr is diagnostics, shown if it fails. As a destination, rows are written to its **stdin**,
+  its stdout and stderr are diagnostics, and **exit code 0 is the acknowledgement**; anything else
+  is commit unknown, because it may have taken some of the rows.
+- `run` is an argument list, never a shell, unless `shell: true`. Placeholders such as `{stream}`,
+  `{position}`, `{lower}`, `{upper}`, `{mode}` and `{rows}` are filled in inside one argument, and
+  are also `ELVER_*` environment variables. `env`, `cwd` and `timeout` (seconds, 3600 unless set)
+  say how it runs.
+- Opening a read runs the command once and holds its whole output, so the view is consistent and
+  discover and plan run it too. Resuming is the program's affair: it is given the position and
+  writes the new one to the file in `ELVER_POSITION_OUT`. Changes carry `_elver_deleted` and
+  `_elver_seq` columns.
+- Append and replace only: a command cannot merge, alter, or commit several streams together.
+  Receipts are kept in `.elver-command.json` unless `state` says otherwise.
+
+The full contract is in `connectors/command/README.md`.
+
 ## `settings` and `name`
 ```yaml
 name: nightly      # which saved state to use; the file name (without .yaml) if left out

@@ -1,0 +1,31 @@
+# An independent project: it is not part of core/'s workspace, and has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "elver-connector-command"
+description = "Runs a declared program as the source or sink, exchanging CSV, JSON or Arrow IPC over its pipes"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+elver-files = { path = "../../core/files" }
+elver-sdk = { path = "../../core/sdk" }
+nix = { version = "0.30", features = ["process", "signal"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+
+# Parsing whole command output is slow without. The other dependencies stay quick to build.
+[profile.dev.package.elver-connector-command]
+opt-level = 1
+[profile.dev.package.elver-files]
+opt-level = 1
+
+[dev-dependencies]
+elver-testkit = { path = "../../core/testkit" }
+tempfile = "3.27.0"

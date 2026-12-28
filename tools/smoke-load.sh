@@ -25,6 +25,17 @@ for to in csv json sqlite duckdb parquet; do
     echo "csv to $to: 2 rows"
 done
 
+# A program as the destination, and then as the source: rows cross its pipes as CSV.
+if [ -x "$bin/elver-connector-command" ]; then
+    printf 'from: { csv: { path: orders.csv } }\nto: { command: { run: ["sh", "-c", "cat > out.command"], format: csv } }\nstreams: [orders]\n' >command.yaml
+    "$@" run command.yaml >command.said
+    grep -q '^Loaded 1 stream\. 2 rows' command.said || { cat command.said >&2; exit 1; }
+    printf 'from: { command: { run: ["cat", "out.command"], format: csv } }\nto: { csv: { path: command-back.csv } }\nstreams: [orders]\n' >command-back.yaml
+    "$@" run command-back.yaml >command.said
+    grep -q '^Loaded 1 stream\. 2 rows' command.said || { cat command.said >&2; exit 1; }
+    echo "csv to command to csv: 2 rows"
+fi
+
 # A condition of a database says which rows leave it, and another one is noticed.
 for from in sqlite duckdb; do
     [ -x "$bin/elver-connector-$from" ] || continue
