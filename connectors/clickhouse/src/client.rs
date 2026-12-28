@@ -506,13 +506,19 @@ fn exception(body: &str, status: u32) -> Error {
         Some(497 | 516 | 164 | 291) => ErrorClass::Config,
         // No such table, database or column; a type that does not fit.
         Some(60 | 81 | 47 | 43 | 53 | 70 | 117 | 124) => ErrorClass::Schema,
-        // Syntax, unknown setting or function: what was written cannot be run.
-        Some(62 | 36 | 46 | 115 | 198) => ErrorClass::Config,
+        // Syntax, unknown setting or function, an aggregate in WHERE: what was
+        // written cannot be run.
+        Some(62 | 36 | 46 | 115 | 198 | 184) => ErrorClass::Config,
         // Too slow, too much memory, too many queries, a replica that is not ready.
         Some(159 | 241 | 202 | 252 | 285 | 425) => ErrorClass::Transient,
         Some(394) => ErrorClass::Cancelled,
-        _ if status >= 500 => ErrorClass::Transient,
-        _ => ErrorClass::Fatal,
+        // A coded exception is the server's considered answer, and ClickHouse
+        // before 27.1 sends it as HTTP 500 whatever it is, so the status says
+        // nothing about retrying. Only an answer with no code at all — a proxy
+        // or gateway failing, say — is transient on status alone.
+        Some(_) => ErrorClass::Fatal,
+        None if status >= 500 => ErrorClass::Transient,
+        None => ErrorClass::Fatal,
     };
     let said = match code {
         Some(code) => format!("ClickHouse error {code}: {message}"),
@@ -544,6 +550,20 @@ mod tests {
         let e = exception("Code: 516. DB::Exception: default: Authentication failed", 403);
         assert_eq!(e.class, ErrorClass::Config);
         assert_eq!(exception("", 503).class, ErrorClass::Transient);
+        // An aggregate in a `where` filter: 26.8 sends this as HTTP 500 and
+        // 27.1 as 400, and it is a config error either way, never transient —
+        // a transient class would escape the filter check as a raw failure
+        // instead of the filter being refused.
+        let body = "Code: 184. DB::Exception: Aggregate function count(*) is found \
+                    in WHERE in query. (ILLEGAL_AGGREGATION) (version 26.8.79.8 \
+                    (official build))\n";
+        assert_eq!(exception(body, 500).class, ErrorClass::Config);
+        assert_eq!(exception(body, 400).class, ErrorClass::Config);
+        // Any other coded exception at HTTP 500 is likewise not transient
+        // merely for its status.
+        let body = "Code: 558. DB::Exception: Expected ALL or DISTINCT in \
+                    SelectWithUnion query. (EXPECTED_ALL_OR_DISTINCT)";
+        assert_eq!(exception(body, 500).class, ErrorClass::Fatal);
     }
 
     #[test]
