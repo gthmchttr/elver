@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Postgres, MySQL (also for MariaDB), SQLite and DuckDB each have a connector that is both source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Excel, Postgres, MySQL (also for MariaDB), SQLite and DuckDB each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, Windows.
 
@@ -73,8 +73,8 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 | Sink | Replace | Append | Merge |
 |---|---|---|---|
 | Postgres, DuckDB, SQLite, MySQL | yes | yes | yes |
-| CSV/JSON/Parquet directory | yes | yes, as new files | refused |
-| CSV/JSON/Parquet single file | yes | refused | refused |
+| CSV/JSON/Parquet/Excel directory | yes | yes, as new files | refused |
+| CSV/JSON/Parquet/Excel single file | yes | refused | refused |
 
 **Files.** What is not about a format is in `core/files`: finding files, folders for values, types, staging, splitting and commits. A connector for a format adds how to read and to write one file. A load that adds one file commits by renaming it. One that adds several stages a folder with links to the old files too, which then swaps places with the target, so readers see all new files or none.
 
@@ -97,6 +97,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **CSV:** many files and globs, gzip and zstd. Resume keeps the list of files already loaded.
 - **CSV:** own tokenizer, because `""` and an empty field must differ. Parallel splitting by quote parity, verified at each boundary.
 - **Parquet:** a connector of its own, so every source can write it without having it built in, and it can be read as well. Writing in a second process costs at most about 0.2 s for each GB in memory. Each lane encodes whole row groups; joining chunks copies them. Reading skips row groups by their statistics.
+- **Excel:** reads `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods` with calamine, one sheet of each workbook as the table; writes `.xlsx` itself, because the writing libraries drop empty text cells. A workbook is parsed whole into memory, twice, and is one piece of work. What a cell cannot hold exactly is written as the text that reads back to it.
 - **Postgres (15–19, direct connection):** binary `COPY`. Append is one direct `COPY` in the committing transaction. Replace loads a logged table and swaps it by rename, unless views, grants or foreign keys depend on the target (a rename leaves views reading the old table); then truncate and insert. Merge uses unlogged staging, whose count is checked inside the commit because it is emptied by a server crash.
 - **Postgres change capture:** logical replication with `pgoutput`; the slot advances on acknowledge. Needs `wal_level=logical`.
 - **MySQL and MariaDB:** `LOAD DATA LOCAL`, or many rows in one `INSERT` where the server does not allow it. DDL ends a transaction there, so tables are made and changed before it. Append and merge commit in one transaction; a new table and a replace commit with one `RENAME TABLE`, and a mark in the comment of the table says so. The connector speaks the protocol itself: the available client decodes each value on its own, and brings a second TLS.
@@ -106,7 +107,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.
 
 ## Object stores
-`core/cloud` has S3, Google Cloud Storage, Azure and web addresses, on `object_store`. The connectors for CSV, JSON and Parquet use it through `core/files`. A connector that declares `storage` gets the `storage` section of the pipeline file before its own settings, and its secrets never leave the SDK in a message.
+`core/cloud` has S3, Google Cloud Storage, Azure and web addresses, on `object_store`. The connectors for CSV, JSON, Parquet and Excel use it through `core/files`. A connector that declares `storage` gets the `storage` section of the pipeline file before its own settings, and its secrets never leave the SDK in a message.
 
 - **One conditional write decides.** Object stores cannot rename. A load uploads its files completely but does not finish them, so nobody sees them. One write of a small state object, at `.elver/<name>/state` next to the target, only if nobody else has changed it, commits the load with its receipt. Then the uploads are finished. Whoever finds a committed load whose uploads are not finished, finishes them first.
 - **A load of several files is not visible in one step.** A program that lists the folder sees them appear one after another, usually within seconds, or after a crash when the next load runs. Nothing is lost or loaded twice.
@@ -142,7 +143,7 @@ Before 1.0 nothing promises compatibility: change whatever is wrong, with no shi
 ## State of the work
 | Exists | Next |
 |---|---|
-| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, Parquet, Postgres (with change capture), SQLite and DuckDB, release workflow | First release; cloud storage tested in real clouds |
+| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, Parquet, Excel, Postgres (with change capture), SQLite and DuckDB, release workflow | First release; cloud storage tested in real clouds |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.1M CSV → SQLite on a 4-core machine; process overhead under 5%.
 

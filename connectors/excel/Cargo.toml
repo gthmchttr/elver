@@ -1,0 +1,36 @@
+# An independent project: it is not part of core/'s workspace, and has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "elver-connector-excel"
+description = "Reads Excel and OpenDocument spreadsheets and writes Excel workbooks"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+calamine = "0.41"
+elver-files = { path = "../../core/files" }
+elver-sdk = { path = "../../core/sdk" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+
+# Parsing workbooks is slow without this, as in the CSV connector.
+[profile.dev.package.elver-connector-excel]
+opt-level = 1
+[profile.dev.package.calamine]
+opt-level = 1
+[profile.dev.package.elver-files]
+opt-level = 1
+
+[dev-dependencies]
+elver-testkit = { path = "../../core/testkit" }
+elver-testkit-cloud = { path = "../../core/testkit-cloud" }
+rust_xlsxwriter = "0.107"
+tempfile = "3.27.0"
