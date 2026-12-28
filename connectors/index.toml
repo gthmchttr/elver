@@ -66,3 +66,16 @@ url = "mysql://root:secret@127.0.0.1:3306"
 ready = ["mariadb-admin", "ping", "-h", "127.0.0.1"]
 environment = { MARIADB_ROOT_PASSWORD = "secret" }
 args = ["--local-infile=ON", "--max-connections=500"]
+
+[[connector]]
+name = "clickhouse"
+path = "connectors/clickhouse"
+
+[[connector.service]]
+image = "clickhouse/clickhouse-server"
+versions = ["25.8", "26.8"]
+port = 8123
+variable = "ELVER_TEST_CLICKHOUSE"
+url = "clickhouse://default:secret@127.0.0.1:8123"
+ready = ["clickhouse-client", "--query", "SELECT 1"]
+environment = { CLICKHOUSE_PASSWORD = "secret", CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT = "1" }

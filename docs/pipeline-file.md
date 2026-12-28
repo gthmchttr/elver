@@ -63,7 +63,7 @@ streams:
   - public.orders:
       from: { where: "status = 'paid' AND total > 100" }
 ```
-- It is written in the SQL of the source, which must be a database: `postgres`, `mysql`, `sqlite` or `duckdb`.
+- It is written in the SQL of the source, which must be a database: `postgres`, `mysql`, `clickhouse`, `sqlite` or `duckdb`.
   The database itself applies it. A row for which it gives null is left out, as in any SQL.
 - At the top it applies to every stream, and each of them needs the columns it names. A stream takes
   its own in place of that, or `where: null` to load all rows.
