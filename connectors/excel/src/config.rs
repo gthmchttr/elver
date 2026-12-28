@@ -6,9 +6,9 @@ use elver_sdk::{Error, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// What a source finds in folders. Writing is `.xlsx` only, see the README.
+/// What a source finds in folders, and what a sink writes, see the README.
 pub const SOURCE_ENDINGS: [&str; 5] = [".xlsx", ".xlsm", ".xlsb", ".xls", ".ods"];
-pub const SINK_ENDINGS: [&str; 1] = [".xlsx"];
+pub const SINK_ENDINGS: [&str; 2] = [".xlsx", ".ods"];
 
 /// Rows and columns in one sheet, and characters in one cell: Excel's own limits.
 pub const MAX_ROWS: u64 = 1_048_576;
@@ -50,6 +50,11 @@ pub fn sink_settings() -> Vec<Setting> {
     let on = |name, kind, help| Setting::optional(name, kind, help);
     let own = vec![
         Place::path(".xlsx"),
+        on(
+            "format",
+            choice(&["xlsx", "ods"]),
+            "xlsx unless set; a path ending in .ods is ods, and a path ending in .xlsx is xlsx",
+        ),
         on("sheet", Text, "name of the sheet to write; Sheet1 unless set"),
         on("header", Bool, "write the column names first").default(true),
     ];
@@ -132,8 +137,26 @@ impl Read {
     }
 }
 
+/// Which kind of workbook is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Book {
+    Xlsx,
+    Ods,
+}
+
+impl Book {
+    pub fn ending(self) -> &'static str {
+        match self {
+            Self::Xlsx => ".xlsx",
+            Self::Ods => ".ods",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Sink {
+    format: Option<Book>,
     sheet: Option<String>,
     header: bool,
 }
@@ -141,6 +164,7 @@ struct Sink {
 /// How workbooks are written.
 #[derive(Debug, Clone)]
 pub struct Write {
+    pub format: Book,
     pub sheet: String,
     pub header: bool,
 }
@@ -150,7 +174,30 @@ impl Write {
         let raw: Sink = parse(config)?;
         let sheet = raw.sheet.unwrap_or_else(|| "Sheet1".into());
         sheet_name(&sheet)?;
-        Ok(Self { sheet, header: raw.header })
+        // The file name says which kind it is, as the source endings do. `format` says it for
+        // a folder, and must agree with the name of a single file.
+        let path = config["path"].as_str().unwrap_or_default();
+        let plain = elver_files::settings::uncompressed(path).to_ascii_lowercase();
+        let by_name = if plain.ends_with(".ods") {
+            Some(Book::Ods)
+        } else if plain.ends_with(".xlsx") {
+            Some(Book::Xlsx)
+        } else {
+            None
+        };
+        let format = match (raw.format, by_name) {
+            (Some(set), Some(named)) if set != named => {
+                return Err(Error::config(format!(
+                    "format is {} but path ends in {}; make them agree, or leave format out",
+                    set.ending().trim_start_matches('.'),
+                    named.ending()
+                )));
+            }
+            (Some(set), _) => set,
+            (None, Some(named)) => named,
+            (None, None) => Book::Xlsx,
+        };
+        Ok(Self { format, sheet, header: raw.header })
     }
 
     /// Data rows that fit in one sheet, with the header if there is one.
@@ -159,15 +206,18 @@ impl Write {
     }
 }
 
-/// Excel's rules for a sheet name, said in a way that helps fix it.
+/// Excel's rules for a sheet name, which LibreOffice shares, said in a way that helps fix it.
 pub fn sheet_name(name: &str) -> Result<()> {
     let why = |what: &str| {
         Error::config(format!(
-            "sheet {name:?} {what}; set sheet to a name Excel allows, like \"orders\""
+            "sheet {name:?} {what}; set sheet to a name a sheet allows, like \"orders\""
         ))
     };
     if name.is_empty() || name.trim() != name {
         return Err(why("is empty or has spaces at either end"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(why("holds a control character"));
     }
     if name.chars().count() > 31 {
         return Err(why("is longer than 31 characters"));

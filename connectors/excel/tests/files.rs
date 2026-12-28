@@ -401,6 +401,7 @@ fn saved_rows_are_found_again() {
         ("out", "out/t_errors/t_errors-000001.xlsx"),
         ("{stream}.xlsx", "t_errors.xlsx"),
         ("one.xlsx", "t_errors.xlsx"),
+        ("one.ods", "t_errors.ods"),
     ] {
         let dir = dir.path().join(path.replace(['{', '}'], ""));
         fs::create_dir(&dir).unwrap();
@@ -685,4 +686,181 @@ fn a_folder_is_divided_by_size() {
     let got = common::Excel { file_rows: 1_000_000 };
     let read = elver_testkit::files::Format::read(&got, &table, &files).unwrap();
     assert_eq!(read.len(), rows.len());
+}
+
+#[test]
+fn written_ods_reads_back() {
+    let dir = tempdir().unwrap();
+    let table = TableDef::new(
+        "t",
+        &[
+            ("id", T::Int64),
+            ("big", T::Int64),
+            ("price", T::Decimal { precision: 12, scale: 2 }),
+            ("amount", T::Float64),
+            ("flag", T::Bool),
+            ("day", T::Date),
+            ("at", T::Time),
+            ("stamp", T::Timestamp { utc: false }),
+            ("note", T::Text),
+        ],
+        &["id"],
+    );
+    // 1850-01-02 is before Excel's first date, and the timestamp's microsecond is one a
+    // serial cannot hold: both are text in .xlsx and date and time cells in .ods.
+    let early = -43_828; // 1850-01-02
+    let rows: Vec<Row> = vec![
+        vec![
+            int(1),
+            int(i64::MAX),
+            Cell::decimal(1999),
+            Cell::float(1.5),
+            Cell::Bool(true),
+            int(early),
+            int(37_800_123_456),
+            int(1_700_000_000_123_456),
+            t("  spaced  out\tand\nlines  "),
+        ],
+        vec![
+            int(2),
+            int(3),
+            Cell::decimal(-50),
+            Cell::float(f64::NAN),
+            Cell::Bool(false),
+            int(19_782),
+            int(DAY),
+            int(1_700_000_000_000_000),
+            t(""),
+        ],
+        vec![int(3), Null, Null, Null, Null, Null, Null, Null, Null],
+    ];
+    // The ending says which kind it is, with no format setting.
+    let path = dir.path().join("out.ods");
+    let sink = start(Role::Sink, json!({ "path": path, "sheet": "orders" })).unwrap();
+    driver::load(sink, "one", WriteMode::Replace, &table, &rows).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"PK"), "an ods file is a zip");
+    let set = json!({
+        "path": path,
+        "sheet": "orders",
+        "types": {
+            "big": "bigint", "price": "decimal(12,2)", "amount": "double", "flag": "bool",
+            "day": "date", "at": "time", "stamp": "timestamp", "note": "text"
+        }
+    });
+    let got = read_with(set, "out", 0).unwrap();
+    assert_eq!(got.rows, rows);
+
+    // Without types, the date and time cells say what they are, and empty text is not null.
+    let got = read_with(json!({ "path": path }), "out", 0).unwrap();
+    assert_eq!(types(&got.schema)[5], T::Date);
+    assert_eq!(types(&got.schema)[6], T::Time);
+    assert_eq!(types(&got.schema)[7], T::Timestamp { utc: false });
+    assert_eq!(got.rows[1][8], t(""));
+    assert_eq!(got.rows[2][8], Null);
+}
+
+#[test]
+fn ods_folders_formats_and_refusals() {
+    let dir = tempdir().unwrap();
+    let table = TableDef::new("t", &[("id", T::Int64), ("v", T::Text)], &["id"]);
+    let rows = vec![vec![int(1), t("x")], vec![int(2), t("y")]];
+    // A folder with format: ods holds .ods files, divided as a folder of .xlsx is.
+    let config = json!({ "path": dir.path().join("out"), "format": "ods", "max_file_rows": 1 });
+    let sink = start(Role::Sink, config).unwrap();
+    driver::load(sink, "one", WriteMode::Append, &table, &rows).unwrap();
+    let folder = dir.path().join("out/t");
+    let found = files::visible(&folder).unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|f| f.extension().is_some_and(|e| e == "ods")), "{found:?}");
+    let mut got = read_with(json!({ "path": dir.path().join("out") }), "t", 0).unwrap();
+    got.rows.sort_by_key(|row| format!("{row:?}"));
+    assert_eq!(got.rows, rows);
+
+    // A format that disagrees with the file name is refused, as is a kind there is not.
+    for (config, part) in [
+        (json!({ "path": "x.ods", "format": "xlsx" }), "make them agree"),
+        (json!({ "path": "x.xlsx", "format": "ods" }), "make them agree"),
+        (json!({ "path": "x.ods.gz" }), "already compressed"),
+        (json!({ "path": "out", "format": "xls" }), "format"),
+    ] {
+        let e = start(Role::Sink, config).err().unwrap();
+        assert!(e.message.contains(part), "{part}: {e}");
+    }
+
+    // Text a cell cannot hold is refused for .ods too, and control characters with it.
+    for (value, part) in [("x".repeat(32_768), "32,767"), ("a\u{1}b".into(), "control")] {
+        let rows = vec![vec![int(1), t(&value)]];
+        let sink = start(Role::Sink, json!({ "path": dir.path().join("bad.ods") })).unwrap();
+        let e = driver::load(sink, "one", WriteMode::Replace, &table, &rows).unwrap_err();
+        assert!(e.message.contains(part), "{part}: {e}");
+    }
+    // The same control character is written to .xlsx, as Excel spells it, and reads back.
+    let rows = vec![vec![int(1), t("a\u{1}b")]];
+    let path = dir.path().join("ok.xlsx");
+    let sink = start(Role::Sink, json!({ "path": path })).unwrap();
+    driver::load(sink, "one", WriteMode::Replace, &table, &rows).unwrap();
+    let got = read_with(json!({ "path": path }), "ok", 0).unwrap();
+    assert_eq!(got.rows, rows);
+}
+
+#[test]
+fn ods_chunks_join_every_kind_of_cell() {
+    let dir = tempdir().unwrap();
+    let table = TableDef::new(
+        "t",
+        &[
+            ("id", T::Int64),
+            ("flag", T::Bool),
+            ("price", T::Decimal { precision: 12, scale: 2 }),
+            ("day", T::Date),
+            ("at", T::Time),
+            ("stamp", T::Timestamp { utc: false }),
+            ("note", T::Text),
+        ],
+        &["id"],
+    );
+    let row = |id: i64| {
+        vec![
+            int(id),
+            Cell::Bool(id % 2 == 0),
+            Cell::decimal(1999),
+            int(-43_828),
+            int(37_800_000_000),
+            int(1_700_000_000_123_456),
+            if id == 1 { Null } else { t("a & <b> > c") },
+        ]
+    };
+    let path = dir.path().join("out.ods");
+    let sink = start(Role::Sink, json!({ "path": path })).unwrap();
+    let (loader, status) = driver::Loader::lock(sink, "t", "one").unwrap();
+    loader.prepare(&table, WriteMode::Replace, &status).unwrap();
+    loader.write(&table, 0, &[row(1)]).unwrap();
+    loader.commit(0, false, 1).unwrap();
+    loader.write(&table, 1, &[row(2)]).unwrap();
+    loader.commit(1, true, 1).unwrap();
+    let set = json!({
+        "path": path,
+        "types": {
+            "flag": "bool", "price": "decimal(12,2)", "day": "date", "at": "time",
+            "stamp": "timestamp", "note": "text"
+        }
+    });
+    let got = read_with(set, "out", 0).unwrap();
+    assert_eq!(got.rows, [row(1), row(2)]);
+}
+
+#[test]
+fn ods_dates_outside_its_years_are_text() {
+    let dir = tempdir().unwrap();
+    let table = TableDef::new("t", &[("id", T::Int64), ("day", T::Date)], &["id"]);
+    // 10000-01-01 and the year before 0000: OpenDocument cannot spell them, so the text
+    // that reads back to them is written, as in .xlsx.
+    let rows = vec![vec![int(1), int(2_932_897)], vec![int(2), int(-719_529)]];
+    let path = dir.path().join("out.ods");
+    let sink = start(Role::Sink, json!({ "path": path })).unwrap();
+    driver::load(sink, "one", WriteMode::Replace, &table, &rows).unwrap();
+    let set = json!({ "path": path, "types": { "day": "date" } });
+    let got = read_with(set, "out", 0).unwrap();
+    assert_eq!(got.rows, rows);
 }

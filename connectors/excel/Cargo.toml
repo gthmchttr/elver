@@ -3,7 +3,7 @@
 
 [package]
 name = "elver-connector-excel"
-description = "Reads Excel and OpenDocument spreadsheets and writes Excel workbooks"
+description = "Reads and writes Excel and OpenDocument spreadsheets"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"

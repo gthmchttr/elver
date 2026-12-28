@@ -1,7 +1,7 @@
 # elver-connector-excel
 
-Reads Excel and OpenDocument spreadsheets and writes Excel workbooks: `.xlsx`, `.xlsm`,
-`.xlsb`, `.xls` and `.ods` are read, `.xlsx` is written. A workbook may also be gzip or zstd
+Reads and writes Excel and OpenDocument spreadsheets: `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and
+`.ods` are read, `.xlsx` and `.ods` are written. A workbook may also be gzip or zstd
 compressed (`.xlsx.gz`) when reading.
 
 ```yaml
@@ -194,40 +194,51 @@ to: { excel: { path: out } }
 | `out` (a folder) | a folder for each stream: `out/orders/orders-000001.xlsx`, one more file for each load |
 | `out/{stream}.xlsx` | one file for each stream |
 | `out/orders.xlsx` | one file, for one stream |
+| `out/orders.ods` | one OpenDocument file, for one stream |
 
-Only `.xlsx` is written. The older formats cannot hold what a load may contain — `.xls`
-stops at 65,536 rows and 256 columns — and `.ods` is another program's format; every program
-that reads those reads `.xlsx` too. A path ending in `.gz` or `.zst` is refused, as a
-workbook is already compressed.
+`.xlsx` is written unless `format: ods` is set or the path ends in `.ods`; for a folder,
+`format: ods` makes the files in it `.ods`. A `format` that disagrees with the ending of a
+single file is refused. The older Excel formats are not written: they cannot hold what a
+load may contain — `.xls` stops at 65,536 rows and 256 columns. A path ending in `.gz` or
+`.zst` is refused, as a workbook is already compressed.
 
 | Setting | Default | |
 | --- | --- | --- |
 | `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}` |
+| `format` | from the path, else `xlsx` | `xlsx` or `ods` |
 | `sheet` | `Sheet1` | name of the sheet to write |
 | `header` | `true` | write the column names first |
 | `partition_by` | | columns that get folders, see below |
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
 
-The sheet name must be one Excel allows: at most 31 characters, none of `[ ] : * ? / \`, no
+The sheet name must be one a sheet allows: at most 31 characters, none of `[ ] : * ? / \`, no
 spaces at either end, not `History`. One that is not is refused with the reason, rather than
-changed. With a header, the first row is frozen so it stays in sight.
+changed. With a header, the first row is frozen so it stays in sight in `.xlsx`; in `.ods`
+it is not frozen.
 
 The files can be read back to exactly the same values with the same `types` and settings.
-Values are written as Excel holds them — numbers, true/false, dates, times and timestamps as
-serials with formats, decimals as numbers with their places shown — except what Excel cannot
-hold exactly, which is written as the text that reads back to it:
+Values are written as the format holds them — numbers, true/false, decimals as numbers with
+their places shown, dates, times and timestamps as serials with formats in `.xlsx` and as
+ISO dates and durations in `.ods` — except what a cell cannot hold exactly, which is written
+as the text that reads back to it:
 
 - a `bigint` too large for a double, a `decimal` or `numeric` whose digits a double would
-  change, `NaN` and the infinities
-- a date before 1900 or after 9999, and a timestamp whose microsecond a serial cannot hold
-- a `timestamptz` as its UTC wall time, since Excel has no zones; read back with
+  change, `NaN` and the infinities, in either format: a number cell is a double in both
+- in `.xlsx`, a date before 1900 or after 9999, and a timestamp whose microsecond a serial
+  cannot hold; in `.ods` those are date and time cells, from year 0000 to 9999, and only a
+  date or timestamp outside those years is text
+- a `timestamptz` as its UTC wall time, since a sheet has no zones; read back with
   `types: { at: timestamptz }` to get the same value
 - `binary` as `\x` hex, `uuid` dashed, `json` as its text
 
-Without `types`, those read back as text, which is what they look like in the sheet.
+Without `types`, those read back as text, which is what they look like in the sheet. Empty
+text is a cell that holds `""` in either format, and is not null. Text with control
+characters other than tab and the line endings is written to `.xlsx` as Excel spells it, and
+refused for `.ods`, whose XML has no spelling for it.
 
 A sheet holds 1,048,576 rows (the header is one of them), 16,384 columns, and 32,767
-characters in a cell. A folder target begins a new workbook at the row limit by itself, as
+characters in a cell, in either format: OpenDocument itself allows more, but Excel and
+LibreOffice both stop there. A folder target begins a new workbook at the row limit by itself, as
 with `max_file_rows`. A single file that would pass it, a stream wider than a sheet, or a
 value longer than a cell is refused with the reason, never cut. `max_file_size` is about
 right, as a workbook is measured from its cells before it is compressed.
@@ -326,6 +337,6 @@ python3 ../../tools/cloud_service.py start rustfs   # prints what to set, for te
 ```
 
 Reading uses [calamine](https://github.com/tafia/calamine) (MIT). Writing is done here, in
-`src/sink.rs`, because the writing libraries drop empty text cells, and empty text is not
-null; the tests write with `rust_xlsxwriter` and read with calamine, so the connector never
-grades itself.
+`src/sink.rs` and `src/ods.rs`, because the writing libraries drop empty text cells, and
+empty text is not null; the tests write with `rust_xlsxwriter` and read with calamine, so
+the connector never grades itself.

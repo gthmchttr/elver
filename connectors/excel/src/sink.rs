@@ -1,18 +1,23 @@
-//! Writing: one sheet in each workbook, with the values as Excel holds them.
+//! Writing: one sheet in each workbook, with the values as the format holds them.
 //!
 //! The workbook is written here rather than by a library, because the libraries drop empty
 //! text cells, and empty text is not null. It is a zip of XML parts: the sheet, its styles
 //! (the number formats that say a serial is a date, a time or a decimal with its places), and
-//! the parts that name them.
+//! the parts that name them. OpenDocument (`.ods`) workbooks are written the same way, in
+//! [`crate::ods`]: a zip whose first part is the uncompressed `mimetype`, then `content.xml`
+//! with the sheet in it.
 //!
-//! A value Excel cannot hold exactly is written as the text that reads back to it, as in CSV:
-//! a bigint too large for a double, a decimal whose digits a double would change, NaN, a date
-//! before 1900, binary as `\x` hex, a UUID, JSON. With the same `types` it reads back exactly;
-//! without them it is text, which is what it looks like. A cell holds at most 32,767
-//! characters, so a longer value is refused rather than cut.
+//! A value a cell cannot hold exactly is written as the text that reads back to it, as in CSV:
+//! a bigint too large for a double, a decimal whose digits a double would change, NaN, binary
+//! as `\x` hex, a UUID, JSON. Dates and times differ by format: Excel holds serial numbers, so
+//! a date before 1900 and a timestamp whose microsecond a serial cannot hold are text in
+//! `.xlsx`, while OpenDocument holds ISO dates and times, so they are date and time cells in
+//! `.ods`. With the same `types` either reads back exactly; without them it is text, which is
+//! what it looks like. A cell holds at most 32,767 characters in either format, as Excel and
+//! LibreOffice both stop there, so a longer value is refused rather than cut.
 
 use crate::cell;
-use crate::config::{Write as Settings, MAX_COLUMNS, MAX_TEXT, SINK_ENDINGS};
+use crate::config::{Book, Write as Settings, MAX_COLUMNS, MAX_TEXT, SINK_ENDINGS};
 use elver_files::input::bad;
 use elver_files::out::Out;
 use elver_files::settings::Compress;
@@ -32,22 +37,59 @@ pub struct Format {
 
 /// One cell to write.
 #[derive(Debug, Clone)]
-enum OutCell {
+pub enum OutCell {
     Empty,
     Bool(bool),
     Number(f64),
-    /// A number with a number format: a date, a time, a timestamp or a decimal.
-    Styled(f64, Style),
+    /// A value with a number format: a date, a time, a timestamp or a decimal. It is held as
+    /// what it means — days or microseconds since 1970 — and each format spells it its own
+    /// way: a serial number in Excel, an ISO date or duration in OpenDocument.
+    Styled(Styled),
     Text(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Styled {
+    /// Days since 1970-01-01.
+    Date(i64),
+    /// Microseconds since midnight. A joined part may hold more than a day.
+    Time(i64),
+    /// Microseconds since 1970-01-01, without a zone.
+    Timestamp(i64),
+    /// A number, and the decimal places its type's scale asks to show.
+    Places(f64, u8),
+}
+
+/// The number format a styled cell is shown with, in Excel's terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Style {
     Date,
     Time,
     Timestamp,
-    /// Decimal places, from the type's scale.
     Places(u8),
+}
+
+impl Styled {
+    fn style(self) -> Style {
+        match self {
+            Self::Date(_) => Style::Date,
+            Self::Time(_) => Style::Time,
+            Self::Timestamp(_) => Style::Timestamp,
+            Self::Places(_, places) => Style::Places(places),
+        }
+    }
+
+    /// The serial number Excel holds it as. `None` for a date or timestamp Excel cannot
+    /// hold, which `convert` has already written as text instead, so a part being joined is
+    /// the only way one arrives here — and a part was written in the same format.
+    fn serial(self) -> Option<f64> {
+        match self {
+            Self::Date(days) => cell::date_serial(days),
+            Self::Time(micros) => Some(micros as f64 / DAY as f64),
+            Self::Timestamp(micros) => cell::timestamp_serial(micros),
+            Self::Places(value, _) => Some(value),
+        }
+    }
 }
 
 impl OutCell {
@@ -55,7 +97,7 @@ impl OutCell {
         match self {
             Self::Empty => 8,
             Self::Bool(_) => 16,
-            Self::Number(_) | Self::Styled(..) => 32,
+            Self::Number(_) | Self::Styled(_) => 32,
             Self::Text(v) => 32 + v.len() as u64,
         }
     }
@@ -67,7 +109,7 @@ impl sink::Format for Format {
     type Body = Body;
 
     fn ending(&self) -> &'static str {
-        ".xlsx"
+        self.write.format.ending()
     }
 
     fn begin(&self, out: Out, part: Part) -> Result<Body> {
@@ -111,8 +153,9 @@ impl sink::Format for Format {
                 formulas: crate::config::Formulas::Cached,
                 error_cells: crate::config::ErrorCells::Reject,
             };
-            let sheet = crate::source::parse(&bytes, "part.xlsx", &read)
-                .map_err(|e| e.context(&part.name))?;
+            let sheet =
+                crate::source::parse(&bytes, &format!("part{}", self.write.format.ending()), &read)
+                    .map_err(|e| e.context(&part.name))?;
             match &names {
                 None => names = Some(sheet.names.clone()),
                 Some(names) if *names != sheet.names => {
@@ -130,8 +173,8 @@ impl sink::Format for Format {
     }
 }
 
-/// A cell read back from a part, written again as it was. Dates and times keep their serials,
-/// so nothing is lost by going through text.
+/// A cell read back from a part, written again as it was. Dates and times keep what they
+/// mean, so nothing is lost by going through text.
 fn from_cell(cell: &cell::Cell) -> Result<OutCell> {
     Ok(match cell {
         cell::Cell::Empty => OutCell::Empty,
@@ -139,14 +182,11 @@ fn from_cell(cell: &cell::Cell) -> Result<OutCell> {
         cell::Cell::Int(v) => OutCell::Number(*v as f64),
         cell::Cell::Number(v) => OutCell::Number(*v),
         cell::Cell::Text(v) => OutCell::Text(v.clone()),
-        cell::Cell::Moment(m) => OutCell::Styled(
-            m.serial,
-            match m.kind {
-                cell::Kind::Date => Style::Date,
-                cell::Kind::Time | cell::Kind::Duration => Style::Time,
-                cell::Kind::Timestamp => Style::Timestamp,
-            },
-        ),
+        cell::Cell::Moment(m) => OutCell::Styled(match m.kind {
+            cell::Kind::Date => Styled::Date(m.micros.div_euclid(DAY)),
+            cell::Kind::Time | cell::Kind::Duration => Styled::Time(m.micros),
+            cell::Kind::Timestamp => Styled::Timestamp(m.micros),
+        }),
         cell::Cell::Error(_) | cell::Cell::Bad(_) => {
             return Err(Error::fatal("a part of the load cannot be read back"));
         }
@@ -207,8 +247,11 @@ impl sink::Lane for Lane {
             let mut cells = Vec::with_capacity(columns.len());
             for (i, column) in columns.iter().enumerate() {
                 let field = &body.fields[i];
-                let cell =
-                    if column.is_null(row) { OutCell::Empty } else { convert(column, row, field)? };
+                let cell = if column.is_null(row) {
+                    OutCell::Empty
+                } else {
+                    convert(column, row, field, body.write.format)?
+                };
                 bytes += cell.bytes();
                 cells.push(cell);
             }
@@ -237,12 +280,22 @@ fn write_out(mut out: Out, bytes: &[u8]) -> Result<()> {
 }
 
 /// One value as a cell, exactly or as the text that reads back to it.
-fn convert(cells: &Cells, row: usize, field: &Field) -> Result<OutCell> {
+fn convert(cells: &Cells, row: usize, field: &Field, format: Book) -> Result<OutCell> {
     let text = |v: String| -> Result<OutCell> {
         if v.chars().count() > MAX_TEXT {
             return Err(bad(format!(
                 "column {:?}: a value longer than 32,767 characters, which a cell cannot \
                  hold; load it to another format, or shorten it first",
+                field.name
+            )));
+        }
+        // OpenDocument is XML, which cannot hold control characters but tab and the line
+        // endings. Excel spells them `_x0001_` and reads them back; OpenDocument has no such
+        // spelling, so the value is refused rather than changed.
+        if format == Book::Ods && v.chars().any(crate::ods::unholdable) {
+            return Err(bad(format!(
+                "column {:?}: a value with control characters, which an OpenDocument cell \
+                 cannot hold; write xlsx instead, or take them out first",
                 field.name
             )));
         }
@@ -280,7 +333,7 @@ fn convert(cells: &Cells, row: usize, field: &Field) -> Result<OutCell> {
             });
             match number {
                 Some(v) if (0..=30).contains(&scale) => {
-                    OutCell::Styled(v, Style::Places(scale as u8))
+                    OutCell::Styled(Styled::Places(v, scale as u8))
                 }
                 Some(v) => OutCell::Number(v),
                 None => text(shown)?,
@@ -307,21 +360,41 @@ fn convert(cells: &Cells, row: usize, field: &Field) -> Result<OutCell> {
             }
         }
         Cells::Binary(_) | Cells::Uuid(_) => text(shown(cells)?)?,
-        Cells::Date(a) => match cell::date_serial(i64::from(a.value(row))) {
-            Some(serial) => OutCell::Styled(serial, Style::Date),
-            None => text(shown(cells)?)?,
-        },
+        Cells::Date(a) => {
+            let days = i64::from(a.value(row));
+            // Excel holds serials from 1900; OpenDocument holds the ISO date itself, from
+            // year 0000 to 9999. Outside what the format holds, the text reads back to it.
+            let held = match format {
+                Book::Xlsx => cell::date_serial(days).is_some(),
+                Book::Ods => crate::ods::holds_date(days),
+            };
+            if held {
+                OutCell::Styled(Styled::Date(days))
+            } else {
+                text(shown(cells)?)?
+            }
+        }
         Cells::Time(a) => {
             let v = a.value(row);
             if !(0..=DAY).contains(&v) {
                 return Err(bad("a time of day is not between 00:00 and 24:00"));
             }
-            OutCell::Styled(v as f64 / DAY as f64, Style::Time)
+            OutCell::Styled(Styled::Time(v))
         }
-        Cells::Timestamp(a, _) => match cell::timestamp_serial(a.value(row)) {
-            Some(serial) => OutCell::Styled(serial, Style::Timestamp),
-            None => text(shown(cells)?)?,
-        },
+        Cells::Timestamp(a, _) => {
+            let micros = a.value(row);
+            // A serial cannot always hold the microsecond; an ISO date and time always can,
+            // within the years OpenDocument holds.
+            let held = match format {
+                Book::Xlsx => cell::timestamp_serial(micros).is_some(),
+                Book::Ods => crate::ods::holds_date(micros.div_euclid(DAY)),
+            };
+            if held {
+                OutCell::Styled(Styled::Timestamp(micros))
+            } else {
+                text(shown(cells)?)?
+            }
+        }
     })
 }
 
@@ -353,8 +426,17 @@ fn workbook(write: &Settings, names: &[String], rows: &[Vec<OutCell>]) -> Result
                 "a column name longer than 32,767 characters, which a cell cannot hold",
             ));
         }
+        if write.format == Book::Ods && name.chars().any(crate::ods::unholdable) {
+            return Err(bad(
+                "a column name with control characters, which an OpenDocument cell cannot \
+                 hold; write xlsx instead",
+            ));
+        }
     }
-    let sheet = sheet_xml(write, names, rows);
+    if write.format == Book::Ods {
+        return crate::ods::workbook(write, names, rows);
+    }
+    let sheet = sheet_xml(write, names, rows)?;
     let styles = styles_xml(rows);
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
     let options = zip::write::SimpleFileOptions::default()
@@ -373,7 +455,7 @@ fn workbook(write: &Settings, names: &[String], rows: &[Vec<OutCell>]) -> Result
     Ok(zip.finish().map_err(zip_failed)?.into_inner())
 }
 
-fn zip_failed(e: zip::result::ZipError) -> Error {
+pub fn zip_failed(e: zip::result::ZipError) -> Error {
     Error::fatal(format!("writing the workbook: {e}"))
 }
 
@@ -399,9 +481,10 @@ fn styles_used(rows: &[Vec<OutCell>]) -> Vec<Style> {
     let mut used = vec![];
     for row in rows {
         for cell in row {
-            if let OutCell::Styled(_, style) = cell {
-                if !used.contains(style) {
-                    used.push(*style);
+            if let OutCell::Styled(styled) = cell {
+                let style = styled.style();
+                if !used.contains(&style) {
+                    used.push(style);
                 }
             }
         }
@@ -439,7 +522,7 @@ fn styles_xml(rows: &[Vec<OutCell>]) -> String {
     )
 }
 
-fn sheet_xml(write: &Settings, names: &[String], rows: &[Vec<OutCell>]) -> String {
+fn sheet_xml(write: &Settings, names: &[String], rows: &[Vec<OutCell>]) -> Result<String> {
     let used = styles_used(rows);
     let style_index = |style: Style| used.iter().position(|s| *s == style).map_or(0, |i| i + 1);
     let height = rows.len() + usize::from(write.header);
@@ -476,11 +559,14 @@ fn sheet_xml(write: &Settings, names: &[String], rows: &[Vec<OutCell>]) -> Strin
                 OutCell::Number(v) => {
                     out += &format!(r#"<c r="{at}"><v>{}</v></c>"#, number_text(*v));
                 }
-                OutCell::Styled(v, style) => {
+                OutCell::Styled(styled) => {
+                    let serial = styled
+                        .serial()
+                        .ok_or_else(|| Error::fatal("a date or timestamp Excel cannot hold"))?;
                     out += &format!(
                         r#"<c r="{at}" s="{}"><v>{}</v></c>"#,
-                        style_index(*style),
-                        number_text(*v)
+                        style_index(styled.style()),
+                        number_text(serial)
                     );
                 }
                 OutCell::Text(v) => out += &text_cell(&at, v),
@@ -489,7 +575,7 @@ fn sheet_xml(write: &Settings, names: &[String], rows: &[Vec<OutCell>]) -> Strin
         out += "</row>";
     }
     out += "</sheetData></worksheet>";
-    out
+    Ok(out)
 }
 
 /// A text cell, inline so that empty text is a cell and not nothing.
@@ -501,7 +587,7 @@ fn text_cell(at: &str, value: &str) -> String {
 }
 
 /// A double in full, so that it reads back to the same one.
-fn number_text(v: f64) -> String {
+pub fn number_text(v: f64) -> String {
     if v == 0.0 {
         return if v.is_sign_negative() { "-0".into() } else { "0".into() };
     }

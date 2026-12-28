@@ -1,8 +1,9 @@
-//! Excel workbooks as a source and a sink. See README.md for how files, sheets and streams
-//! belong together.
+//! Excel and OpenDocument workbooks as a source and a sink. See README.md for how files,
+//! sheets and streams belong together.
 
 mod cell;
 mod config;
+mod ods;
 mod sink;
 mod source;
 
