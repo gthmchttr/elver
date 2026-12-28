@@ -97,4 +97,4 @@ fn conformance() {
 A connector has its own version in `Cargo.toml` and its own releases, and `tools/new-connector.sh` adds it to the choices of the Release button. See [releasing](releasing.md).
 
 ## Done means
-Every feature not declared as a limit passes the conformance suite, including crashes at every step, the tests run at least 90% of the connector's lines (`python3 tools/coverage.py`), and CI is green.
+Every feature not declared as a limit passes the conformance suite, including crashes at every step. The one exception is a connector the suite cannot seed or read back, as `synthetic` generates its rows and discards what it is given: it makes the equivalent checks in its own tests, through `elver_testkit::driver`, and says why there; the tests run at least 90% of the connector's lines (`python3 tools/coverage.py`), and CI is green.

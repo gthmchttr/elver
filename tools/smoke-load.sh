@@ -47,3 +47,12 @@ for from in sqlite duckdb; do
     fi
     echo "$from to csv: the rows of a condition"
 done
+
+# Synthetic generates rows, and discards them, counting what it took.
+if [ -x "$bin/elver-connector-synthetic" ]; then
+    printf 'from: { synthetic: { rows: 100 } }\nto: { synthetic: { state: smoke-state.json } }\nstreams: [generated]\n' >synthetic.yaml
+    "$@" run synthetic.yaml >synthetic.said
+    grep -q '^Loaded 1 stream\. 100 rows' synthetic.said || { cat synthetic.said >&2; exit 1; }
+    grep -q '"rows":100' smoke-state.json || { cat smoke-state.json >&2; exit 1; }
+    echo "synthetic to synthetic: 100 rows"
+fi

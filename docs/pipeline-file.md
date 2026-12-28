@@ -110,6 +110,34 @@ The first dot splits schema from table. Put double quotes around a part that its
 `public."odd.name"`. If the whole line starts with a double quote, wrap it in single quotes:
 `'"odd.schema".orders'`. No two streams may have the same destination name.
 
+## Generated rows, and discarding them: `synthetic`
+
+The `synthetic` connector is a source that generates rows and a sink that discards them, for
+benchmarks and smoke tests. The same seed always makes the same rows.
+
+```yaml
+from: { synthetic: { rows: 1000000, seed: 42 } }
+to:   { postgres: { url: ${PG_URL} } }
+streams: [generated]
+```
+
+Without `columns`, a stream is `id`, `name`, `email`, `amount`, `created_at` and `active`.
+Columns can be shaped per stream, with generators such as `sequence`, `email`,
+`{ uniform: [0, 1000] }`, `{ choice: [new, paid, shipped] }` and
+`{ between: ["2025-01-01", "2026-01-01"] }`; see the connector's README for the full list.
+`read: resume` generates the next batch of `rows` each run, and `update_rate` and
+`delete_rate` turn a share of it into updates and deletes of earlier rows.
+
+As a destination it counts rows and keeps only hashes and receipts, in
+`.elver-synthetic.json` unless `state:` points elsewhere (`state: none` keeps them in memory
+only, so receipts do not survive the process):
+
+```yaml
+from: { postgres: { url: ${PG_URL} } }
+to:   { synthetic: {} }
+streams: [public.orders]
+```
+
 ## Bad rows
 A row that cannot be loaded exactly as it is, such as text in a column of numbers, is a bad row.
 Without other settings, one is enough to fail the load, and the destination stays as it was.

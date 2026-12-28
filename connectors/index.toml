@@ -66,3 +66,7 @@ url = "mysql://root:secret@127.0.0.1:3306"
 ready = ["mariadb-admin", "ping", "-h", "127.0.0.1"]
 environment = { MARIADB_ROOT_PASSWORD = "secret" }
 args = ["--local-infile=ON", "--max-connections=500"]
+
+[[connector]]
+name = "synthetic"
+path = "connectors/synthetic"
