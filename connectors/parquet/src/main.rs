@@ -2,6 +2,7 @@
 
 mod config;
 mod convert;
+mod geo;
 mod input;
 mod nested;
 mod sink;
@@ -36,7 +37,12 @@ impl Connector for Parquet {
         Writing::sink(config, config::sink)
     }
     fn errors(&self, config: &Config) -> Result<Box<dyn Sink>> {
-        Writing::errors(config, config::sink)
+        // Bad rows have no geometry column, so their files do not claim to be GeoParquet.
+        Writing::errors(config, |config| {
+            let mut writing = config::sink(config)?;
+            writing.format.geometry = None;
+            Ok(writing)
+        })
     }
     fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
         self.source(&Place::saved(config, &config::ENDINGS)?)

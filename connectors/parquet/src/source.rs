@@ -123,6 +123,35 @@ impl Parquet {
             Ok((file.worth_keeping(open, HELD).then_some(file), metadata))
         })?;
         for (entry, (held, metadata)) in entries.into_iter().zip(looked) {
+            // GeoParquet files say which column holds geometries. They load as binary all the
+            // same, but what the file claims is checked, so a broken claim is not passed on.
+            if let Some(geo) = metadata
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .into_iter()
+                .flatten()
+                .find(|held| held.key == "geo")
+                .and_then(|held| held.value.as_deref())
+            {
+                let binary = |ty: &DataType| {
+                    matches!(
+                        ty,
+                        DataType::Binary
+                            | DataType::LargeBinary
+                            | DataType::BinaryView
+                            | DataType::FixedSizeBinary(_)
+                    )
+                };
+                let columns: Vec<(&str, bool)> = metadata
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| (f.name().as_str(), binary(f.data_type())))
+                    .collect();
+                crate::geo::check(geo, &columns)
+                    .map_err(|why| schema_error(why).context(&entry.name))?;
+            }
             let mut mine = HashSet::new();
             for f in metadata.schema().fields() {
                 let at = |e: Error| e.context(&entry.name);

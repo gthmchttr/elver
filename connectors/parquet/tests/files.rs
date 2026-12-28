@@ -836,3 +836,211 @@ fn rows_go_into_folders_and_come_back() {
     assert_eq!(back, rows);
     assert_eq!(fs::read_dir(dir.path().join("t/place=a")).unwrap().count(), 2);
 }
+
+// GeoParquet: the geometry column is binary, and the file says what is in it.
+
+fn wkb_point(x: f64, y: f64) -> Vec<u8> {
+    let mut held = vec![1, 1, 0, 0, 0];
+    held.extend(x.to_le_bytes());
+    held.extend(y.to_le_bytes());
+    held
+}
+
+fn places() -> TableDef {
+    table(&[("id", T::Int64), ("geometry", T::Binary)])
+}
+
+fn place(id: i64, x: f64, y: f64) -> Row {
+    vec![int(id), Cell::Bytes(wkb_point(x, y))]
+}
+
+/// The `geo` metadata of a file, as other programs read it.
+fn geo_metadata(path: &std::path::Path) -> Option<Value> {
+    let file = fs::File::open(path).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .into_iter()
+        .flatten()
+        .find(|held| held.key == "geo")
+        .map(|held| serde_json::from_str(held.value.as_deref().unwrap()).unwrap())
+}
+
+#[test]
+fn geometry_files_say_so() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("places.parquet");
+    let crs = json!({"type": "GeographicCRS", "name": "WGS 84",
+                     "id": {"authority": "EPSG", "code": 4326}});
+    let config = json!({"path": path, "geometry": "geometry", "crs": crs});
+    let rows = vec![place(1, 1.5, 52.0), place(2, -0.12, 51.5), vec![int(3), Cell::Null]];
+    load(&config, "run", WriteMode::Replace, &places(), &rows).unwrap();
+    assert_eq!(
+        geo_metadata(&path),
+        Some(json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {"geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Point"],
+                "crs": crs,
+                "bbox": [-0.12, 51.5, 1.5, 52.0],
+            }},
+        }))
+    );
+    // And it loads back as the binary it is.
+    let got = read_with(json!({"path": path}), "places", 1, 0).unwrap();
+    assert_eq!(got.schema.fields[1].ty, T::Binary);
+    assert_eq!(got.rows, rows);
+
+    // Without the setting, nothing is claimed.
+    let plain = dir.path().join("plain.parquet");
+    load(&json!({"path": plain}), "run", WriteMode::Replace, &places(), &rows).unwrap();
+    assert_eq!(geo_metadata(&plain), None);
+}
+
+#[test]
+fn geometry_chunks_join_into_one_box() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("{stream}.parquet");
+    let config = json!({"path": path, "geometry": "geometry"});
+    let (l, status) = lock_sink(&config, "t", "run").unwrap();
+    l.prepare(&places(), WriteMode::Replace, &status).unwrap();
+    l.write(&places(), 0, &[place(1, 0.0, 0.0)]).unwrap();
+    l.commit(0, false, 1).unwrap();
+    l.write(&places(), 1, &[place(2, 10.0, -5.0)]).unwrap();
+    l.commit(1, true, 1).unwrap();
+    let held = geo_metadata(&dir.path().join("t.parquet")).unwrap();
+    assert_eq!(held["columns"]["geometry"]["bbox"], json!([0.0, -5.0, 10.0, 0.0]));
+    assert!(held["columns"]["geometry"].get("crs").is_none());
+}
+
+#[test]
+fn geometry_mistakes_are_refused() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    // Settings that do not fit together.
+    for settings in [
+        json!({"crs": {"type": "GeographicCRS"}}),
+        json!({"geometry": "geometry", "crs": "EPSG:4326"}),
+        json!({"geometry": ""}),
+    ] {
+        let mut config = json!({"path": path});
+        config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+        assert!(start(Role::Sink, config).is_err(), "{settings}");
+    }
+    // A column that is not there, or not binary.
+    for (geometry, table) in [("where", places()), ("id", places())] {
+        let config = json!({"path": path, "geometry": geometry});
+        let refused = load(&config, "run", WriteMode::Replace, &table, &[place(1, 0.0, 0.0)]);
+        assert_eq!(refused.err().unwrap().class, ErrorClass::Config, "{geometry}");
+    }
+    // A value that is not a geometry at all.
+    let config = json!({"path": path, "geometry": "geometry"});
+    let rows = vec![vec![int(1), Cell::Bytes(b"POINT (1 2)".to_vec())]];
+    let refused = load(&config, "run", WriteMode::Replace, &places(), &rows).err().unwrap();
+    assert_eq!(refused.class, ErrorClass::BadData);
+    assert!(refused.message.contains("not a WKB geometry"), "{refused}");
+    assert!(!path.exists());
+}
+
+/// A file whose geo metadata lies is refused when it is read, not passed on.
+#[test]
+fn broken_geo_metadata_is_refused() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    let batch = RecordBatch::try_from_iter_with_nullable(vec![
+        ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef, true),
+        (
+            "geometry",
+            Arc::new(BinaryArray::from(vec![wkb_point(0.0, 0.0).as_slice()])) as ArrayRef,
+            true,
+        ),
+    ])
+    .unwrap();
+    let geo = json!({"version": "1.1.0", "primary_column": "where",
+                     "columns": {"where": {"encoding": "WKB"}}});
+    let properties = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+            "geo".into(),
+            geo.to_string(),
+        )]))
+        .build();
+    let mut out = vec![];
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(properties)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    put(&path, &out).unwrap();
+    let refused = read_with(json!({"path": path}), "t", 1, 0).err().unwrap();
+    assert_eq!(refused.class, ErrorClass::Schema);
+    assert!(refused.message.contains("geo metadata"), "{refused}");
+}
+
+/// A GeoParquet file written by pyarrow 27.0.0, with geo metadata as GeoPandas writes it:
+/// two points, a polygon and a null, in EPSG:4326. It loads as binary, unchanged.
+#[test]
+fn geoparquet_from_pyarrow() {
+    const HELD: &str = concat!(
+        "5041523115041540153c4c1508150012000028b52ffd2020ad0000700100020003000400000000000000035402000301",
+        "1506150c150c5c150815001508151015041500121c180804000000000000001808010000000000000016002808040000",
+        "000000000018080100000000000000111100000008010203e40015041528153a4c1508150012000028b52ffd2014a100",
+        "0001000000610100000062010000006301000000641506150c150c5c150815001508151015041500121c360028016418",
+        "0161111100000008010203e400150415860215a4014c1506150012000028b52ffd20834d0200b40215000000010100f8",
+        "3f004a40b81e85eb51b8bebfc049404d030000000100000004494000004900804a49400d00a00030100c06b2ac24002d",
+        "e518e4ec03160182f32c0cee2080111506150c150c5c150815021508151015041500121c3602284d0103000000010000",
+        "000400000000000000000000000000000000004940000000000000004000000000000049400000000000000040000000",
+        "0000804a400000000000000000000000000000494018150101000000000000000000f83f0000000000004a4011110000",
+        "000307020324001504194c35001806736368656d61150600150425021802696400150c250218046e616d6525004c1c00",
+        "0000150c2502180867656f6d65747279001608191c193c26001c150419350006101918026964150c160816f00116ec01",
+        "266026081c18080400000000000000180801000000000000001600280804000000000000001808010000000000000011",
+        "1100192c15041500150200150015101502003c29061926000800000026001c150c19350006101918046e616d65150c16",
+        "0816940116a60126ca0226f4011c3600280164180161111100192c15041500150200150015101502003c160819061926",
+        "000800000026001c150c193500061019180867656f6d65747279150c160816b60416d40326de04269a031c3602284d01",
+        "030000000100000004000000000000000000000000000000000049400000000000000040000000000000494000000000",
+        "000000400000000000804a400000000000000000000000000000494018150101000000000000000000f83f0000000000",
+        "004a40111100192c15041500150200150015101502003c16ee0119061926020600000016ba071608260816e60600192c",
+        "180367656f18ca027b2276657273696f6e223a2022312e312e30222c20227072696d6172795f636f6c756d6e223a2022",
+        "67656f6d65747279222c2022636f6c756d6e73223a207b2267656f6d65747279223a207b22656e636f64696e67223a20",
+        "22574b42222c202267656f6d657472795f7479706573223a205b22506f696e74222c2022506f6c79676f6e225d2c2022",
+        "637273223a207b2224736368656d61223a202268747470733a2f2f70726f6a2e6f72672f736368656d61732f76302e37",
+        "2f70726f6a6a736f6e2e736368656d612e6a736f6e222c202274797065223a202247656f67726170686963435253222c",
+        "20226e616d65223a2022574753203834222c20226964223a207b22617574686f72697479223a202245505347222c2022",
+        "636f6465223a20343332367d7d2c202262626f78223a205b2d302e31322c2035302e302c20322e302c2035332e305d7d",
+        "7d7d00180c4152524f573a736368656d6118ac062f2f2f2f2f31674341414151414141414141414b4141344142674146",
+        "41416741436741414141414242414151414141414141414b414177414141414541416741436741414148774241414145",
+        "4141414141514141414177414141414941417741424141494141674141414259415141414241414141456f4241414237",
+        "496e5a6c636e4e70623234694f6941694d5334784c6a41694c43416963484a70625746796556396a6232783162573469",
+        "4f6941695a32567662575630636e6b694c434169593239736457317563794936494873695a32567662575630636e6b69",
+        "4f694237496d56755932396b6157356e496a6f67496c644c5169497349434a6e5a5739745a585279655639306558426c",
+        "637949364946736955473970626e51694c434169554739736557647662694a644c43416959334a7a496a6f676579496b",
+        "63324e6f5a573168496a6f67496d68306448427a4f69387663484a7661693576636d637663324e6f5a57316863793932",
+        "4d4334334c33427962327071633239754c6e4e6a61475674595335716332397549697767496e5235634755694f694169",
+        "523256765a334a686347687059304e535579497349434a755957316c496a6f67496c6448557941344e43497349434a70",
+        "5a43493649487369595856306147397961585235496a6f67496b5651553063694c4341695932396b5a5349364944517a",
+        "4d6a5a3966537767496d4a69623367694f6942624c5441754d544973494455774c6a4173494449754d4377674e544d75",
+        "4d4631396658304141414d414141426e5a5738414177414141485141414141304141414142414141414b6a2f2f2f3841",
+        "414145454541414141427741414141454141414141414141414167414141426e5a5739745a5852796551414141414459",
+        "2f2f2f2f31502f2f2f774141415155514141414148414141414151414141414141414141424141414147356862575541",
+        "414141414241414541415141414141514142514143414147414163414441414141424141454141414141414141514951",
+        "41414141484141414141514141414141414141414167414141476c6b4141414941417741434141484141674141414141",
+        "4141414251414141414141414141413d001820706172717565742d6370702d6172726f772076657273696f6e2032372e",
+        "302e30193c1c00001c00001c0000006806000050415231"
+    );
+    let bytes: Vec<u8> = (0..HELD.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&HELD[i..i + 2], 16).unwrap())
+        .collect();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("places.parquet");
+    put(&path, &bytes).unwrap();
+    let held = geo_metadata(&path).unwrap();
+    assert_eq!(held["primary_column"], "geometry");
+    assert_eq!(held["columns"]["geometry"]["bbox"], json!([-0.12, 50.0, 2.0, 53.0]));
+    let got = read_with(json!({"path": path}), "places", 1, 0).unwrap();
+    assert_eq!(got.schema.fields[2].ty, T::Binary);
+    assert_eq!(got.rows.len(), 4);
+    assert_eq!(got.rows[0][2], Cell::Bytes(wkb_point(1.5, 52.0)));
+    assert_eq!(got.rows[3][2], Cell::Null);
+}
