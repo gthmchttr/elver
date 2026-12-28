@@ -118,10 +118,10 @@ A place in the log is good for one server only. Elver goes on with another one, 
 - The first run locks the tables against writers for a moment, and waits for transactions that are open when it starts. It cannot do without the lock.
 - A change of the key arrives as a delete and an insert.
 - Changes are kept in `TMPDIR` while a run reads them. Use `max_rows` to bound that; one transaction is never split.
-- Transactions prepared with `XA PREPARE` count from the moment they are committed.
+- Transactions prepared with `XA PREPARE` count from the moment they are committed. MySQL 8.0 may forget one when it dies, and then every run reads the log from there again. If you use them, `GRANT XA_RECOVER_ADMIN` lets Elver see that they are gone.
 - Values that only the server can print are sent back to it in queries, such as floats read as `text`, `vector`, and text in other character sets than `utf8mb4`, `latin1` and `ascii`.
 - Statements are logged in place of rows for tables of MariaDB that are versioned by transaction numbers. Those are refused, and as such a statement could change any table, one in the log loses the position of all.
-- Not followed: views, tables whose rows a foreign key deletes or updates (`ON DELETE CASCADE`, `SET NULL`), and a MariaDB server that keeps its log in InnoDB (`binlog_storage_engine`).
+- Not followed: views, tables whose rows a foreign key deletes or updates (`ON DELETE CASCADE`, `SET NULL`; MySQL logs that from 9.6 on, and then they are followed), and a MariaDB server that keeps its log in InnoDB (`binlog_storage_engine`).
 - Kills at random moments, of Elver and of the server, are part of the tests.
 
 ## Sink

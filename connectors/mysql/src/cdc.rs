@@ -641,14 +641,29 @@ fn check_other(db: &mut Connection, position: &Position, server: &Server) -> Res
     Ok(gtid)
 }
 
-/// The transactions that wait for a decision. `None` for MySQL, which does not tell everybody, and
-/// which never logs one that it could still lose.
+/// The transactions that wait for a decision. `None` if this user may not know.
 fn prepared(db: &mut Connection) -> Result<Option<Vec<Vec<u8>>>> {
-    if !db.version.is_maria() {
-        return Ok(None);
-    }
-    let rows = db.query("XA RECOVER FORMAT = 'SQL'", &[])?;
-    Ok(Some(rows.into_iter().filter_map(|mut row| Some(ddl::xid(&row.pop()??))).collect()))
+    // The format, the lengths of both parts of the name, and the name as `0x...`.
+    let maria = db.version.is_maria();
+    let sql = if maria { "XA RECOVER FORMAT = 'SQL'" } else { "XA RECOVER CONVERT XID" };
+    let rows = match db.query(sql, &[]) {
+        Ok(rows) => rows,
+        Err(e) if db.is_lost() => return Err(e),
+        // MySQL has a right for it, XA_RECOVER_ADMIN.
+        Err(_) => return Ok(None),
+    };
+    let one = |mut row: Vec<Option<String>>| {
+        let name = row.pop()??;
+        if maria {
+            return Some(ddl::xid(&name));
+        }
+        let number = |i: usize| row.get(i)?.as_ref()?.parse::<usize>().ok();
+        let digits = name.strip_prefix("0x")?;
+        let (global, branch) = digits.split_at_checked(2 * number(1)?)?;
+        Some(ddl::xid(&format!("X'{global}',X'{branch}',{}", number(0)?)))
+    };
+    // One that cannot be read would count as lost.
+    Ok(rows.into_iter().map(one).collect())
 }
 
 /// Reads what was committed since `position`.

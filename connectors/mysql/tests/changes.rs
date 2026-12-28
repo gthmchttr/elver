@@ -595,7 +595,7 @@ fn changes_of_the_table_are_followed_or_reported() {
         match copy.read(None) {
             Err(e) if followed => wrong.push(format!("{sql}: {e}")),
             // Nor could a new copy be followed.
-            Err(e) if e.message.contains("foreign key") => {
+            Err(e) if e.message.contains("foreign key") && !logs_cascades() => {
                 assert_eq!(e.class, ErrorClass::Config, "{sql}: {e}")
             }
             Err(e) => assert_eq!(e.class, ErrorClass::PositionLost, "{sql}: {e}"),
@@ -963,6 +963,9 @@ fn what_is_missing_is_said_first() {
         ("v", "it is a view"),
         ("child", "ON DELETE RESTRICT"),
     ] {
+        if table == "child" && logs_cascades() {
+            continue;
+        }
         let why = all[table].refused.as_deref().unwrap_or_default();
         assert!(why.contains(words), "{table}: {why}");
         let e = Follower::new(&db, table).read(None).unwrap_err();
@@ -1057,6 +1060,32 @@ fn another_server_is_only_followed_by_transaction_ids() {
     let e = with(&|p| (elsewhere(p), p["gtid"][kind] = ahead.into()).1).read(None).unwrap_err();
     assert_eq!(e.class, ErrorClass::Transient, "{e}");
     assert!(e.message.contains("caught up"), "{e}");
+}
+
+/// MySQL 9.6 and newer log what a foreign key does to other tables.
+fn logs_cascades() -> bool {
+    !is_maria() && version().1 >= (9, 6)
+}
+
+#[test]
+fn what_foreign_keys_do_is_followed_if_the_server_logs_it() {
+    if !logs_cascades() {
+        return;
+    }
+    let _shared = shared();
+    let db = Database::new();
+    db.run(
+        "CREATE TABLE p (id int PRIMARY KEY);\nCREATE TABLE t (id int PRIMARY KEY, p int, q int, \
+         FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE, \
+         FOREIGN KEY (q) REFERENCES p (id) ON DELETE SET NULL);\n\
+         INSERT INTO p VALUES (1), (2), (3), (4);\nINSERT INTO t VALUES (1, 1, 4), (2, 2, 4), (3, 3, 4)",
+    );
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    db.run("DELETE FROM p WHERE id = 1;\nUPDATE p SET id = 20 WHERE id = 2;\nDELETE FROM p WHERE id = 4");
+    assert!(!copy.read(None).unwrap().is_empty());
+    assert_eq!(copy.rows.len(), 2);
+    copy.check("cascades");
 }
 
 /// A deleted row only has its key, so it is never a bad one.

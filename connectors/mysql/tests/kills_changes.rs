@@ -339,8 +339,9 @@ fn changes_survive_kills() {
                     step += 1;
                     let kill = container.is_none() && random.below(3) > 0;
                     copy.step(&mut random, kill);
-                    if kill {
-                        killed.fetch_add(1, SeqCst);
+                    if container.is_none() {
+                        // Kills that came too late do not count.
+                        killed.store(hits.copies.load(SeqCst) + hits.changes.load(SeqCst), SeqCst);
                     }
                     if step % 25 == 0 {
                         let _alone = turn.write().unwrap();
@@ -351,7 +352,8 @@ fn changes_survive_kills() {
                             copy.position = None;
                         }
                     }
-                    if container.is_none() && killed.load(SeqCst) >= rounds {
+                    let is_late = Instant::now() > deadline;
+                    if container.is_none() && (killed.load(SeqCst) >= rounds || is_late) {
                         break;
                     }
                 }
