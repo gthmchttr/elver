@@ -10,7 +10,9 @@ use crate::{
 };
 use elver_config::{Limit, Pipeline, Read};
 use elver_protocol::{Error, ErrorClass, Request, Response, Role, SchemaChange};
-use elver_runner::{wrong_filters, Cancel, Choice, Event, Failure, Plan, Runner, StreamPlan, ALL};
+use elver_runner::{
+    wrong_filters, Cancel, Choice, Event, Failure, Plan, Runner, StdioUse, StreamPlan, ALL,
+};
 use serde_json::{json, Value};
 use std::fmt::Write;
 use std::path::Path;
@@ -29,7 +31,7 @@ pub fn check(
     connectors.require(&ends.map(|(_, end)| end.connector.as_str()))?;
     let connect = |i: usize| {
         let role = ends[i].0;
-        let connector = Connector::configured(connectors, pipeline, role, cancel)?;
+        let connector = Connector::configured(connectors, pipeline, role, StdioUse::Check, cancel)?;
         connector.call(Request::Check)?;
         if role == Role::Source && pipeline.filters() {
             check_filters(pipeline, &connector)?;

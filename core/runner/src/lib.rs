@@ -11,12 +11,14 @@ mod load;
 mod memory;
 mod plan;
 mod process;
+mod stdio;
 mod store;
 
 pub use failure::{Changed, Failure};
 pub use lanes::LaneDir;
 pub use plan::{wrong_filters, Choice, Plan, StreamPlan, Unit, ALL};
 pub use process::{Cancel, Connector, Patience};
+pub use stdio::{Stdio, StdioUse};
 pub use store::{CommitRecord, RunRecord, Store, StreamRecord};
 
 use elver_config::{Names, Pipeline, Read};
@@ -33,6 +35,8 @@ pub type Find = Box<dyn Fn(&str) -> Result<Command> + Send + Sync>;
 
 pub struct Runner {
     pub find: Find,
+    /// The user's stdin and stdout, for connectors that declare they need them.
+    pub stdio: Stdio,
     /// Path of the local database. Created if missing.
     pub state: PathBuf,
     pub tuning: Tuning,
@@ -154,7 +158,12 @@ impl Runner {
             }
             Ok(Command::new(format!("elver-connector-{name}")))
         };
-        Self { find: Box::new(find), state: state.into(), tuning: Tuning::default() }
+        Self {
+            find: Box::new(find),
+            stdio: Stdio::real(),
+            state: state.into(),
+            tuning: Tuning::default(),
+        }
     }
 
     /// Decides everything a run would do, without moving data. Returns all problems at once.

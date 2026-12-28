@@ -263,6 +263,17 @@ pub struct Capabilities {
     /// Paths may lead to object stores, which `storage` in a pipeline file describes.
     #[serde(default)]
     pub storage: bool,
+    /// As a source it reads the user's stdin, passed on an extra descriptor (see
+    /// [`crate::STDIN_FD_ENV`]). The runner spools stdin to a temporary file first, so
+    /// retries and schema discovery can read it again. Only the source role gets it.
+    #[serde(default)]
+    pub stdin: bool,
+    /// As a sink it writes the user's stdout, passed on an extra descriptor (see
+    /// [`crate::STDOUT_FD_ENV`]). Only the sink role gets it: bad rows cannot be saved
+    /// into the same stream as the data. The runner never retries a commit to such a
+    /// sink, because output that may already have been written cannot be taken back.
+    #[serde(default)]
+    pub stdout: bool,
     pub limits: Vec<Limit>,
 }
 

@@ -101,7 +101,7 @@ struct Raw {
 
 impl Raw {
     fn spawn(ctx: &Ctx) -> Result<Self> {
-        let mut command = ctx.harness.command();
+        let mut command = ctx.harness.command_for(&*ctx.sandbox);
         command.env(MARK, &ctx.mark).stdin(Stdio::piped()).stdout(Stdio::piped());
         command.stderr(Stdio::null());
         let mut child = command.spawn()?;

@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Postgres, MySQL (also for MariaDB), SQLite and DuckDB each have a connector that is both source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Postgres, MySQL (also for MariaDB), SQLite, DuckDB and stdin/stdout each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, Windows.
 
@@ -27,7 +27,7 @@ streams: [public.orders, public.customers]
 - Every error says what failed, whether the destination changed, and what to do next.
 
 ## Shape
-The runner (`elver`) starts one source and one sink program. It controls both over stdin/stdout and holds state. Data goes directly from source to sink over Unix sockets, as Arrow IPC streams.
+The runner (`elver`) starts one source and one sink program. It controls both over their stdin/stdout and holds state. Data goes directly from source to sink over Unix sockets, as Arrow IPC streams. A connector that declares it reads the user's stdin or writes the user's stdout (`stdio` does) receives that stream on an extra inherited descriptor, only in the matching role; the protocol stays on fd 0/1, and no other connector receives it. The runner removes the variables that name those descriptors from every connector it starts, so an inherited environment cannot point a connector at a descriptor of its choosing.
 
 | Decision | Why | Rejected |
 |---|---|---|
@@ -53,7 +53,7 @@ Nothing becomes visible, and no cursor advances, until one atomic commit in the 
 - **Crash is not end-of-data.** Each lane ends with an explicit trailer holding the row count.
 - **Unknown commit.** If the sink dies while committing, retake the lock and look up the receipt. Never retry blindly.
 - **Orphans.** No connector outlives its runner. The runner kills whatever does not stop when asked. If the runner itself is killed, connectors notice that their input has closed and stop; one that is stuck ends itself after five seconds.
-- **Retries.** Only passing failures and lost connectors are retried, with fresh processes: up to five times in a row, waiting one second at first and twice as long each time. A commit in between starts the count again.
+- **Retries.** Only passing failures and lost connectors are retried, with fresh processes: up to five times in a row, waiting one second at first and twice as long each time. A commit in between starts the count again. A commit to stdout is never retried once it may have written: output cannot be taken back, so its outcome is unknown and the user is told to check it before running again.
 - **Who is to blame.** A failure on one side breaks the lane for the other, which reports it as `lane_broken`. The runner looks for the error behind it.
 
 ## State
@@ -75,6 +75,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 | Postgres, DuckDB, SQLite, MySQL | yes | yes | yes |
 | CSV/JSON/Parquet directory | yes | yes, as new files | refused |
 | CSV/JSON/Parquet single file | yes | refused | refused |
+| Stdout | yes, one document | yes, full read only | refused |
 
 **Files.** What is not about a format is in `core/files`: finding files, folders for values, types, staging, splitting and commits. A connector for a format adds how to read and to write one file. A load that adds one file commits by renaming it. One that adds several stages a folder with links to the old files too, which then swaps places with the target, so readers see all new files or none.
 
@@ -104,6 +105,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **MySQL** changes would come from its binary log, which the connector does not read yet.
 - **SQLite and DuckDB** keep no change log, so resuming is a declared limit there; use a cursor.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.
+- **Stdin/stdout (`stdio`):** CSV, JSON or Arrow, one stream each way. Stdin is spooled whole to a temporary file by the runner, so discovery, planning, previews and retries read the same bytes; `check` does not read it, and `plan`, `preview` and `run` each consume that invocation's stdin. Stdout is staged whole and copied at commit, so nothing is visible before commit, but the copy itself cannot be atomic on a pipe: a kill, a disk failure or a closed reader part way can leave part of the document visible. Stdout keeps no schema, state or receipt, so merge, deletes, alter, chunks, several targets, bad rows saved beside the data, and cursor or resume into stdout are refused; a cursor from stdin works, because the destination remembers. A redirected file is truncated by a replace at commit; on a pipe the new document follows what came before. The capability fields that ask for the user's streams are additive with serde defaults, so the protocol version does not rise: an older connector does not declare them and receives nothing, and an older runner ignores them, passes nothing, and the connector refuses with a config error rather than misunderstanding.
 
 ## Object stores
 `core/cloud` has S3, Google Cloud Storage, Azure and web addresses, on `object_store`. The connectors for CSV, JSON and Parquet use it through `core/files`. A connector that declares `storage` gets the `storage` section of the pipeline file before its own settings, and its secrets never leave the SDK in a message.
@@ -142,7 +144,7 @@ Before 1.0 nothing promises compatibility: change whatever is wrong, with no shi
 ## State of the work
 | Exists | Next |
 |---|---|
-| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, Parquet, Postgres (with change capture), SQLite and DuckDB, release workflow | First release; cloud storage tested in real clouds |
+| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, Parquet, Postgres (with change capture), SQLite, DuckDB and stdin/stdout, release workflow | First release; cloud storage tested in real clouds |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.1M CSV → SQLite on a 4-core machine; process overhead under 5%.
 

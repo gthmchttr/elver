@@ -1,6 +1,6 @@
 //! `elver run`: progress while it loads, and what came of it.
 
-use crate::connectors::{Connectors, Scrub};
+use crate::connectors::{Connector, Connectors, Scrub};
 use crate::plan::{connecting, retrying};
 use crate::ui::*;
 use crate::{failure_json, failure_text, label, print_json, Outcome, CANCELLED, FAILED};
@@ -151,6 +151,16 @@ pub fn run(
     as_json: bool,
     cancel: &Cancel,
 ) -> Result<Outcome, Vec<Failure>> {
+    // If the destination is stdout, the result belongs on stderr from the start,
+    // including a failure before anything was planned. Asking costs one hello; if
+    // even that fails, the run itself reports it in the usual place.
+    if let Ok(sink) = Connector::start(connectors, "destination", &pipeline.sink.connector, cancel)
+    {
+        if sink.capabilities().stdout {
+            ui.results_to_stderr();
+        }
+        sink.stop();
+    }
     let (began, now) = (Instant::now(), Arc::new(Mutex::new(Now::default())));
     let mut follower = Follower {
         ui: ui.clone(),

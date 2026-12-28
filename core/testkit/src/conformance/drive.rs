@@ -29,7 +29,7 @@ pub struct Conn {
 impl Conn {
     pub fn spawn(ctx: &Ctx) -> Result<Self> {
         let log = OpenOptions::new().create(true).append(true).open(ctx.dir.join("stderr.log"))?;
-        let mut command = ctx.harness.command();
+        let mut command = ctx.harness.command_for(&*ctx.sandbox);
         command.env(MARK, &ctx.mark).stderr(log);
         let client = Client::spawn(command, LIMIT)?;
         // Each process gets its own range of lane names.
@@ -157,7 +157,8 @@ pub fn prepare(sink: &Conn, puts: &[Put], status: &[TargetStatus]) -> Result<()>
             alter,
             dedup_cursor: put.dedup.clone(),
             errors: false,
-            chunks: true,
+            // As the runner does: only a sink that can take chunks is asked to.
+            chunks: sink.client.info.capabilities.require(Feature::Chunks).is_ok(),
         });
     }
     sink.call(Request::Prepare { streams: loads }).map(drop)

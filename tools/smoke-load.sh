@@ -25,6 +25,18 @@ for to in csv json sqlite duckdb parquet; do
     echo "csv to $to: 2 rows"
 done
 
+# Stdout is a destination too, and stdin a source; only data goes to stdout.
+if [ -x "$bin/elver-connector-stdio" ]; then
+    printf 'from: { csv: { path: orders.csv } }\nto: stdio\nstreams: [orders]\n' >stdio.yaml
+    "$@" run stdio.yaml >out.stdio 2>stdio.said
+    grep -q '^id,total$' out.stdio || { cat out.stdio stdio.said >&2; exit 1; }
+    grep -q '^Loaded 1 stream\. 2 rows' stdio.said || { cat stdio.said >&2; exit 1; }
+    printf 'from: { stdio: { stream: orders } }\nto: { csv: { path: from-stdin.csv } }\nstreams: [orders]\n' >stdin.yaml
+    "$@" run stdin.yaml <orders.csv >stdin.said
+    grep -q '^Loaded 1 stream\. 2 rows' stdin.said || { cat stdin.said >&2; exit 1; }
+    echo "csv to stdio and stdin to csv: 2 rows"
+fi
+
 # A condition of a database says which rows leave it, and another one is noticed.
 for from in sqlite duckdb; do
     [ -x "$bin/elver-connector-$from" ] || continue

@@ -131,6 +131,9 @@ fn attempt(
 }
 
 fn sink_killed(ctx: &Ctx) -> CheckResult {
+    if let Some(why) = ctx.harness.ephemeral_sink() {
+        return Ok(Done::NotTested(why));
+    }
     let modes = [
         (Feature::Append, WriteMode::Append, "app"),
         (Feature::Replace, WriteMode::Replace, "rep"),

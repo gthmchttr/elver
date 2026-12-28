@@ -176,6 +176,28 @@ A pipeline finds its place by its name. If you rename the file or change `name`,
 that the target was last loaded under the old name; keep `name: <old name>` to continue where it
 stopped. A pipeline that appends refuses to load until you do.
 
+## `stdio`: stdin and stdout
+The `stdio` connector reads the user's stdin as one stream and writes the user's stdout as one
+stream, as CSV, JSON or Arrow. See its README for the settings, which follow the `csv` and `json`
+connectors.
+
+```yaml
+from: { stdio: { stream: orders } }
+to: { sqlite: { path: app.db } }
+streams: [orders]
+```
+```sh
+cat orders.csv | elver run import.yaml
+elver run export.yaml > orders.csv   # with `to: stdio` in export.yaml
+```
+
+Stdin is read whole and must end; `check` does not read it, and `plan`, `preview` and `run` each
+consume that invocation's stdin. Stdout is staged whole and written at commit, but a pipe cannot
+make that copy atomic, and stdout keeps no state or receipt: several streams, bad rows saved
+beside the data, merge, deletes, alter, chunks, and a cursor or resume into stdout are refused.
+A run whose destination is stdout puts its result, including `--json`, on stderr, so stdout
+holds only data.
+
 ## `storage`: files in object stores and on the web
 The connectors `csv`, `json` and `parquet` read and write these addresses in `path`, and nothing else
 in the pipeline changes:

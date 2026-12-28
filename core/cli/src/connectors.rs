@@ -4,7 +4,7 @@ use crate::ui::{clean, Ui};
 use elver_config::{Names, Pipeline};
 use elver_protocol::storage::Address;
 use elver_protocol::*;
-use elver_runner::{Cancel, Changed, Failure, Patience};
+use elver_runner::{Cancel, Changed, Failure, Patience, Stdio, StdioUse};
 use std::io::{BufRead, BufReader};
 use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt;
@@ -31,6 +31,8 @@ pub struct Connectors {
     path: Vec<PathBuf>,
     /// Where connectors run, so that a relative path in a pipeline file always means the same.
     pub home: PathBuf,
+    /// The user's stdin and stdout, shared with the runner so stdin is spooled once.
+    pub stdio: Stdio,
     pub scrub: Scrub,
     ui: Arc<Ui>,
     logs: Arc<Logs>,
@@ -49,6 +51,7 @@ impl Connectors {
             variable: variable.map(|v| whole(v.into())),
             path: path.map(whole).collect(),
             home: PathBuf::from("."),
+            stdio: Stdio::real(),
             scrub: Scrub::default(),
             ui,
             logs: Arc::default(),
@@ -291,10 +294,22 @@ impl Connector {
         connectors: &Connectors,
         pipeline: &Pipeline,
         role: Role,
+        mode: StdioUse,
         cancel: &Cancel,
     ) -> Result<Self> {
         let side = if role == Role::Source { "source" } else { "destination" };
-        let connector = Self::start(connectors, side, &pipeline.end(role).connector, cancel)?;
+        let name = &pipeline.end(role).connector;
+        let patience = Patience::UntilCancelled(cancel.clone());
+        let inner = elver_runner::Connector::start_role(
+            format!("{side} {name}"),
+            role,
+            mode,
+            &connectors.stdio,
+            cancel,
+            &patience,
+            || connectors.command(name),
+        )?;
+        let connector = Self { inner, patience };
         if let Some(storage) = pipeline.storage_for(connector.capabilities()) {
             connector.call(storage)?;
         }

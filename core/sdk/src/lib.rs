@@ -14,6 +14,7 @@ pub mod rows;
 mod serve;
 pub mod server;
 pub mod sql;
+pub mod stdio;
 pub mod traits;
 
 pub use arrow;

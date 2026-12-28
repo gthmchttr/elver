@@ -45,7 +45,7 @@ killed, its connectors stop by themselves within five seconds.
 | 130 | Cancelled |
 
 ## Output
-Results go to stdout; progress, warnings, failures and what connectors log go to stderr. On a
+Results go to stdout; progress, warnings, failures and what connectors log go to stderr. When a pipeline's destination is stdout itself (the `stdio` connector), a run's result goes to stderr instead, so stdout holds only data; `plan` and `check` write no data, so their results stay on stdout. `check` does not read stdin; `plan`, `preview` and `run` each consume that invocation's stdin, so pipe it again for the next command. On a
 terminal, progress is one line that is redrawn, and results are tables with lines and color.
 Elsewhere everything is plain text. `NO_COLOR` turns color off, and `TERM=dumb` the lines as well.
 
@@ -58,7 +58,7 @@ After an append by cursor, `run` says if rows with the newest value are not load
 `status` shows a run as `running`, `succeeded`, `failed`, `cancelled`, or `interrupted` if it was
 killed.
 
-`--json` writes one document to stdout and no progress. `connectors`, `check`, `plan` and `run` have a `status`
+`--json` writes one document to stdout and no progress, except for a run whose destination is stdout, where it goes to stderr with the rest of the result. `connectors`, `check`, `plan` and `run` have a `status`
 (`succeeded`, `failed` or `cancelled`). A failure has `what`, `class`, `destination_changed` (`no`,
 `yes` or `unknown`), `destination` (how that is known) and `next`. If nothing could be started,
 failures are in `problems`; for a mistake in the file these have `file`, `line` and `column`

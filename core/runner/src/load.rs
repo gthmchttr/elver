@@ -58,6 +58,8 @@ pub(crate) struct Tally {
     pub waiting: Vec<Option<Waiting>>,
     /// Set if a commit's outcome could not be found out.
     unknown: Option<String>,
+    /// That commit went to stdout, which holds no receipt to look up.
+    stdout_unknown: bool,
     /// Set if only some targets of a group were committed.
     partial: bool,
     /// How the last commit with an unknown outcome was resolved.
@@ -285,6 +287,12 @@ impl Run<'_> {
             }
         };
         for (session, chunk, _) in pending.into_iter().filter(|p| p.2 == ours) {
+            if pair_sink(self.pair.as_ref()).capabilities().stdout {
+                // Stdout kept no receipt, so there is nothing to look up and the
+                // record can never be settled by asking. Leave it: it says, rightly,
+                // that nobody knows whether that output was complete.
+                continue;
+            }
             match self.sink(Request::LookupCommit { run_id: session.clone(), chunk }) {
                 Ok(Response::Lookup { receipts }) => {
                     let settled = self.store.settle(&session, chunk, receipts.is_some());
@@ -882,6 +890,17 @@ impl Run<'_> {
         };
         let direct = doubt.is_none();
         if let Some(doubt) = doubt {
+            if sink.capabilities().stdout {
+                // Output may already have been written, in part or in full, and
+                // stdout holds no receipt to look up. Retrying would write it again,
+                // so this is the end of the load, with the outcome unknown.
+                tally.stdout_unknown = true;
+                tally.unknown = Some(
+                    "stdout holds no receipt, so whether the output was written, and                      whether it was complete, cannot be found out"
+                        .into(),
+                );
+                return Err(Error::new(ErrorClass::CommitUnknown, doubt));
+            }
             let landed = match self.look_up(load, &expected, &patience) {
                 Ok(landed) => landed,
                 Err(e) => {
@@ -1265,7 +1284,9 @@ fn failure(unit: &Unit, tally: &Tally, e: Error, cancelled: bool) -> Failure {
     let class = if cancelled { ErrorClass::Cancelled } else { e.class };
     let again = |s: &StreamPlan| s.read == Read::Full && s.write == WriteMode::Append;
     let (changed, next) = if let Some(why) = &tally.unknown {
-        let next = if unit.streams.iter().any(again) {
+        let next = if tally.stdout_unknown {
+            "check the output before running again: running again writes the whole              stream again, and a partial document may already be there"
+        } else if unit.streams.iter().any(again) {
             "check whether the target holds this run's rows before running again, because every \
              run appends the whole table"
         } else {

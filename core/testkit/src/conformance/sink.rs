@@ -112,6 +112,9 @@ fn large(ctx: &Ctx) -> CheckResult {
 }
 
 fn schema_again(ctx: &Ctx) -> CheckResult {
+    if let Some(why) = ctx.harness.ephemeral_sink() {
+        return Ok(Done::NotTested(why));
+    }
     let (table, rows, _) = values::every_type(ctx, Role::Sink, "again");
     let put = [Put::new(&table, base_mode(ctx)?, rows)];
     drive::load(ctx, "one", &put)?;
@@ -192,6 +195,9 @@ fn wrong_count(ctx: &Ctx) -> CheckResult {
 }
 
 fn receipts(ctx: &Ctx) -> CheckResult {
+    if let Some(why) = ctx.harness.ephemeral_sink() {
+        return Ok(Done::NotTested(why));
+    }
     let table = pairs("kept");
     let mode = base_mode(ctx)?;
     let state = json!({

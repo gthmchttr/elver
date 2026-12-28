@@ -1,9 +1,11 @@
-//! What people see. Results go to stdout. Everything about how it is going goes to stderr, where
-//! one line at the bottom of a terminal may be redrawn.
+//! What people see. Results go to stdout, unless the load itself writes there, in
+//! which case they go to stderr with everything about how it is going. One line at
+//! the bottom of a terminal may be redrawn.
 
 use elver_protocol::CursorValue;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -116,15 +118,25 @@ fn visible(text: &str) -> usize {
 pub struct Ui {
     /// The line at the bottom, and whether it is on the screen.
     live: Mutex<Option<String>>,
+    /// The data goes to stdout, so results must not.
+    results_to_stderr: AtomicBool,
 }
 
 impl Ui {
     pub fn new() -> Self {
-        Self { live: Mutex::new(None) }
+        Self { live: Mutex::new(None), results_to_stderr: AtomicBool::new(false) }
     }
     /// Asked for every time, as a terminal can be resized.
     pub fn out(&self) -> Style {
-        Style::of(&std::io::stdout())
+        if self.results_to_stderr.load(Ordering::SeqCst) {
+            self.err()
+        } else {
+            Style::of(&std::io::stdout())
+        }
+    }
+    /// From now on results go to stderr: stdout is the destination of the load.
+    pub fn results_to_stderr(&self) {
+        self.results_to_stderr.store(true, Ordering::SeqCst);
     }
     pub fn err(&self) -> Style {
         Style::of(&std::io::stderr())
@@ -155,14 +167,19 @@ impl Ui {
         *live = line;
     }
 
-    /// Writes a result to stdout. A reader that has seen enough is no error. `false` if the result
-    /// was lost in another way.
+    /// Writes a result to stdout, or to stderr if the load writes to stdout. A reader
+    /// that has seen enough is no error. `false` if the result was lost in another way.
     pub fn print(&self, text: &str) -> bool {
         self.write(text.as_bytes())
     }
 
     /// The same for something that need not be text.
     pub fn write(&self, bytes: &[u8]) -> bool {
+        if self.results_to_stderr.load(Ordering::SeqCst) {
+            let mut out = std::io::stderr().lock();
+            let written = out.write_all(bytes).and_then(|()| out.flush());
+            return !matches!(written, Err(e) if e.kind() != ErrorKind::BrokenPipe);
+        }
         let mut out = std::io::stdout().lock();
         match out.write_all(bytes).and_then(|()| out.flush()) {
             Err(e) if e.kind() != ErrorKind::BrokenPipe => {

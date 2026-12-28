@@ -1,5 +1,6 @@
 //! Connector processes, and waiting for them without ever getting stuck.
 
+use crate::stdio::{Stdio, StdioUse};
 use crate::Runner;
 use elver_config::{Names, Pipeline};
 use elver_protocol::client::{Client, InFlight};
@@ -157,6 +158,17 @@ impl Connector {
     /// Starts a connector without telling it what to be. `cancel` is what can kill it.
     pub fn start(
         name: String,
+        mut command: Command,
+        cancel: &Cancel,
+        patience: &Patience,
+    ) -> Result<Self> {
+        // No user's stream unless start_role passes one on purpose.
+        Stdio::clear(&mut command);
+        Self::start_prepared(name, command, cancel, patience)
+    }
+
+    fn start_prepared(
+        name: String,
         command: Command,
         cancel: &Cancel,
         patience: &Patience,
@@ -177,6 +189,40 @@ impl Connector {
         Ok(connector)
     }
 
+    /// Starts a connector in a role, giving it the user's stdin or stdout if it
+    /// declares that it needs one. What it declares is only known after the hello, and
+    /// a descriptor must be there at spawn, so such a connector is started once to ask
+    /// and again with the descriptor. The first process is told nothing and must not
+    /// touch the user's streams: it never receives them.
+    pub fn start_role(
+        name: String,
+        role: Role,
+        mode: StdioUse,
+        stdio: &Stdio,
+        cancel: &Cancel,
+        patience: &Patience,
+        mut find: impl FnMut() -> Result<Command>,
+    ) -> Result<Self> {
+        let first =
+            Self::start(name.clone(), find().map_err(|e| e.context(&name))?, cancel, patience)?;
+        if !Stdio::needed(first.capabilities(), role) {
+            return Ok(first);
+        }
+        let caps = first.capabilities().clone();
+        first.close();
+        let mut command = find().map_err(|e| e.context(&name))?;
+        let guard =
+            stdio.prepare(&mut command, &caps, role, mode, cancel).map_err(|e| e.context(&name))?;
+        let started = Self::start_prepared(name.clone(), command, cancel, patience);
+        drop(guard);
+        let started = started?;
+        if !Stdio::needed(started.capabilities(), role) {
+            let why = "declared a need for the user's stream, then did not";
+            return Err(started.blame(Error::fatal(why)));
+        }
+        Ok(started)
+    }
+
     /// Starts the one a pipeline has in this role.
     pub(crate) fn of(
         runner: &Runner,
@@ -187,8 +233,16 @@ impl Connector {
         let endpoint = pipeline.end(role);
         let side = if role == Role::Source { "source" } else { "sink" };
         let name = format!("{side} {}", endpoint.connector);
-        let command = (runner.find)(&endpoint.connector).map_err(|e| e.context(&name))?;
-        Self::start(name, command, patience.cancel(), patience)
+        let connector = &endpoint.connector;
+        Self::start_role(
+            name,
+            role,
+            StdioUse::Data,
+            &runner.stdio,
+            patience.cancel(),
+            patience,
+            || (runner.find)(connector),
+        )
     }
 
     pub(crate) fn configured(

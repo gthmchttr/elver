@@ -138,6 +138,40 @@ pub(crate) fn plan(
         }
     }
 
+    if sink.capabilities.stdout {
+        // Stdout is one document with no memory: it cannot hold several streams,
+        // saved bad rows beside the data, or the position a cursor or resume read
+        // would continue from next time.
+        let mut refuse = |stream: Option<String>, what: &str, next: &str| {
+            problems.push(Failure::early(stream.as_deref(), Error::config(what)).next(next));
+        };
+        if streams.len() > 1 {
+            refuse(
+                None,
+                "stdout holds one stream, so several streams cannot be loaded into it",
+                "load one stream, or write to a file or database instead",
+            );
+        }
+        for (stream, _) in &streams {
+            if stream.errors_target().is_some() {
+                refuse(
+                    Some(label(&stream.target)),
+                    "bad rows cannot be saved into stdout beside the data",
+                    "leave out `errors`, or write to a file or database instead",
+                );
+            }
+        }
+        for plan in &planned {
+            if plan.read != Read::Full {
+                refuse(
+                    Some(label(&plan.target)),
+                    "stdout cannot remember where a load stopped, so only a full read can be written to it",
+                    "set `read: full`, or write to a file or database instead",
+                );
+            }
+        }
+    }
+
     // Many systems ignore case, so to them these would be one target.
     let mut targets = HashMap::new();
     for (s, _) in &streams {

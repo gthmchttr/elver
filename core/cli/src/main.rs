@@ -381,6 +381,7 @@ fn runner(
 ) -> Result<Runner, Vec<Failure>> {
     connectors.require(&[&pipeline.source.connector, &pipeline.sink.connector])?;
     let mut runner = Runner::new(state);
+    runner.stdio = connectors.stdio.clone();
     let connectors = connectors.clone();
     runner.find = Box::new(move |name| connectors.command(name));
     Ok(runner)

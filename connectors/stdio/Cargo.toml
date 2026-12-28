@@ -1,0 +1,35 @@
+# An independent project: it is not part of core/'s workspace, and has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "elver-connector-stdio"
+description = "Reads the user's stdin and writes the user's stdout, as CSV, JSON or Arrow"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+# As elver-files, which it uses for exact text values.
+rust-version = "1.95"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+elver-files = { path = "../../core/files" }
+elver-sdk = { path = "../../core/sdk" }
+serde = { version = "1.0.230", features = ["derive"] }
+rustix = { version = "1.1", features = ["fs"] }
+serde_json = "1"
+tempfile = "3.27.0"
+
+# The tests parse a lot, and these are slow at it without. The other dependencies stay quick to build.
+[profile.dev.package.elver-connector-stdio]
+opt-level = 1
+[profile.dev.package.elver-files]
+opt-level = 1
+
+[dev-dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+elver-testkit = { path = "../../core/testkit" }
+serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "3.27.0"

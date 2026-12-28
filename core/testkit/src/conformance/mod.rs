@@ -33,6 +33,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub trait Harness: Sync {
     /// Starts the connector program. The suite takes over stdin, stdout and stderr.
     fn command(&self) -> Command;
+    /// Starts it for one sandbox, for a connector that needs something of the sandbox
+    /// at spawn, such as the user's stdin or stdout on an extra descriptor. The hello
+    /// has no sandbox and uses [`command`](Self::command).
+    fn command_for(&self, sandbox: &dyn Sandbox) -> Command {
+        let mut command = self.command();
+        sandbox.prepare_command(&mut command);
+        command
+    }
+    /// Why this sink keeps nothing between runs, if it does not: stdout, for one,
+    /// holds no schema, state or receipt to read back, and a commit to it can be
+    /// seen part way. Checks that assume a destination that remembers are then
+    /// reported as not tested, with this reason, rather than passed or failed.
+    fn ephemeral_sink(&self) -> Option<String> {
+        None
+    }
     /// A fresh database or directory that nothing else uses. `dir` is new, empty and deleted
     /// afterwards; a server connector can create a database instead and drop it with the sandbox.
     fn sandbox(&self, dir: &Path) -> Result<Box<dyn Sandbox>>;
@@ -83,6 +98,9 @@ pub enum Staged {
 
 /// One isolated database. All access goes around the connector, with the system's own tools.
 pub trait Sandbox: Sync {
+    /// Adds what a connector process for this sandbox needs at spawn, such as the
+    /// user's stdin or stdout on an extra descriptor.
+    fn prepare_command(&self, _command: &mut Command) {}
     /// Settings for the connector as a source, pointing at this sandbox.
     fn source_settings(&self) -> Value;
     fn sink_settings(&self) -> Value;
