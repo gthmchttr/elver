@@ -13,18 +13,30 @@ fn programs() -> &'static Path {
     DIR.get_or_init(|| {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        // Locked, but not offline: in CI the cargo cache covers only this connector, so core
+        // and sqlite dependencies have to be fetched. The target directory is named outright
+        // and the coverage variables are dropped, so a measure run neither sends the binaries
+        // somewhere else nor instruments programs these tests only drive.
         let build = |dir: &Path, args: &[&str]| {
             let status = Command::new(&cargo)
                 .args(args)
+                .arg("--target-dir")
+                .arg(dir.join("target"))
                 .current_dir(dir)
                 .env("CARGO_BUILD_JOBS", "2")
                 .env("CARGO_PROFILE_DEV_DEBUG", "0")
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env_remove("RUSTFLAGS")
+                .env_remove("RUSTDOCFLAGS")
+                .env_remove("LLVM_PROFILE_FILE")
                 .status()
                 .expect("cargo");
             assert!(status.success(), "building in {}", dir.display());
         };
-        build(&root.join("core"), &["build", "--offline", "--quiet", "-p", "elver-cli"]);
-        build(&root.join("connectors/sqlite"), &["build", "--offline", "--quiet"]);
+        build(&root.join("core"), &["build", "--locked", "--quiet", "-p", "elver-cli"]);
+        build(&root.join("connectors/sqlite"), &["build", "--locked", "--quiet"]);
         let dir = root.join(format!("connectors/stdio/target/e2e-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let copy = |from: PathBuf, name: &str| {
