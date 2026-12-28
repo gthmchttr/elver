@@ -806,7 +806,8 @@ impl Changes {
     /// `complete` says that the log was read up to the moment that shows `streams`.
     pub fn new(log: Log, streams: Vec<Stream>, complete: bool, db: Connection) -> Result<Self> {
         let now = streams.iter().map(|s| Tracked::new(&s.relation)).collect::<Result<Vec<_>>>()?;
-        for (was, now) in log.tracked.iter().zip(&now).filter(|(was, now)| was.key != now.key) {
+        if let Some((was, now)) = log.tracked.iter().zip(&now).find(|(was, now)| was.key != now.key)
+        {
             let (name, key) = (was.label(), now.key.join(", "));
             return Err(position_lost(format!("{name} has another key now: {key}")));
         }

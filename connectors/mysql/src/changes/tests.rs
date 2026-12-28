@@ -143,7 +143,7 @@ fn read(
         log.spools[stream].each(0, |record| {
             each(&lanes, record, &mut |row| {
                 let mut values = vec![];
-                for i in 0..now.columns.len() {
+                for (i, column) in now.columns.iter().enumerate() {
                     values.push(match row.value(i, &mut scratch)? {
                         None => "-".to_string(),
                         Some((_, Raw::Bytes(v))) => match std::str::from_utf8(v) {
@@ -152,7 +152,7 @@ fn read(
                         },
                         Some((_, Raw::Float(v))) => format!("{v:e}"),
                         Some((_, Raw::Double(v))) => format!("{v:e}"),
-                        Some(_) => panic!("{} is no text", now.columns[i].name),
+                        Some(_) => panic!("{} is no text", column.name),
                     });
                 }
                 take(&table.name, row.deleted, row.sequence, values);

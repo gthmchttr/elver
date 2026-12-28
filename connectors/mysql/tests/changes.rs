@@ -932,9 +932,9 @@ fn large_and_compressed_transactions() {
                     .unwrap();
             }
         }
-        client.query_drop(format!("SAVEPOINT a")).unwrap();
+        client.query_drop("SAVEPOINT a").unwrap();
         client.query_drop(format!("DELETE FROM t WHERE id = {id}")).unwrap();
-        client.query_drop(format!("ROLLBACK TO a")).unwrap();
+        client.query_drop("ROLLBACK TO a").unwrap();
         client.query_drop("COMMIT").unwrap();
         assert_eq!(copy.read(None).unwrap().len(), 3 + 120);
         copy.check(mode);
@@ -1412,7 +1412,7 @@ fn parts_of_json_documents() {
     }
     let mut copy = Follower::new(&db, "t");
     copy.read(None).unwrap();
-    let mut random = Random(36_243_606_9);
+    let mut random = Random(362_436_069);
     let paths = [
         "$.a[0]",
         "$.a[1]",
