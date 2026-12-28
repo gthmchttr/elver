@@ -186,11 +186,11 @@ impl Run {
             count = 1;
         }
         let name = format!("{}-{}-{chunk}-{}", self.session, self.id, held.shared.next_write());
-        let takes_place = replace && last && !chunks && count == 1 && old.len() == 1;
+        let takes_place = replace && last && !chunks && old.len() == 1;
         let mut files = vec![];
         for i in 0..count {
             let part: Vec<_> = rows.iter().skip(i).step_by(count).collect();
-            let key = match (self.single, takes_place) {
+            let key = match (self.single, takes_place && i == 0) {
                 (true, _) => format!("{}t", self.folder),
                 (_, true) => old[0].clone(),
                 _ => format!("{}t/{name}-{i}", self.folder),
@@ -198,7 +198,8 @@ impl Run {
             // With and without a difference between files of the same rows.
             let salt = self.draw(2);
             let body = serde_json::to_vec(&(&self.pipeline, part, salt)).unwrap();
-            let mut file = held.upload(&key, self.single || takes_place, 0, &cancel);
+            let taking = self.single || (takes_place && i == 0);
+            let mut file = held.upload(&key, taking, 0, &cancel);
             file.write(&body)?;
             files.push(file.finish()?);
             if self.draw(8) == 0 {

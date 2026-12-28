@@ -85,8 +85,10 @@ pub struct Far {
     pub name: String,
     /// What the names of all files begin with.
     pub prefix: String,
-    /// The only file there is, if there is just one new one, which then changes in one step.
-    pub takes_place: Option<String>,
+    /// The only file there was, whose name the first new file keeps, so that replacing it
+    /// changes in one step. Taken once: a load that rolls over into more files names the
+    /// rest afresh.
+    pub takes_place: Mutex<Option<String>>,
     pub max_bytes: u64,
     pub cancel: Cancel,
 }
@@ -278,7 +280,7 @@ impl<F: Format> Tree<F> {
                 (path.clone(), Out::Disk(how.open(root.join(path)).at(root)?))
             }
             Home::Store(far) => {
-                let (path, takes_place) = match &far.takes_place {
+                let (path, takes_place) = match hold(&far.takes_place).take() {
                     Some(old) => (old.into(), true),
                     None => (named(), false),
                 };

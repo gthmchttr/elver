@@ -156,13 +156,63 @@ fn chunks_of_a_replace_appear_with_the_last_one() {
 }
 
 #[test]
-fn only_the_one_file_of_a_replace_can_take_a_place() {
+fn only_one_file_of_a_replace_can_take_a_place() {
     let store = Arc::new(Memory::default());
     let held = lock(&store, "p", "r").unwrap();
     let files = vec![file(&held, "raw/orders", true, "x")];
-    assert!(add(&held, "r", files).unwrap_err().message.contains("only a load of one file"));
+    assert!(add(&held, "r", files).unwrap_err().message.contains("only one file of a replace"));
     held.abort();
     assert_eq!(store.unfinished(), 0);
+}
+
+/// A load that rolls over into several files still keeps the old name for the first of them,
+/// as a folder of workbooks does: a sheet holds only so many rows.
+#[test]
+fn one_of_several_files_can_take_a_place() {
+    let store = Arc::new(Memory::default());
+    let held = lock(&store, "p", "r1").unwrap();
+    add(&held, "r1", vec![file(&held, "raw/orders/1", false, "old")]).unwrap();
+    drop(held);
+
+    let held = lock(&store, "p", "r2").unwrap();
+    let files = vec![
+        file(&held, "raw/orders/1", true, "new first"),
+        file(&held, "raw/orders/2", false, "new second"),
+    ];
+    let commit = Commit {
+        receipt: receipt("r2", 0, true),
+        data: json!(2),
+        files,
+        replaces: Some(vec!["raw/orders/1".into()]),
+    };
+    held.commit(commit).unwrap();
+    let both = [("raw/orders/1", "new first"), ("raw/orders/2", "new second")];
+    assert_eq!(data(&store), both.map(|(k, v)| (k.into(), v.into())));
+}
+
+/// And if another file of such a load is gone, undoing it leaves the old file untouched,
+/// because the one taking its place is finished last.
+#[test]
+fn undoing_a_load_that_takes_a_place_leaves_the_old_file() {
+    let store = Arc::new(Memory::default());
+    let held = lock(&store, "p", "r1").unwrap();
+    add(&held, "r1", vec![file(&held, "raw/orders/1", false, "old")]).unwrap();
+    drop(held);
+
+    let held = lock(&store, "p", "r2").unwrap();
+    let taking = file(&held, "raw/orders/1", true, "new first");
+    let gone = file(&held, "raw/orders/2", false, "new second");
+    held.shared.store.give_up(gone.key(), &gone.upload.id, &Cancel::default()).unwrap();
+    let commit = Commit {
+        receipt: receipt("r2", 0, true),
+        data: json!(2),
+        files: vec![taking, gone],
+        replaces: Some(vec!["raw/orders/1".into()]),
+    };
+    let e = held.commit(commit).unwrap_err();
+    assert_eq!(e.class, ErrorClass::Transient);
+    assert_eq!(data(&store), [("raw/orders/1".into(), "old".into())]);
+    assert_eq!(held.last_commit().unwrap(), Some(receipt("r1", 0, true)));
 }
 
 #[test]

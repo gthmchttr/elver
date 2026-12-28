@@ -5,14 +5,16 @@
 #![allow(dead_code)]
 
 use calamine::{Data, Reader, SheetType, SheetVisible, Xlsx};
-use elver_sdk::protocol::{ColumnType as T, Error, Result};
+use elver_sdk::protocol::{ColumnType as T, Error, Result, Role};
+use elver_testkit::conformance::{Harness, Sandbox};
 use elver_testkit::data::{Cell, Row, TableDef};
-use elver_testkit::files::Format;
+use elver_testkit::files::{FileHarness, Format};
 use elver_testkit::text;
 use rust_xlsxwriter::{ExcelDateTime, Format as CellFormat, Formula, Workbook, Worksheet};
 use std::collections::HashSet;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const DAY: i64 = 86_400_000_000;
 /// Days from 1970-01-01 to 1900-01-01.
@@ -290,4 +292,26 @@ impl Format for Excel {
 /// A date as the library writes it, for tests that want a real Excel date cell.
 pub fn date_cell(year: u16, month: u8, day: u8) -> ExcelDateTime {
     ExcelDateTime::from_ymd(year, month, day).expect("a date")
+}
+
+/// The file harness, and what a cell cannot hold: 32,767 characters at most, so text longer
+/// than that, and binary whose `\x` hex would be longer, are refused rather than cut. Every
+/// conformance run needs this, on disk and in object stores alike.
+pub struct HarnessOf(pub FileHarness<Excel>);
+
+impl Harness for HarnessOf {
+    fn command(&self) -> Command {
+        self.0.command()
+    }
+    fn sandbox(&self, dir: &Path) -> Result<Box<dyn Sandbox>> {
+        self.0.sandbox(dir)
+    }
+    fn cannot_hold(&self, _role: Role, ty: &T, value: &Cell) -> Option<String> {
+        let why = "a cell holds at most 32,767 characters";
+        match (ty, value) {
+            (_, Cell::Text(v)) if v.chars().count() > 32_767 => Some(why.into()),
+            (T::Binary, Cell::Bytes(v)) if 2 + 2 * v.len() > 32_767 => Some(why.into()),
+            _ => None,
+        }
+    }
 }

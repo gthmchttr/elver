@@ -24,8 +24,10 @@
 //! - Conditions are used for the state only, because some stores ignore them when an upload is
 //!   finished or an object is deleted.
 //! - New files need names that were never used. Then whatever a run that lost its lock still does
-//!   to its files harms nobody. The exception is a load of one file that takes the place of another
-//!   one: there the upload itself is the step in which it changes.
+//!   to its files harms nobody. The exception is one file of a replace that takes the place of
+//!   the only file there was: there the upload itself is the step in which it changes, and it is
+//!   finished last, after every other file of the load, so that a load that cannot be completed
+//!   can still be undone without having touched it.
 //! - Stores forget uploads after some days. If that happens before step 5 is done, the commit is
 //!   undone: what is visible of it is deleted and the state goes back.
 
@@ -400,7 +402,7 @@ impl Held {
     }
 
     /// Begins a file, which nobody sees before it is committed. Its name must never have been used,
-    /// unless `takes_place`: then it is the only file of a commit that replaces, and what has this
+    /// unless `takes_place`: then it is one file of a commit that replaces, and what has this
     /// name changes into it in one step. `most` is about how large it may get.
     pub fn upload(&self, key: &str, takes_place: bool, most: u64, cancel: &Cancel) -> Writer {
         Writer::new(self.shared.clone(), key, takes_place, most, cancel)
@@ -716,9 +718,10 @@ impl Shared {
             return Err(Error::fatal("this run is replacing the target, so it cannot add to it"));
         }
         let whole = replaces.is_none() || receipt.last;
-        let one = replaces.is_some() && whole && earlier.unwrap_or(0) + files.len() == 1;
-        if files.iter().any(|f| f.takes_place) && !one {
-            return Err(Error::fatal("only a load of one file can take the place of another"));
+        let taking = files.iter().filter(|f| f.takes_place).count();
+        if taking > 1 || (taking == 1 && !(replaces.is_some() && whole)) {
+            let why = "only one file of a replace can take the place of another";
+            return Err(Error::fatal(why));
         }
         let cancel = Cancel::default();
         #[cfg(test)]
@@ -808,23 +811,31 @@ impl Shared {
             todo
         };
         // All of them, even if one is gone: an upload that is finished or gone cannot be finished
-        // by a request that arrives late, so what is deleted then stays away.
-        let done = each(&todo.files, at_once, |f| {
+        // by a request that arrives late, so what is deleted then stays away. The one that takes
+        // the place of another is finished last: if any other is gone, the load is undone with
+        // the file it would have replaced still untouched.
+        let (taking, rest): (Vec<_>, Vec<_>) =
+            todo.files.clone().into_iter().partition(|f| f.takes_place);
+        let finish = |files: &[Ready]| {
+            each(files, at_once, |f| {
+                #[cfg(test)]
+                if self.options.broken == Some(Broken::HastyUndo) && !self.finish(f, cancel)? {
+                    return Err(Problem::Missing);
+                }
+                self.finish(f, cancel)
+            })
+        };
+        for files in [&rest, &taking] {
+            let done = finish(files);
             #[cfg(test)]
-            if self.options.broken == Some(Broken::HastyUndo) && !self.finish(f, cancel)? {
-                return Err(Problem::Missing);
+            if matches!(done, Err(Problem::Missing)) {
+                self.undo(todo, cancel)?;
+                return Ok(Published::Undone);
             }
-            self.finish(f, cancel)
-        });
-        #[cfg(test)]
-        if matches!(done, Err(Problem::Missing)) {
-            self.undo(todo, cancel)?;
-            return Ok(Published::Undone);
-        }
-        let done = done.map_err(failed)?;
-        if done.contains(&false) {
-            self.undo(todo, cancel)?;
-            return Ok(Published::Undone);
+            if done.map_err(failed)?.contains(&false) {
+                self.undo(todo, cancel)?;
+                return Ok(Published::Undone);
+            }
         }
         each(&todo.delete, at_once, |key| self.store.delete(key, cancel)).map_err(failed)?;
         match self.write(cancel, &|s| s.publishing = None) {
@@ -856,7 +867,7 @@ impl Shared {
     fn undo(&self, todo: Publishing, cancel: &Cancel) -> Result<()> {
         // If someone else has the target, they do this, and may be done.
         self.write(cancel, &|_| {}).map_err(|e| self.error(e))?;
-        // A file that takes the place of another was the only one, and never got there.
+        // A file that takes the place of another is finished last, so it never got there.
         let new: Vec<_> = todo.files.iter().filter(|f| !f.takes_place).collect();
         let deleted = each(&new, self.options.at_once, |f| self.store.delete(f.key(), cancel));
         deleted.map_err(|e| e.unexpected(&self.address))?;

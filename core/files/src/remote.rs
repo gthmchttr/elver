@@ -217,7 +217,13 @@ impl<F: Format> Remote<F> {
             self.number.fetch_max(numbers.max().unwrap_or(0), SeqCst);
             let ending = self.names.numbered(0);
             let ending = &ending[ending.find('.').unwrap_or(0)..];
-            if let ([old], false, false) = (&old[..], load.chunks, self.config.divided()) {
+            // One file for one other keeps the old name, even if the load may roll over into
+            // more files (Excel always may: a sheet holds so many rows). The first new file
+            // takes the place, the rest get new names. Partitioned folders are left out, as
+            // their names say a value the new rows may not have.
+            if let ([old], false, true) =
+                (&old[..], load.chunks, self.config.partition_by.is_empty())
+            {
                 let name = old.strip_prefix(&self.prefix()).filter(|n| n.ends_with(ending));
                 takes_place = name.map(String::from);
             }
@@ -225,8 +231,9 @@ impl<F: Format> Remote<F> {
         let mut part = load.part(&self.config, true, false);
         let most = if self.config.divided() { LARGE_OF_MANY } else { LARGE };
         let max_bytes = match self.config.max_bytes {
-            // Just one, so it cannot be followed by another.
-            u64::MAX if takes_place.is_some() => u64::MAX,
+            // Just one, so it cannot be followed by another. A load that rolls over by rows
+            // still rolls over by size as well.
+            u64::MAX if takes_place.is_some() && !self.config.divided() => u64::MAX,
             u64::MAX => most,
             max => max,
         };
@@ -238,7 +245,7 @@ impl<F: Format> Remote<F> {
                 held: self.held.clone(),
                 name: self.target.address.to_string(),
                 prefix: self.prefix(),
-                takes_place,
+                takes_place: Mutex::new(takes_place),
                 max_bytes: if max_bytes == u64::MAX { LARGE } else { max_bytes },
                 cancel: self.cancel.clone(),
             }),
