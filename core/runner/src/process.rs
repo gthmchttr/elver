@@ -199,6 +199,7 @@ impl Connector {
         role: Role,
         mode: StdioUse,
         stdio: &Stdio,
+        settings: Option<&serde_json::Value>,
         cancel: &Cancel,
         patience: &Patience,
         mut find: impl FnMut() -> Result<Command>,
@@ -211,8 +212,9 @@ impl Connector {
         let caps = first.capabilities().clone();
         first.close();
         let mut command = find().map_err(|e| e.context(&name))?;
-        let guard =
-            stdio.prepare(&mut command, &caps, role, mode, cancel).map_err(|e| e.context(&name))?;
+        let guard = stdio
+            .prepare(&mut command, &caps, role, mode, settings, cancel)
+            .map_err(|e| e.context(&name))?;
         let started = Self::start_prepared(name.clone(), command, cancel, patience);
         drop(guard);
         let started = started?;
@@ -239,6 +241,7 @@ impl Connector {
             role,
             StdioUse::Data,
             &runner.stdio,
+            Some(&endpoint.settings),
             patience.cancel(),
             patience,
             || (runner.find)(connector),

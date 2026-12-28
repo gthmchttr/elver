@@ -178,8 +178,9 @@ stopped. A pipeline that appends refuses to load until you do.
 
 ## `stdio`: stdin and stdout
 The `stdio` connector reads the user's stdin as one stream and writes the user's stdout as one
-stream, as CSV, JSON or Arrow. See its README for the settings, which follow the `csv` and `json`
-connectors.
+stream, as CSV, JSON or Arrow. With `path`, it reads or writes a named pipe (FIFO) instead, for a
+producer or consumer that is already running; the pipe is created if it does not exist and left in
+place afterwards. See its README for the settings, which follow the `csv` and `json` connectors.
 
 ```yaml
 from: { stdio: { stream: orders } }
@@ -196,7 +197,9 @@ consume that invocation's stdin. Stdout is staged whole and written at commit, b
 make that copy atomic, and stdout keeps no state or receipt: several streams, bad rows saved
 beside the data, merge, deletes, alter, chunks, and a cursor or resume into stdout are refused.
 A run whose destination is stdout puts its result, including `--json`, on stderr, so stdout
-holds only data.
+holds only data. A named pipe is the same in every other way: one writer or reader session per
+`plan`, `preview` or `run`, none for `check`, and no truncation, so `replace` writes the same
+document as `append`.
 
 ## `storage`: files in object stores and on the web
 The connectors `csv`, `json` and `parquet` read and write these addresses in `path`, and nothing else

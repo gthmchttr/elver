@@ -2,7 +2,9 @@
 
 Reads the user's stdin and writes the user's stdout, as CSV, JSON or Arrow.
 One connector for both, because a connector is both source and sink for its
-system; `stdin` or `stdout` alone would name only half of it.
+system; `stdin` or `stdout` alone would name only half of it. With `path`, it
+reads or writes a named pipe (FIFO) instead, for a producer or consumer that
+is already running.
 
 ```yaml
 # import.yaml
@@ -35,10 +37,51 @@ streams: [orders]
 cat orders.json | elver run convert.yaml > orders.csv
 ```
 
+## A named pipe instead: `path`
+
+```yaml
+from: { stdio: { path: /tmp/orders.pipe, stream: orders } }
+to: { sqlite: { path: app.db } }
+streams: [orders]
+```
+```sh
+mkfifo /tmp/orders.pipe        # if the producer starts first
+producer > /tmp/orders.pipe &
+elver run import.yaml
+```
+
+`path` on the source reads that pipe instead of stdin; `path` on the sink
+writes it instead of stdout. Everything else — formats, settings, one stream,
+the limits below — is the same, and stdin/stdout are then not touched at all:
+a run's result stays on stdout when the destination is a pipe.
+
+- If the path does not exist, Elver creates the pipe (owner-only, subject to
+  the umask) and leaves it in place afterwards, as `mkfifo` would, so a
+  long-running peer can open it again for the next run. If something else is
+  already there — a regular file, say, as `producer > path` creates when the
+  pipe does not exist yet — the run is refused; files are the file
+  connectors' work, so `mkfifo` first if the peer starts first. `elver check` only looks at the path: it creates
+  nothing and opens nothing.
+- Opening a pipe waits for a peer. As a source, Elver waits for a writer,
+  reads one writer session whole to its close, and parses it exactly as
+  stdin. As a sink, it waits for a reader when the target is locked, stages
+  as it does for stdout, writes the whole document at commit, and closes the
+  pipe so the reader sees the end of the document. Waiting can be cancelled;
+  a peer that never comes does not hang the run for good.
+- `plan`, `preview` and `run` each consume one writer session, so the
+  producer must write again for the next command. `check` consumes none.
+- A pipe cannot be truncated or taken back, so `replace` and `append` write
+  the same document; the mode is a label the consumer cannot see. A reader
+  that closes part way is a broken pipe and a commit-unknown failure, as on
+  stdout, and is never retried automatically. If a load is aborted after the
+  pipe was opened, the reader sees it close with nothing written.
+- Named pipes are a Unix idea; where the platform has none, `path` is
+  refused and stdin/stdout still work.
+
 ## One stream each way
 
-Stdin holds one stream, named by `stream` (`stdin` if not set), and stdout
-holds one stream, whatever the target is called. Several streams, committing
+Stdin or a pipe holds one stream, named by `stream` (`stdin` if not set), and
+stdout or a pipe holds one stream, whatever the target is called. Several streams, committing
 several targets together, and saving bad rows into stdout beside the data are
 refused; save bad rows to a file or database instead, and they cannot be read
 back from stdout either.
@@ -49,6 +92,7 @@ Source, for stdin:
 
 | Setting | Default | |
 |---|---|---|
+| `path` | | a named pipe to read instead of stdin; created if it does not exist |
 | `stream` | `stdin` | the name of the one stream stdin holds |
 | `format` | `csv` | `csv`, `json` or `arrow` |
 | `delimiter` | `,` | between CSV fields; one character, `\t` is a tab |
@@ -69,6 +113,7 @@ Sink, for stdout:
 
 | Setting | Default | |
 |---|---|---|
+| `path` | | a named pipe to write instead of stdout; created if it does not exist |
 | `format` | `csv` | `csv`, `json` or `arrow` |
 | `json_format` | `lines` | for JSON: an object on each line, or one `array` of objects |
 | `delimiter` | `,` | between CSV fields |

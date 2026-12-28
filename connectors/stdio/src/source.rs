@@ -2,6 +2,7 @@
 //! the spooled input. There is no resume: a pipe has no position to continue from.
 
 use crate::config::Read;
+use crate::fifo;
 use crate::input::{self, Input, Row, Value};
 use elver_files::value::{date, exact_float, integer, timestamp, Number, Reader};
 use elver_sdk::protocol::*;
@@ -10,43 +11,77 @@ use elver_sdk::stdio::{Mode, UserStream};
 use elver_sdk::{ByStream, Cancel, Error, LaneWriter, Raw, Reject, Result, Snapshot, Source};
 use std::cmp::Ordering;
 use std::io::Read as _;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub struct Stdin {
     configs: ByStream<Read>,
     stream: String,
-    user: UserStream,
+    /// The user's stdin, unless `path` names a named pipe instead.
+    user: Option<UserStream>,
+    path: Option<PathBuf>,
     parsed: Mutex<Option<Arc<Input>>>,
 }
 
 impl Stdin {
     pub fn new(configs: ByStream<Read>, stream: String) -> Result<Self> {
-        let user = elver_sdk::stdio::stdin()?;
-        Ok(Self { configs, stream, user, parsed: Mutex::default() })
+        let path = configs
+            .of(&StreamId { namespace: None, name: stream.clone() })?
+            .path
+            .clone()
+            .map(PathBuf::from);
+        let user = match &path {
+            Some(_) => None,
+            None => Some(elver_sdk::stdio::stdin()?),
+        };
+        Ok(Self { configs, stream, user, path, parsed: Mutex::default() })
+    }
+
+    /// What the input is called in messages.
+    fn label(&self) -> String {
+        match &self.path {
+            Some(path) => path.display().to_string(),
+            None => "stdin".into(),
+        }
     }
 
     fn config(&self) -> Result<&Read> {
         self.configs.of(&StreamId { namespace: None, name: self.stream.clone() })
     }
 
-    fn input(&self) -> Result<Arc<Input>> {
+    fn input(&self, cancel: &Cancel) -> Result<Arc<Input>> {
         let mut parsed = self.parsed.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(input) = &*parsed {
             return Ok(input.clone());
         }
-        self.user.data("stdin")?;
-        if self.user.is_terminal() {
-            return Err(Error::config(
-                "stdin is a terminal, so there is no data to load. Pipe or redirect it, \
-                 as in `cat orders.csv | elver run import.yaml`",
-            ));
-        }
-        let mut file = self.user.file.try_clone()?;
-        use std::io::{Seek, SeekFrom};
-        file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| Error::fatal(format!("cannot read stdin: {e}")))?;
+        let bytes = match (&self.path, &self.user) {
+            (Some(path), _) => {
+                if elver_sdk::stdio::mode() == Mode::Check {
+                    return Err(Error::config(
+                        "the named pipe is only being checked, so it cannot be used yet; \
+                         run the pipeline to use it",
+                    ));
+                }
+                fifo::read_all(path, cancel)?
+            }
+            (None, Some(user)) => {
+                user.data("stdin")?;
+                if user.is_terminal() {
+                    return Err(Error::config(
+                        "stdin is a terminal, so there is no data to load. Pipe or redirect it, \
+                         as in `cat orders.csv | elver run import.yaml`",
+                    ));
+                }
+                let mut file = user.file.try_clone()?;
+                use std::io::{Seek, SeekFrom};
+                file.seek(SeekFrom::Start(0))?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .map_err(|e| Error::fatal(format!("cannot read stdin: {e}")))?;
+                bytes
+            }
+            (None, None) => unreachable!("path or stdin"),
+        };
         let input = Arc::new(input::parse(self.config()?, &bytes)?);
         *parsed = Some(input.clone());
         Ok(input)
@@ -54,8 +89,18 @@ impl Stdin {
 }
 
 impl Source for Stdin {
-    fn check(&self, _cancel: &Cancel) -> Result<()> {
-        if self.user.is_terminal() {
+    fn check(&self, cancel: &Cancel) -> Result<()> {
+        if let Some(path) = &self.path {
+            // Looking is all check does: opening would wait for a writer and
+            // then consume its session.
+            fifo::check(path)?;
+            if elver_sdk::stdio::mode() == Mode::Data {
+                self.input(cancel)?;
+            }
+            return Ok(());
+        }
+        let user = self.user.as_ref().expect("stdin without path");
+        if user.is_terminal() {
             return Err(Error::config(
                 "stdin is a terminal, so there is no data to load. Pipe or redirect it, \
                  as in `cat orders.csv | elver run import.yaml`",
@@ -63,14 +108,14 @@ impl Source for Stdin {
         }
         // In data mode the input is parsed now, so a format error is found before
         // anything is planned. In check mode stdin is not touched at all.
-        if self.user.mode == Mode::Data {
-            self.input()?;
+        if user.mode == Mode::Data {
+            self.input(cancel)?;
         }
         Ok(())
     }
 
-    fn discover(&self, _cancel: &Cancel) -> Result<Vec<StreamInfo>> {
-        let input = self.input()?;
+    fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
+        let input = self.input(cancel)?;
         Ok(vec![StreamInfo {
             id: StreamId { namespace: None, name: self.stream.clone() },
             schema: input.schema.clone(),
@@ -81,24 +126,26 @@ impl Source for Stdin {
         }])
     }
 
-    fn open(&self, spec: &OpenSpec, _cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
+    fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
         if let ReadMode::Resume { .. } = spec.mode {
             return Err(Error::config(
-                "cannot continue from a saved position: stdin is read whole each time. \
-                 Pipe the new rows and read them in full, or use a cursor column",
+                "cannot continue from a saved position: stdin and a named pipe are read whole \
+                 each time. Pipe the new rows and read them in full, or use a cursor column",
             ));
         }
         if spec.streams.len() != 1 {
-            return Err(Error::config("stdin holds one stream, so one stream can be read"));
+            return Err(Error::config(
+                "stdin and a named pipe hold one stream, so one stream can be read",
+            ));
         }
         let wanted = &spec.streams[0].stream;
         if wanted.name != self.stream || wanted.namespace.is_some() {
             return Err(Error::config(format!(
-                "stdin holds the stream {:?}, not {:?}",
+                "the input holds the stream {:?}, not {:?}",
                 self.stream, wanted.name
             )));
         }
-        let input = self.input()?;
+        let input = self.input(cancel)?;
         let bounds = match &spec.streams[0].cursor {
             Some(column) => Some(bounds(&input, column)?),
             None => None,
@@ -107,6 +154,7 @@ impl Source for Stdin {
             input,
             bounds,
             format: self.config()?.format,
+            label: self.label(),
             window: Mutex::default(),
         }))
     }
@@ -116,6 +164,7 @@ struct View {
     input: Arc<Input>,
     bounds: Option<CursorBounds>,
     format: crate::config::Format,
+    label: String,
     window: Mutex<Option<Window>>,
 }
 
@@ -214,7 +263,7 @@ impl View {
         raw: &'a [u8],
         column: Option<String>,
     ) -> Reject<'a> {
-        let mut reject = Reject::new(reason).of("stdin").at("line", line);
+        let mut reject = Reject::new(reason).of(&self.label).at("line", line);
         if let Some(column) = column {
             reject = reject.column(column);
         }

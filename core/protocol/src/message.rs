@@ -274,6 +274,15 @@ pub struct Capabilities {
     /// sink, because output that may already have been written cannot be taken back.
     #[serde(default)]
     pub stdout: bool,
+    /// A setting that, when given, replaces the user's stdin or stdout with
+    /// something of the connector's own choosing, such as a named pipe at a path.
+    /// When the endpoint's settings hold it, the runner passes no descriptor and
+    /// does not spool stdin, and a sink's results stay on stdout; the connector is
+    /// still told the mode (`STDIO_MODE_ENV`), so `check` need not touch the
+    /// replacement either. The no-receipt rules for a stdout sink still apply:
+    /// the replacement keeps no more state than stdout does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_stream_setting: Option<String>,
     pub limits: Vec<Limit>,
 }
 
@@ -281,6 +290,13 @@ impl Capabilities {
     pub fn limit(mut self, feature: Feature, reason: &str) -> Self {
         self.limits.push(Limit { feature, reason: reason.into() });
         self
+    }
+
+    /// Whether these endpoint settings replace the user's stream, as
+    /// [`user_stream_setting`](Self::user_stream_setting) describes.
+    pub fn replaces_user_stream(&self, settings: &Value) -> bool {
+        let Some(name) = &self.user_stream_setting else { return false };
+        settings.get(name).is_some_and(|v| !v.is_null())
     }
 
     pub fn require(&self, feature: Feature) -> Result<()> {

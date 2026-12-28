@@ -540,3 +540,71 @@ fn still_more_edges() {
     let said = place.elver(&["run", "m.yaml"], b"id,name\n1,apple\n");
     assert_ne!(said.code, Some(0));
 }
+
+#[test]
+fn a_named_pipe_instead_of_stdin_and_stdout() {
+    let place = Place::new();
+    let dir = place.0.path();
+    let input = dir.join("in.pipe");
+    let output = dir.join("out.pipe");
+    place.write(
+        "import.yaml",
+        &format!(
+            "from: {{ stdio: {{ path: {}, stream: orders }} }}\n\
+             to: {{ sqlite: {{ path: app.db }} }}\nstreams: [orders]\n",
+            input.display()
+        ),
+    );
+    place.write(
+        "export.yaml",
+        &format!(
+            "from: {{ sqlite: {{ path: app.db }} }}\n\
+             to: {{ stdio: {{ path: {} }} }}\nstreams: [orders]\n",
+            output.display()
+        ),
+    );
+
+    // Check neither creates nor opens the pipe, and does not wait for a writer.
+    let said = place.elver(&["check", "import.yaml"], b"").ok();
+    assert!(said.text().contains("ok"), "{}", said.text());
+    assert!(!input.exists());
+
+    // Import: stdin is empty and irrelevant; the writer peer feeds the pipe.
+    let writing = {
+        let input = input.clone();
+        std::thread::spawn(move || {
+            for _ in 0..500 {
+                if input.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut file = std::fs::OpenOptions::new().write(true).open(&input).unwrap();
+            file.write_all(b"id,name\n1,apple\n2,pear\n").unwrap();
+        })
+    };
+    let said = place.elver(&["run", "import.yaml"], b"").ok();
+    writing.join().unwrap();
+    assert!(said.text().contains("Loaded 1 stream"), "{}", said.text());
+    assert!(input.exists(), "the pipe is left in place");
+
+    // Export: the reader peer gets the document and its end; the result is on
+    // stdout, because stdout is not the destination.
+    let reading = {
+        let output = output.clone();
+        std::thread::spawn(move || {
+            for _ in 0..500 {
+                if output.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut bytes = vec![];
+            std::fs::File::open(&output).unwrap().read_to_end(&mut bytes).unwrap();
+            bytes
+        })
+    };
+    let said = place.elver(&["run", "export.yaml"], b"").ok();
+    assert_eq!(reading.join().unwrap(), b"id,name\n1,apple\n2,pear\n");
+    assert!(said.text().contains("Loaded 1 stream"), "{}", said.text());
+}

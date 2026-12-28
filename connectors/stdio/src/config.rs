@@ -39,6 +39,8 @@ pub fn source_settings() -> Vec<Setting> {
     let on = |name, kind, help| Setting::optional(name, kind, help);
     let formats = ["csv", "json", "arrow"].map(String::from).to_vec();
     vec![
+        on("path", Text, "a named pipe to read instead of stdin; created if it does not exist")
+            .shared(),
         on("stream", Text, "the name of the one stream stdin holds").default("stdin").shared(),
         on("format", Choice { options: formats }, "what stdin holds").default("csv"),
         on("delimiter", Text, "between CSV fields; a comma unless set"),
@@ -67,6 +69,8 @@ pub fn sink_settings() -> Vec<Setting> {
     let on = |name, kind, help| Setting::optional(name, kind, help);
     let formats = ["csv", "json", "arrow"].map(String::from).to_vec();
     vec![
+        on("path", Text, "a named pipe to write instead of stdout; created if it does not exist")
+            .shared(),
         on("format", Choice { options: formats }, "what stdout holds").default("csv"),
         on(
             "json_format",
@@ -79,6 +83,15 @@ pub fn sink_settings() -> Vec<Setting> {
         on("header", Bool, "write the column names first").default(true),
         on("null", Text, "what to write for null in CSV; by default nothing").default(""),
     ]
+}
+
+fn path(raw: Option<String>) -> Result<Option<String>> {
+    match raw {
+        Some(p) if p.trim().is_empty() => {
+            Err(Error::config("path must name a named pipe, such as /tmp/orders.pipe"))
+        }
+        other => Ok(other),
+    }
 }
 
 /// One character, or the usual names of those that are hard to type.
@@ -142,6 +155,7 @@ fn key(value: Option<&Value>, stream: &str) -> Result<Vec<String>> {
 
 #[derive(Deserialize)]
 struct RawSource {
+    path: Option<String>,
     stream: String,
     format: Format,
     delimiter: Option<String>,
@@ -169,6 +183,7 @@ enum Short {
 /// How stdin is read, checked and in the form it is used in.
 #[derive(Debug, Clone)]
 pub struct Read {
+    pub path: Option<String>,
     pub format: Format,
     pub delimiter: u8,
     pub quote: Option<u8>,
@@ -213,6 +228,7 @@ impl Read {
             return Err(Error::config("records must be keys with dots between them: data.items"));
         }
         Ok(Self {
+            path: path(raw.path)?,
             types: types(raw.types.as_ref(), &raw.stream)?,
             key: key(raw.key.as_ref(), &raw.stream)?,
             format: raw.format,
@@ -233,6 +249,7 @@ impl Read {
 
 #[derive(Deserialize)]
 struct RawSink {
+    path: Option<String>,
     format: Format,
     json_format: JsonShape,
     delimiter: Option<String>,
@@ -244,6 +261,7 @@ struct RawSink {
 /// How stdout is written.
 #[derive(Debug, Clone)]
 pub struct Write {
+    pub path: Option<String>,
     pub format: Format,
     pub json_shape: JsonShape,
     pub delimiter: u8,
@@ -266,6 +284,7 @@ impl Write {
             return Err(Error::config(why));
         }
         Ok(Self {
+            path: path(raw.path)?,
             format: raw.format,
             json_shape: raw.json_format,
             delimiter,

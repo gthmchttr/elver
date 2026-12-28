@@ -305,6 +305,7 @@ impl Connector {
             role,
             mode,
             &connectors.stdio,
+            Some(&pipeline.end(role).settings),
             cancel,
             &patience,
             || connectors.command(name),

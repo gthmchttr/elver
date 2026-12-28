@@ -156,7 +156,9 @@ pub fn run(
     // even that fails, the run itself reports it in the usual place.
     if let Ok(sink) = Connector::start(connectors, "destination", &pipeline.sink.connector, cancel)
     {
-        if sink.capabilities().stdout {
+        if sink.capabilities().stdout
+            && !sink.capabilities().replaces_user_stream(&pipeline.sink.settings)
+        {
             ui.results_to_stderr();
         }
         sink.stop();

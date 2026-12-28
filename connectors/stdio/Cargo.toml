@@ -18,7 +18,7 @@ unsafe_code = "forbid"
 elver-files = { path = "../../core/files" }
 elver-sdk = { path = "../../core/sdk" }
 serde = { version = "1.0.230", features = ["derive"] }
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs", "event"] }
 serde_json = "1"
 tempfile = "3.27.0"
 

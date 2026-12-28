@@ -3,6 +3,7 @@
 //! connector's own stdin and stdout carry the protocol.
 
 mod config;
+mod fifo;
 mod input;
 mod sink;
 mod source;
@@ -34,33 +35,34 @@ impl Connector for Stdio {
             flat: true,
             stdin: true,
             stdout: true,
+            user_stream_setting: Some("path".into()),
             ..Capabilities::default()
         }
         .limit(
             Feature::Resume,
-            "stdin is read whole each time and has no position to continue from; \
-             pipe the new rows and read them in full, or use a cursor column",
+            "stdin and a named pipe are read whole each time and have no position to \
+             continue from; pipe the new rows and read them in full, or use a cursor column",
         )
-        .limit(Feature::ReadTogether, "stdin holds one stream")
+        .limit(Feature::ReadTogether, "stdin and a named pipe hold one stream")
         .limit(
             Feature::Merge,
-            "stdout holds no rows, so a row already written cannot be found and changed",
+            "stdout and a named pipe hold no rows, so a row already written cannot be found and changed",
         )
         .limit(
             Feature::Deletes,
-            "stdout holds no rows, so a row already written cannot be found and removed",
+            "stdout and a named pipe hold no rows, so a row already written cannot be found and removed",
         )
         .limit(
             Feature::Alter,
-            "stdout has no existing table to alter; the written document simply has \
-             the new columns",
+            "stdout and a named pipe have no existing table to alter; the written document \
+             simply has the new columns",
         )
         .limit(
             Feature::Chunks,
-            "stdout cannot take a load in chunks: an earlier chunk would be visible \
-             before a later one failed, and there is nowhere to remember where it stopped",
+            "stdout and a named pipe cannot take a load in chunks: an earlier chunk would \
+             be visible before a later one failed, and there is nowhere to remember where it stopped",
         )
-        .limit(Feature::CommitTogether, "stdout holds one stream")
+        .limit(Feature::CommitTogether, "stdout and a named pipe hold one stream")
     }
     fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
         let all = config.all()?.clone();
@@ -74,14 +76,14 @@ impl Connector for Stdio {
     }
     fn errors(&self, _config: &Config) -> Result<Box<dyn Sink>> {
         Err(Error::config(
-            "bad rows cannot be saved to stdout beside the data; save them to a file \
-             or database instead",
+            "bad rows cannot be saved to stdout or a named pipe beside the data; save \
+             them to a file or database instead",
         ))
     }
     fn saved(&self, _config: &Config) -> Result<Box<dyn Source>> {
         Err(Error::config(
-            "saved bad rows cannot be read back from stdout; save them to a file or \
-             database instead",
+            "saved bad rows cannot be read back from stdout or a named pipe; save them \
+             to a file or database instead",
         ))
     }
 }

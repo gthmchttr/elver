@@ -105,6 +105,7 @@ impl Stdio {
         caps: &Capabilities,
         role: Role,
         mode: StdioUse,
+        settings: Option<&serde_json::Value>,
         cancel: &Cancel,
     ) -> Result<Option<File>> {
         Self::clear(command);
@@ -112,6 +113,12 @@ impl Stdio {
             return Ok(None);
         }
         command.env(STDIO_MODE_ENV, if mode == StdioUse::Check { "check" } else { "data" });
+        if settings.is_some_and(|s| caps.replaces_user_stream(s)) {
+            // The settings name a replacement, such as a named pipe: no descriptor,
+            // and stdin is not spooled or even looked at. The mode above still tells
+            // the connector whether it may use the replacement.
+            return Ok(None);
+        }
         let (file, name, offset_name) = match role {
             Role::Source => {
                 let file = match mode {

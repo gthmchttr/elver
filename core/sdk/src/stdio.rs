@@ -48,7 +48,10 @@ impl UserStream {
     }
 }
 
-fn mode() -> Mode {
+/// The mode the runner started this process in. Also set when the settings
+/// replace the user's stream (see `Capabilities::user_stream_setting`), where no
+/// descriptor is passed but `check` must still not touch the replacement.
+pub fn mode() -> Mode {
     match std::env::var(STDIO_MODE_ENV).as_deref() {
         Ok("check") => Mode::Check,
         _ => Mode::Data,

@@ -3,24 +3,32 @@
 //! merged, deleted or resumed into; the limits in main.rs say so.
 
 use crate::config::{Format, Write};
+use crate::fifo;
 use crate::write::{arrow_stream, Formatter};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::*;
-use elver_sdk::stdio::UserStream;
+use elver_sdk::stdio::{Mode, UserStream};
 use elver_sdk::{ByStream, Cancel, Error, Result, Sink, StageWriter, Target};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Seek, SeekFrom, Write as _};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub struct Stdout {
     configs: ByStream<Write>,
-    user: Arc<UserStream>,
+    /// The user's stdout, unless `path` names a named pipe instead.
+    user: Option<Arc<UserStream>>,
+    path: Option<PathBuf>,
     state: Arc<Mutex<State>>,
 }
 
 #[derive(Default)]
 struct State {
     locked: Option<String>,
+    /// The named pipe, opened at lock so waiting for a reader can be cancelled,
+    /// and closed at commit so the reader sees the end of the document.
+    pipe: Option<File>,
     /// Receipts this process committed, so lookup can answer within one run. A fresh
     /// process has none: stdout kept nothing.
     receipts: BTreeMap<(String, String, String, u32), CommitReceipt>,
@@ -30,11 +38,25 @@ struct State {
 
 impl Stdout {
     pub fn new(configs: ByStream<Write>) -> Result<Self> {
-        let user = Arc::new(elver_sdk::stdio::stdout()?);
-        Ok(Self { configs, user, state: Arc::default() })
+        // `path` is shared, so every stream's config names the same pipe.
+        let path =
+            configs.iter().next().and_then(|(_, config)| config.path.clone()).map(PathBuf::from);
+        let user = match &path {
+            Some(_) => None,
+            None => Some(Arc::new(elver_sdk::stdio::stdout()?)),
+        };
+        Ok(Self { configs, user, path, state: Arc::default() })
+    }
+    fn label(&self) -> String {
+        match &self.path {
+            Some(path) => path.display().to_string(),
+            None => "stdout".into(),
+        }
     }
     fn terminal_arrow(&self, config: &Write) -> Result<()> {
-        if config.format == Format::Arrow && self.user.is_terminal() {
+        if config.format == Format::Arrow
+            && self.user.as_ref().is_some_and(|user| user.is_terminal())
+        {
             return Err(Error::config(
                 "format: arrow writes binary, and stdout is a terminal. Redirect or \
                  pipe stdout, as in `elver run export.yaml > orders.arrow`",
@@ -46,8 +68,12 @@ impl Stdout {
 
 impl Sink for Stdout {
     fn check(&self, _cancel: &Cancel) -> Result<()> {
-        // Nothing is written here, in either mode. The format is the one thing worth
-        // refusing before a run starts.
+        // Nothing is written here, in either mode, and a named pipe is only
+        // looked at: opening it would wait for a reader. The format and a path
+        // that is not a pipe are worth refusing before a run starts.
+        if let Some(path) = &self.path {
+            fifo::check(path)?;
+        }
         for (_, config) in self.configs.iter() {
             self.terminal_arrow(config)?;
         }
@@ -59,23 +85,42 @@ impl Sink for Stdout {
         pipeline: &str,
         streams: &[StreamId],
         run_id: &str,
-        _cancel: &Cancel,
+        cancel: &Cancel,
     ) -> Result<Box<dyn Target>> {
         if streams.len() != 1 {
             return Err(Error::config(
-                "stdout holds one stream, so one target can be written at a time",
+                "stdout and a named pipe hold one stream, so one target can be written at a time",
             ));
         }
-        self.user.data("stdout")?;
+        match (&self.path, &self.user) {
+            (Some(_), _) if elver_sdk::stdio::mode() == Mode::Check => {
+                return Err(Error::config(
+                    "the named pipe is only being checked, so it cannot be used yet; \
+                     run the pipeline to use it",
+                ));
+            }
+            (None, Some(user)) => user.data("stdout")?,
+            _ => {}
+        }
         let target = streams[0].clone();
         let config = self.configs.of(&target)?.clone();
         self.terminal_arrow(&config)?;
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.locked.as_deref() != Some(target.name.as_str()) {
-                // The lock is on stdout itself, so another elver writing to the same
-                // pipe or file is told to retry. It dies with this process.
-                lock_stdout(&self.user.file)?;
+                // The lock is on the stream itself, so another elver writing to the
+                // same pipe or file is told to retry. It dies with this process. A
+                // named pipe is opened here, while waiting for its reader can still
+                // be cancelled; nothing is written until commit.
+                match (&self.path, &self.user) {
+                    (Some(path), _) => {
+                        let pipe = fifo::open_writer(path, cancel)?;
+                        lock_stdout(&pipe)?;
+                        state.pipe = Some(pipe);
+                    }
+                    (None, Some(user)) => lock_stdout(&user.file)?,
+                    (None, None) => unreachable!("path or stdout"),
+                }
                 state.locked = Some(target.name.clone());
             }
         }
@@ -85,6 +130,7 @@ impl Sink for Stdout {
             pipeline: pipeline.to_string(),
             run_id: run_id.to_string(),
             user: self.user.clone(),
+            label: self.label(),
             state: self.state.clone(),
             load: Mutex::default(),
             lanes: Arc::default(),
@@ -94,7 +140,12 @@ impl Sink for Stdout {
     fn release(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.locked.take().is_some() {
-            let _ = unlock_stdout(&self.user.file);
+            // Dropping the pipe closes it: a reader left waiting sees the end.
+            if let Some(pipe) = state.pipe.take() {
+                let _ = unlock_stdout(&pipe);
+            } else if let Some(user) = &self.user {
+                let _ = unlock_stdout(&user.file);
+            }
         }
     }
 }
@@ -104,7 +155,8 @@ struct Locked {
     target: StreamId,
     pipeline: String,
     run_id: String,
-    user: Arc<UserStream>,
+    user: Option<Arc<UserStream>>,
+    label: String,
     state: Arc<Mutex<State>>,
     load: Mutex<Option<StreamLoad>>,
     lanes: Arc<Mutex<BTreeMap<(u32, u32), Lane>>>,
@@ -146,35 +198,35 @@ impl Target for Locked {
         _schemas: &[elver_sdk::arrow::datatypes::SchemaRef],
     ) -> Result<()> {
         if streams.len() != 1 {
-            return Err(Error::config("stdout holds one stream"));
+            return Err(Error::config("stdout and a named pipe hold one stream"));
         }
         let load = &streams[0];
         match load.mode {
             WriteMode::Append | WriteMode::Replace => {}
             WriteMode::Merge => {
                 return Err(Error::config(
-                    "stdout holds no rows to merge into: a row already written cannot \
-                     be found and changed. Use append or replace",
+                    "stdout and a named pipe hold no rows to merge into: a row already written \
+                     cannot be found and changed. Use append or replace",
                 ));
             }
         }
         if load.errors {
             return Err(Error::config(
-                "bad rows cannot be saved to stdout beside the data; save them to a \
-                 file or database instead",
+                "bad rows cannot be saved to stdout or a named pipe beside the data; save \
+                 them to a file or database instead",
             ));
         }
         if !load.alter.is_empty() {
             return Err(Error::config(
-                "stdout has no existing table to alter; the written document simply \
-                 has the new columns",
+                "stdout and a named pipe have no existing table to alter; the written \
+                 document simply has the new columns",
             ));
         }
         if load.chunks {
             return Err(Error::config(
-                "stdout cannot take a load in chunks: an earlier chunk would be \
-                 visible before a later one failed, and there is nowhere to remember \
-                 where it stopped",
+                "stdout and a named pipe cannot take a load in chunks: an earlier chunk \
+                 would be visible before a later one failed, and there is nowhere to \
+                 remember where it stopped",
             ));
         }
         *self.load.lock().unwrap_or_else(PoisonError::into_inner) = Some(load.clone());
@@ -216,7 +268,7 @@ impl Target for Locked {
 
     fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
         if spec.streams.len() != 1 {
-            return Err(Error::config("stdout holds one stream"));
+            return Err(Error::config("stdout and a named pipe hold one stream"));
         }
         let load = self
             .load
@@ -227,23 +279,25 @@ impl Target for Locked {
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         let staged: u64 = lanes.values().map(|lane| lane.rows).sum();
         if lanes.values().any(|lane| lane.failed || !lane.finished) {
-            return Err(Error::fatal(
-                "a lane did not finish staging, so nothing was written to stdout",
-            ));
+            return Err(Error::fatal(format!(
+                "a lane did not finish staging, so nothing was written to {}",
+                self.label
+            )));
         }
         if staged != spec.streams[0].staged_rows {
             return Err(Error::fatal(format!(
-                "staged {staged} rows but {} were expected, so nothing was written to stdout",
-                spec.streams[0].staged_rows
+                "staged {staged} rows but {} were expected, so nothing was written to {}",
+                spec.streams[0].staged_rows, self.label
             )));
         }
         // The document is whole before the first byte. From here a failure can leave
         // part of it written, which is why it is commit-unknown, never a plain retry.
+        let label = self.label.clone();
         let unknown = |e: std::io::Error| {
             Error::new(
                 ErrorClass::CommitUnknown,
                 format!(
-                    "writing to stdout failed part way ({e}); some or all of the \
+                    "writing to {label} failed part way ({e}); some or all of the \
                      document may already be there. Check the output before running \
                      again: running again writes the whole stream again"
                 ),
@@ -253,14 +307,33 @@ impl Target for Locked {
             Error::new(
                 ErrorClass::CommitUnknown,
                 format!(
-                    "writing to stdout failed part way ({}); some or all of the \
+                    "writing to {label} failed part way ({}); some or all of the \
                      document may already be there. Check the output before running \
                      again: running again writes the whole stream again",
                     e.message
                 ),
             )
         };
-        let mut out = self.user.file.try_clone().map_err(unknown)?;
+        // A named pipe is taken, not cloned: closing it at the end of the commit
+        // is how its reader knows the document is whole. A second commit in this
+        // process would have nowhere to write, and says so as commit-unknown,
+        // because the first document is already with the reader.
+        let mut out = match &self.user {
+            Some(user) => user.file.try_clone().map_err(unknown)?,
+            None => {
+                self.state.lock().unwrap_or_else(PoisonError::into_inner).pipe.take().ok_or_else(
+                    || {
+                        Error::new(
+                            ErrorClass::CommitUnknown,
+                            format!(
+                                "the named pipe {label} was already written and closed in \
+                             this run; check the output before running again"
+                            ),
+                        )
+                    },
+                )?
+            }
+        };
         let schema = load.lane_schema()?;
         if load.mode == WriteMode::Replace && out.metadata().is_ok_and(|m| m.is_file()) {
             // A redirected file can be replaced; a pipe cannot take back what an
@@ -325,8 +398,10 @@ impl Target for Locked {
     }
 
     fn abort(&self) {
-        // Staged files are dropped with the lanes; nothing reached stdout.
+        // Staged files are dropped with the lanes; nothing reached the output.
+        // Closing a named pipe tells its reader there is no document coming.
         self.lanes.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).pipe = None;
     }
 }
 
