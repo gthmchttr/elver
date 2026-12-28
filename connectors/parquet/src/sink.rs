@@ -48,7 +48,9 @@ fn arrow(fields: Vec<elver_sdk::protocol::Field>) -> SchemaRef {
 
 impl sink::Format for Format {
     const ENDINGS: &'static [&'static str] = &ENDINGS;
-    const HEADER: bool = true;
+    fn has_header(&self) -> bool {
+        true
+    }
     type Body = Body;
 
     fn ending(&self) -> &'static str {

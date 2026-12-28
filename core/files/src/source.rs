@@ -31,9 +31,11 @@ pub trait Format: Clone + Send + Sync + 'static {
     /// A file says once which columns all its rows have, and [`Row::read`] counts those. Otherwise
     /// every row says it for itself, and `Row::read` counts the columns of the stream. Then a
     /// column may be missing in the sample, and types can be set for it all the same.
-    const HEADER: bool;
+    /// Whether a file says once which columns all its rows have. A method, as one connector
+    /// may read several formats chosen by a setting.
+    fn has_header(&self) -> bool;
     /// What rows are written in, like `csv`.
-    const RAW: &'static str;
+    fn raw(&self) -> &'static str;
     type Guess: Guess;
     type Row<'a>: Row;
 
@@ -270,7 +272,7 @@ impl<F: Format> Files<F> {
         let own_types = config.types.one.get(name).into_iter().flatten();
         let own_types =
             own_types.chain(config.types.all.iter().filter(|_| stream.only || config.own_types));
-        if !F::HEADER {
+        if !format.has_header() {
             for (name, _) in own_types.clone() {
                 at.entry(name.clone()).or_insert_with(|| {
                     columns.push((name.clone(), F::Guess::default()));
@@ -289,7 +291,7 @@ impl<F: Format> Files<F> {
 
         for (file, names) in files.iter_mut().zip(&found) {
             file.given = columns.iter().map(|(n, _)| file.entry.given(n)).collect();
-            if !F::HEADER {
+            if !format.has_header() {
                 // A row may have any column but those that only folders have.
                 let only = |n: &String| !inside.contains(n) && given.iter().any(|(g, _)| g == n);
                 let columns = columns.iter().enumerate();
@@ -422,7 +424,7 @@ impl<F: Format> Work<'_, F> {
         let Some(headers) = keep else { return Ok(reject(why)) };
         let Some(chosen) = chosen else {
             let header = headers.of(&file.entry.name, || part.header())?;
-            let raw = Raw { format: F::RAW, bytes: row.raw().into(), header };
+            let raw = Raw { format: self.format.raw(), bytes: row.raw().into(), header };
             return Ok(reject(why).raw(raw));
         };
         if row.wrong(false).is_some() {
@@ -433,7 +435,11 @@ impl<F: Format> Work<'_, F> {
         let columns: Vec<_> = chosen.iter().filter_map(name).collect();
         let header =
             headers.of(&file.entry.name, || Ok(self.format.header(&file.entry.name, &columns)))?;
-        Ok(reject(why).raw(Raw { format: F::RAW, bytes: row.pick(&columns).into(), header }))
+        Ok(reject(why).raw(Raw {
+            format: self.format.raw(),
+            bytes: row.pick(&columns).into(),
+            header,
+        }))
     }
 
     /// Why a value was refused.

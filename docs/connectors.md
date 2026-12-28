@@ -25,7 +25,7 @@ Look here before writing any of it again. What two connectors need belongs in on
 | Any connector for files | `elver_files::capabilities` with the limits all of them have |
 | Testing any connector | `elver_testkit::driver`: start it, read and load step by step (`Loader`), `copy`. `data` for rows, `text` to write and read values as systems do |
 | Testing a connector for files | `elver_testkit::files`: implement `Format`, and `FileHarness` is the whole conformance harness and sandbox. Also shared tests, `put`, `visible`, `below`, `content` |
-| The same in object stores and on the web | `elver_testkit_cloud`: `buckets`, `everything`, `web`. See `connectors/csv/tests/cloud.rs`, and `stores = true` in `connectors/index.toml` |
+| The same in object stores and on the web | `elver_testkit_cloud`: `buckets`, `everything`, `web`. See `connectors/text/tests/cloud.rs`, and `stores = true` in `connectors/index.toml` |
 
 What stays in the connector: how to talk to its system, its types, and its fastest way to read and write.
 

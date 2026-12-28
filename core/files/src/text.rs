@@ -20,7 +20,7 @@ pub trait Format: Clone + Send + Sync + 'static {
     /// The endings of such files, like `.csv`.
     const ENDINGS: &'static [&'static str];
     /// A file says once which columns all its rows have.
-    const HEADER: bool;
+    fn has_header(&self) -> bool;
 
     /// The ending of new files in a folder, one of [`ENDINGS`](Self::ENDINGS).
     fn ending(&self) -> &'static str;
@@ -78,7 +78,9 @@ struct End {
 
 impl<F: Format> sink::Format for Text<F> {
     const ENDINGS: &'static [&'static str] = F::ENDINGS;
-    const HEADER: bool = F::HEADER;
+    fn has_header(&self) -> bool {
+        self.0.has_header()
+    }
     type Body = Body<F>;
 
     fn ending(&self) -> &'static str {

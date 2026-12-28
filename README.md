@@ -6,7 +6,7 @@ A fast, reliable tool for loading data from A to B. No server, no scheduler, no 
 
 ```yaml
 # orders.yaml
-from: { csv: { path: orders.csv } }
+from: { text: { path: orders.csv } }
 to:   { duckdb: { path: warehouse.db } }
 streams: all
 ```
@@ -23,14 +23,14 @@ elver run orders.yaml    # load
 ## Install
 ```sh
 curl -fsSLO https://github.com/gthmchttr/elver/releases/latest/download/install.sh
-sh install.sh csv duckdb     # elver and the connectors you need
+sh install.sh text duckdb     # elver and the connectors you need
 ```
 For Linux and, [after version 0.1.0](docs/releasing.md#where-it-runs), macOS, on x86-64 and ARM64. Later, `elver install postgres` adds a connector and `elver upgrade` brings everything up to date.
 
 ## Build
 ```sh
 (cd core && cargo build --release --locked)
-for c in csv json parquet duckdb mysql postgres sqlite; do (cd connectors/$c && cargo build --release --locked); done
+for c in text json parquet duckdb mysql postgres sqlite; do (cd connectors/$c && cargo build --release --locked); done
 ```
 On a Mac this needs the command line tools: `xcode-select --install`.
 
@@ -49,7 +49,7 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/cloud` | RustFS and MinIO; in beta: S3, Google Cloud Storage, Azure and web addresses |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
 | `core/testkit-cloud` | Tests of the file connectors in object stores and on the web |
-| `connectors/` | One independent project per connector: `csv`, `json`, `parquet`, `duckdb`, `mysql`, `postgres`, `sqlite` |
+| `connectors/` | One independent project per connector: `text`, `json`, `parquet`, `duckdb`, `mysql`, `postgres`, `sqlite` |
 | `docker/` | The Docker images and their test |
 | `docs/cli.md` | The command, its output and exit codes |
 | `docs/pipeline-file.md` | Everything a pipeline file can say |
@@ -69,7 +69,7 @@ CI fails if the tests run less than 90% of the lines of `core` or of any connect
 rustup component add llvm-tools
 tools/get-cargo-llvm-cov.sh ~/.cargo/bin
 python3 tools/coverage.py                          # everything; needs ELVER_TEST_POSTGRES and ELVER_TEST_MYSQL, see connectors/index.toml
-python3 tools/coverage.py measure csv              # or only what you changed
+python3 tools/coverage.py measure text              # or only what you changed
 python3 tools/coverage.py report
 python3 tools/coverage.py missing core/files/src/sink.rs   # the lines no test ran
 ```

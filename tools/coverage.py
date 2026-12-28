@@ -37,7 +37,7 @@ FLOOR = 90
 # The crates of core that connectors are built from.
 SHARED = "elver-cloud,elver-files,elver-protocol,elver-sdk"
 # Those that run most of core, without a server. The shared code for files is most of it.
-WITH_CORE = ("csv", "json")
+WITH_CORE = ("text", "json")
 # A change of how it is measured asks for everything.
 MEASURING = ("tools/coverage.py", "tools/service.py", "tools/get-cargo-llvm-cov.sh", ".github/workflows/ci.yml")
 SOURCE = re.compile(r"(core/(?!testkit)[^/]+|connectors/[^/]+)/src/.+\.rs")

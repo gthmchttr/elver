@@ -6,8 +6,8 @@
 # path = "connectors/postgres"
 
 [[connector]]
-name = "csv"
-path = "connectors/csv"
+name = "text"
+path = "connectors/text"
 stores = true
 
 [[connector]]

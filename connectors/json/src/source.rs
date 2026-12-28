@@ -280,8 +280,12 @@ impl Json {
 impl Format for Json {
     const NAME: &'static str = "JSON";
     const ENDINGS: &'static [&'static str] = &ENDINGS;
-    const HEADER: bool = false;
-    const RAW: &'static str = "json";
+    fn has_header(&self) -> bool {
+        false
+    }
+    fn raw(&self) -> &'static str {
+        "json"
+    }
     type Guess = Seen;
     type Row<'a> = Record<'a>;
 

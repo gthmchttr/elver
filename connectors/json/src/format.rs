@@ -93,7 +93,9 @@ fn value(cells: &Cells, ty: &ColumnType, row: usize, out: &mut Vec<u8>) -> Resul
 
 impl text::Format for Format {
     const ENDINGS: &'static [&'static str] = &ENDINGS;
-    const HEADER: bool = false;
+    fn has_header(&self) -> bool {
+        false
+    }
 
     fn ending(&self) -> &'static str {
         match self.shape {

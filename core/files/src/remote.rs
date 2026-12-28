@@ -187,7 +187,8 @@ impl<F: Format> Remote<F> {
         }
         let stage = if self.config.one_file {
             let before = before.unwrap_or_default();
-            if F::HEADER && chunk > 0 && before.schema.as_ref() != Some(&load.schema) {
+            if self.format.has_header() && chunk > 0 && before.schema.as_ref() != Some(&load.schema)
+            {
                 return Err(columns_changed());
             }
             // Only if there is nothing to add later can the upload itself take the place.

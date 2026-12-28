@@ -8,28 +8,30 @@ set -eu
 
 bin="$1"
 shift
-# Without CSV there is nothing to load from.
-[ -x "$bin/elver-connector-csv" ] || exit 0
+# Without the text connector there is nothing to load from.
+[ -x "$bin/elver-connector-text" ] || exit 0
 WORK="${WORK:-$(mktemp -d)}"
 export WORK
 cd "$WORK"
 printf 'id,total\n1,9.50\n2,20.00\n' >orders.csv
-for to in csv json sqlite duckdb parquet; do
+for to in text json sqlite duckdb parquet; do
     [ -x "$bin/elver-connector-$to" ] || continue
-    printf 'from: { csv: { path: orders.csv } }\nto: { %s: { path: out.%s } }\nstreams: [orders]\n' "$to" "$to" >"$to.yaml"
+    ext="$to"
+    [ "$to" = text ] && ext=csv
+    printf 'from: { text: { path: orders.csv } }\nto: { %s: { path: out.%s } }\nstreams: [orders]\n' "$to" "$ext" >"$to.yaml"
     "$@" run "$to.yaml" >"$to.said"
     grep -q '^Loaded 1 stream\. 2 rows' "$to.said" || { cat "$to.said" >&2; exit 1; }
     # `stat` has other options on macOS.
     # shellcheck disable=SC2012 # the name is known
-    [ "$(ls -ln "out.$to" | awk '{ print $3 }')" = "$(id -u)" ] || { echo "smoke-load.sh: out.$to belongs to somebody else" >&2; exit 1; }
-    echo "csv to $to: 2 rows"
+    [ "$(ls -ln "out.$ext" | awk '{ print $3 }')" = "$(id -u)" ] || { echo "smoke-load.sh: out.$ext belongs to somebody else" >&2; exit 1; }
+    echo "text to $to: 2 rows"
 done
 
 # A condition of a database says which rows leave it, and another one is noticed.
 for from in sqlite duckdb; do
     [ -x "$bin/elver-connector-$from" ] || continue
     filtered() {
-        printf 'from: { %s: { path: out.%s } }\nto: { csv: { path: %s-few.csv } }\nstreams: [orders: { from: { where: "%s" } }]\n' \
+        printf 'from: { %s: { path: out.%s } }\nto: { text: { path: %s-few.csv } }\nstreams: [orders: { from: { where: "%s" } }]\n' \
             "$from" "$from" "$from" "$1" >"$from-few.yaml"
     }
     filtered 'id = 9 OR id < 2 -- few'
@@ -45,5 +47,5 @@ for from in sqlite duckdb; do
         echo "smoke-load.sh: $from accepts a wrong condition" >&2
         exit 1
     fi
-    echo "$from to csv: the rows of a condition"
+    echo "$from to text: the rows of a condition"
 done

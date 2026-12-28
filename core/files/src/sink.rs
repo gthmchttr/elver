@@ -52,8 +52,9 @@ const HOME: &str = ".elver";
 pub trait Format: Clone + Send + Sync + 'static {
     /// The endings of such files, like `.csv`.
     const ENDINGS: &'static [&'static str];
-    /// A file says once which columns all its rows have.
-    const HEADER: bool;
+    /// A file says once which columns all its rows have. A method, as one connector may
+    /// write several formats chosen by a setting.
+    fn has_header(&self) -> bool;
     type Body: Body;
 
     /// The ending of new files in a folder, one of [`ENDINGS`](Self::ENDINGS).
@@ -669,7 +670,7 @@ impl<F: Format> Locked<F> {
                 first = chunk == 0;
                 rows = pending.iter().flat_map(|p| &p.receipts).any(|r| r.rows > 0);
                 let changed = pending.as_ref().is_some_and(|p| p.schema != load.schema);
-                if F::HEADER && changed {
+                if self.format.has_header() && changed {
                     return Err(columns_changed());
                 }
             } else {

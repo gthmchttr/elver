@@ -37,7 +37,7 @@ schema. Settings work there too (`- "*": { write: append }`), except `as`.
 
 **`from` and `to` in a stream** take the connector's own settings, in place of those at the top:
 ```yaml
-from: { csv: { path: exports } }
+from: { text: { path: exports } }
 to: { parquet: { path: lake } }
 streams:
   - all
@@ -135,7 +135,7 @@ Each saved row has these columns:
 | `source`, `line` | the file or table, and the line or row in it, if it has one |
 | `column_name`, `reason` | what is wrong |
 | `raw` | the row as it was: the text of a CSV or JSON file, or a JSON object for databases and Parquet |
-| `format`, `header` | `csv` or `json`, and what stands above the first row of a CSV file |
+| `format`, `header` | `csv`, `tsv`, `fixed`, `logfmt` or `json`, and what stands above the first row of a CSV file |
 
 To correct and load them:
 ```sh
@@ -177,10 +177,10 @@ that the target was last loaded under the old name; keep `name: <old name>` to c
 stopped. A pipeline that appends refuses to load until you do.
 
 ## `storage`: files in object stores and on the web
-The connectors `csv`, `json` and `parquet` read and write these addresses in `path`, and nothing else
+The connectors `text`, `json` and `parquet` read and write these addresses in `path`, and nothing else
 in the pipeline changes:
 ```yaml
-from: { csv: { path: "s3://acme-lake/raw/orders/*.csv.gz" } }
+from: { text: { path: "s3://acme-lake/raw/orders/*.csv.gz" } }
 to:   { parquet: { path: gs://acme-warehouse/orders } }
 ```
 **RustFS and MinIO** are tested as they are. **The clouds and web addresses are beta**: tested only on
@@ -259,7 +259,7 @@ storage:
 one sheet, and CSV. Anybody who has that address can read the sheet.
 ```yaml
 from:
-  csv:
+  text:
     path: "https://docs.google.com/spreadsheets/d/e/<id>/pub?gid=0&single=true&output=csv"
     stream: budget
 ```
