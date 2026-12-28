@@ -52,7 +52,9 @@ pub fn create_stage(stage: &Stage, target: Option<&Relation>) -> String {
             (Some(limit @ ..=2000), T::Text | T::Json) => {
                 format!("nvarchar({limit}) COLLATE {EXACT}")
             }
-            (Some(limit), ty) if types::is_long(ty) => format!("varchar({limit}) COLLATE {EXACT}"),
+            (Some(limit), ty) if types::is_long_number(ty) => {
+                format!("varchar({limit}) COLLATE {EXACT}")
+            }
             _ if stage.key.contains(&f.name) && f.ty == T::Text => {
                 format!("nvarchar(max) COLLATE {EXACT}")
             }
@@ -255,6 +257,16 @@ pub fn is_special(db: &mut Connection, old: &Relation, new: &Relation) -> Result
         format!("sys.triggers WHERE parent_id = {id}"),
         format!("sys.check_constraints WHERE parent_object_id = {id}"),
         format!("sys.indexes WHERE object_id = {id} AND index_id > 0"),
+        format!(
+            "sys.columns WHERE object_id = {id} AND (is_masked = 1 OR rule_object_id <> 0 OR \
+             is_sparse = 1 OR is_rowguidcol = 1 OR user_type_id <> system_type_id)"
+        ),
+        format!("sys.database_audit_specification_details WHERE class = 1 AND major_id = {id}"),
+        // Whoever has less may not see all of this.
+        format!(
+            "(SELECT 1 AS x) AS o WHERE coalesce(HAS_PERMS_BY_NAME({}, 'OBJECT', 'CONTROL'), 0) = 0",
+            named(&old.table)
+        ),
         format!("sys.stats WHERE object_id = {id} AND user_created = 1"),
         format!("sys.database_permissions WHERE class = 1 AND major_id = {id}"),
         format!("sys.sql_expression_dependencies WHERE referenced_id = {id} AND is_schema_bound_reference = 1"),
@@ -275,7 +287,8 @@ pub fn is_special(db: &mut Connection, old: &Relation, new: &Relation) -> Result
         format!(
             "sys.tables WHERE object_id = {id} AND (temporal_type <> 0 OR is_replicated = 1 OR \
              is_merge_published = 1 OR is_tracked_by_cdc = 1 OR is_filetable = 1 OR lock_escalation \
-             <> 0 OR principal_id IS NOT NULL)"
+             <> 0 OR principal_id IS NOT NULL OR text_in_row_limit <> 0 OR \
+             large_value_types_out_of_row = 1)"
         ),
     ];
     if db.version >= 15 || db.is_azure {

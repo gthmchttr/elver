@@ -536,7 +536,6 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
- "tempfile",
 ]
 
 [[package]]

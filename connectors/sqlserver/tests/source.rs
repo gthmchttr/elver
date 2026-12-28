@@ -390,7 +390,7 @@ fn large_tables_are_split_by_every_kind_of_key() {
             "datetimeoffset(3)",
             "DATEADD(minute, n, CAST('2024-01-01T00:00:00+05:00' AS datetimeoffset))",
         ),
-        ("date", "DATEADD(day, n, '1500-01-01')"),
+        ("date", "DATEADD(day, n, CAST('1500-01-01' AS date))"),
     ] {
         large(&db, "s", "int", 120_000);
         db.run(&format!(

@@ -13,6 +13,7 @@ use std::net::UdpSocket;
 use std::path::Path;
 use std::time::Duration;
 use tiberius::error::Error as Tds;
+use tiberius::numeric::Numeric;
 use tiberius::{AuthMethod, Client, ColumnData, Config, Query, QueryItem, SqlBulkCopyOption};
 
 /// The most that a packet can hold. The server may choose less.
@@ -270,7 +271,10 @@ impl Connection {
                 if rows.is_null(column, *i) {
                     return "NULL".into();
                 }
-                params.push(value);
+                params.push(match value {
+                    ColumnData::Numeric(Some(n)) => ColumnData::String(Some(digits(n).into())),
+                    value => value,
+                });
                 format!("@P{}", params.len())
             });
             let values = values.collect::<Vec<String>>().join(", ");
@@ -304,6 +308,14 @@ fn text(value: ColumnData) -> Result<Option<String>> {
         ColumnData::Binary(None) => None,
         _ => return Err(garbled()),
     })
+}
+
+/// The library gives a number that is below one, and has 38 digits, one digit too many.
+fn digits(n: Numeric) -> String {
+    let scale = usize::from(n.scale());
+    let digits = format!("{:0>1$}", n.value().unsigned_abs(), scale + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
+    format!("{}{whole}.{fraction}", if n.value() < 0 { "-" } else { "" })
 }
 
 /// Asks the machine which port its instance of this name has.
@@ -355,6 +367,8 @@ fn without_values(code: u32, message: &str) -> String {
         1505 | 2601 | 2627 => ("key value is (", ")"),
         // Conversion failed when converting the nvarchar value 'x' to data type int.
         244 | 245 | 248 | 8114 => (" value '", "' "),
+        // SqlHierarchyId.Parse failed because the input string 'x' is not ...
+        6522 => ("input string '", "' "),
         // Truncated value: 'x'.
         2628 => ("value: '", "'"),
         // An error that a trigger or procedure made up may say anything, as a constraint's name may.
@@ -430,12 +444,14 @@ fn classify(code: u32, severity: u8) -> ErrorClass {
         | 4815
         | 4819
         | 4863
+        | 6522
         | 7339
         | 8114
         | 8115
         | 8134
         | 8152
         | 8169
+        | 9400..=9500
         | 13_608
         | 13_609
         | 13_614 => BadData,
