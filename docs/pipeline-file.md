@@ -76,7 +76,7 @@ streams:
   not read any more. Only `replace` removes it. For the same reason, a condition that depends on the
   current time or on other tables needs a full read: a row that starts to match later has a cursor
   value that was passed already.
-- It cannot be used for reading changes from Postgres (`read: resume`). Use a cursor, or read in full.
+- It cannot be used for reading changes (`read: resume`). Use a cursor, or read in full.
 - Do not put secrets in it: `plan` shows it, and it is stored in the destination with the position.
 
 A cursor is a column that only grows, such as an increasing id or the time of the last change. Each

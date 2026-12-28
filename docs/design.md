@@ -100,8 +100,8 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **Postgres (15–19, direct connection):** binary `COPY`. Append is one direct `COPY` in the committing transaction. Replace loads a logged table and swaps it by rename, unless views, grants or foreign keys depend on the target (a rename leaves views reading the old table); then truncate and insert. Merge uses unlogged staging, whose count is checked inside the commit because it is emptied by a server crash.
 - **Postgres change capture:** logical replication with `pgoutput`; the slot advances on acknowledge. Needs `wal_level=logical`.
 - **MySQL and MariaDB:** `LOAD DATA LOCAL`, or many rows in one `INSERT` where the server does not allow it. DDL ends a transaction there, so tables are made and changed before it. Append and merge commit in one transaction; a new table and a replace commit with one `RENAME TABLE`, and a mark in the comment of the table says so. The connector speaks the protocol itself: the available client decodes each value on its own, and brings a second TLS.
+- **MySQL and MariaDB change capture:** the binary log, read as a replica would. The server keeps no slot for a reader, so the position proves itself: the time of the log file and the checksum of the last event must be the same. Rows are decoded with the columns they had when they were written; what the log leaves open is a lost position. Needs `binlog_format=ROW`.
 - **SQLite:** one writer, one transaction.
-- **MySQL** changes would come from its binary log, which the connector does not read yet.
 - **SQLite and DuckDB** keep no change log, so resuming is a declared limit there; use a cursor.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.
 

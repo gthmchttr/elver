@@ -1059,6 +1059,58 @@ fn another_server_is_only_followed_by_transaction_ids() {
     assert!(e.message.contains("caught up"), "{e}");
 }
 
+/// A deleted row only has its key, so it is never a bad one.
+#[test]
+fn bad_rows_of_the_log_are_kept_and_the_others_go_on() {
+    let _shared = shared();
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int PRIMARY KEY, d date, v varchar(9));\nINSERT INTO t VALUES (1, NULL, 'a')");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    db.run(
+        "SET sql_mode = '';\nINSERT INTO t VALUES (2, '0000-00-00', 'b'), (3, '2024-01-01', 'c');\n\
+         UPDATE t SET d = '2024-02-00' WHERE id = 1;\nDELETE FROM t WHERE id = 2",
+    );
+    let e = copy.read(None).unwrap_err();
+    assert_eq!(e.class, ErrorClass::BadRows, "{e}");
+    assert!(e.message.contains("0000-00-00"), "{e}");
+
+    let source = connector(Role::Source, &db.settings());
+    let mode = ReadMode::Resume { position: copy.position.clone(), max_rows: None };
+    open(&source, &["t"], None, mode).unwrap();
+    let plan = plan(&source, 0, ReadSpec { max_rejected: 10, ..spec(1) }).unwrap();
+    let (rows, rejected) = read(&source, 0, &plan).unwrap();
+    let ids: Vec<_> = rows.iter().map(|r| (r[0].clone(), r[3].clone())).collect();
+    assert_eq!(ids, [(Cell::Int(3), Cell::Bool(false)), (Cell::Int(2), Cell::Bool(true))]);
+    assert_eq!(rejected.samples.len(), 2, "{rejected:?}");
+    assert!(rejected.samples.iter().all(|s| s.contains("column \"d\"")), "{rejected:?}");
+}
+
+#[test]
+fn a_read_of_the_log_that_is_cancelled_ends_soon() {
+    let _shared = shared();
+    let db = Database::new();
+    db.run("CREATE TABLE t (id int AUTO_INCREMENT PRIMARY KEY, v varchar(200))");
+    let mut copy = Follower::new(&db, "t");
+    copy.read(None).unwrap();
+    db.run("INSERT INTO t (v) VALUES (repeat('x', 200))");
+    let mut client = db.client();
+    for _ in 0..19 {
+        client.query_drop("INSERT INTO t (v) SELECT v FROM t").unwrap();
+    }
+    let source = connector(Role::Source, &db.settings());
+    let mode = ReadMode::Resume { position: copy.position.clone(), max_rows: None };
+    let ended = std::thread::scope(|scope| {
+        let read = scope.spawn(|| open(&source, &["t"], None, mode).map(drop));
+        std::thread::sleep(Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        source.call(Request::Cancel).unwrap();
+        read.join().unwrap().expect_err("it was cancelled");
+        start.elapsed()
+    });
+    assert!(ended < Duration::from_secs(2), "{ended:?}");
+}
+
 /// With a real replica of the test server, whose URL `ELVER_TEST_REPLICA` names: the copy goes back
 /// and forth between the two while somebody writes.
 #[test]

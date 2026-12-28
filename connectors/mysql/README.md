@@ -1,8 +1,6 @@
 # elver-connector-mysql
 
-Reads from and writes to MySQL and MariaDB. Tested with MySQL 8.4 and 9.7, and MariaDB 10.11, 11.4, 11.8 and 12.3; it refuses servers older than MySQL 8.0 and MariaDB 10.11.
-
-It cannot follow changes yet: `read: resume` is refused, as the binary log of the server is not read. Read with a cursor, or in full.
+Reads from and writes to MySQL and MariaDB, and reads their changes from the binary log. Tested with MySQL 8.4 and 9.7, and MariaDB 10.11, 11.4, 11.8 and 12.3; it refuses servers older than MySQL 8.0 and MariaDB 10.11.
 
 ```yaml
 mysql: { url: "mysql://loader@db.example.com/shop?sslmode=verify-full", password: "${MYSQL_PASSWORD}" }
@@ -75,6 +73,57 @@ With `caching_sha2_password`, the server wants the whole password from a user th
 | geometries | binary, as WKB with the longitude first |
 | `vector`, `inet6` and all other types | text |
 
+## Reading changes
+
+With `read: resume`, the first run copies the tables, and each later run reads what was inserted, updated and deleted since, from the binary log. Transactions stay whole and in order. `elver check` and `elver plan` say what is missing before anything is loaded, and how long the server keeps its log.
+
+The server needs:
+
+- **The binary log, with whole rows:** `log_bin`, `binlog_format = ROW` and `binlog_row_image = FULL`. MySQL has all of that unless somebody changed it. MariaDB writes no log by default, and needs `log_bin` and `binlog_format = ROW` in its settings and a restart. Managed services have settings for it, and some need backups to be on.
+- **A user** that may read it:
+
+  ```sql
+  GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'elver'@'%';
+  GRANT SELECT, LOCK TABLES ON shop.* TO 'elver'@'%';
+  ```
+
+- **A key on each table:** a primary key, or a unique index on columns that are `NOT NULL`.
+
+`where` is refused here, as a row that an update moves out of it would stay in the destination.
+
+**The server does not know who still needs its log**, and deletes it after `binlog_expire_logs_seconds`. If more time than that passes between two runs, everything must be read again. Set it to several days.
+
+**Use `together: true` for several tables.** Otherwise the server reads its log once for each.
+
+### When the tables must be copied again
+
+Some changes leave no trace in the log. Elver notices them, reports the position as lost and says why:
+
+- `TRUNCATE`, also of a partition, and a table that was dropped, renamed or made again.
+- A new column with a default, or one that is generated. Add it without a default instead.
+- A renamed column, another key, or a type change that may convert values. Wider types are followed, such as `INT` to `BIGINT` or a longer `VARCHAR`.
+- A session that wrote something else to the log than whole rows (`binlog_format`, `binlog_row_image`), or changed columns without writing it there (`sql_log_bin = 0`).
+- A log that is gone, was reset, or lost its end, and a server restored from a backup.
+
+New nullable columns, dropped and moved columns, indexes and partitions are followed, wherever in the log they are.
+
+**Rows that an administrator changes with `sql_log_bin = 0` are missed**, as the log does not know of them.
+
+### Another server takes over
+
+A place in the log is good for one server only. Elver goes on with another one, such as a replica that was promoted, if the servers have global transaction ids: `gtid_mode = ON` in MySQL, and always in MariaDB. The other server must write what it gets into its own log (`log_replica_updates`, which MariaDB calls `log_slave_updates` and has off by default). If it lacks transactions that were read already, the run fails and can be tried again.
+
+### Details
+
+- The first run locks the tables against writers for a moment, and waits for transactions that are open when it starts. It cannot do without the lock.
+- A change of the key arrives as a delete and an insert.
+- Changes are kept in `TMPDIR` while a run reads them. Use `max_rows` to bound that; one transaction is never split.
+- Transactions prepared with `XA PREPARE` count from the moment they are committed.
+- Values that only the server can print are sent back to it in queries, such as floats read as `text`, `vector`, and text in other character sets than `utf8mb4`, `latin1` and `ascii`.
+- Statements are logged in place of rows for tables of MariaDB that are versioned by transaction numbers. Those are refused, and as such a statement could change any table, one in the log loses the position of all.
+- Not followed: views, tables whose rows a foreign key deletes or updates (`ON DELETE CASCADE`, `SET NULL`), and a MariaDB server that keeps its log in InnoDB (`binlog_storage_engine`).
+- Kills at random moments, of Elver and of the server, are part of the tests.
+
 ## Sink
 
 Append, replace, merge with deletes, schema changes, loads in chunks and several tables in one commit are all supported. Receipts are kept in `_etl_commits` in the database of the target.
@@ -120,6 +169,6 @@ cargo build --release --locked
 ELVER_TEST_MYSQL=mysql://root:secret@127.0.0.1:3306 cargo test --locked
 ```
 
-The build needs a C compiler, for the cryptography library. The tests need a server of any supported version, or MariaDB in `ELVER_TEST_MARIADB`, and its administrator; each test makes its own database and removes it. The server needs `--local-infile=ON --max-connections=500`, and MySQL 8.4 also `--mysql-native-password=ON` to test such users.
+The build needs a C compiler, for the cryptography library. The tests need a server of any supported version, or MariaDB in `ELVER_TEST_MARIADB`, and its administrator; each test makes its own database and removes it. The server needs the arguments that [connectors/index.toml](../index.toml) has for it. With `ELVER_TEST_REPLICA`, the URL of a replica of it, the change from one to the other is tested too.
 
-`ELVER_KILL_ROUNDS` sets how often each way to load is hit by a kill. With `ELVER_KILL_SERVER`, the name of a Docker container, it is the server that is killed.
+`ELVER_KILL_ROUNDS` sets how often each way to load, and the reading of changes, is hit by a kill. With `ELVER_KILL_SERVER`, the name of a Docker container, it is the server that is killed.

@@ -55,7 +55,7 @@ variable = "ELVER_TEST_MYSQL"
 url = "mysql://root:secret@127.0.0.1:3306"
 ready = ["mysqladmin", "ping", "-h", "127.0.0.1"]
 environment = { MYSQL_ROOT_PASSWORD = "secret" }
-args = ["--local-infile=ON", "--max-connections=500", "--loose-mysql-native-password=ON"]
+args = ["--local-infile=ON", "--max-connections=500", "--loose-mysql-native-password=ON", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
 
 [[connector.service]]
 image = "mariadb"
@@ -65,4 +65,4 @@ variable = "ELVER_TEST_MARIADB"
 url = "mysql://root:secret@127.0.0.1:3306"
 ready = ["mariadb-admin", "ping", "-h", "127.0.0.1"]
 environment = { MARIADB_ROOT_PASSWORD = "secret" }
-args = ["--local-infile=ON", "--max-connections=500"]
+args = ["--local-infile=ON", "--max-connections=500", "--log-bin", "--binlog-format=ROW", "--server-id=1"]
