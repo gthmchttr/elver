@@ -1,7 +1,7 @@
 //! Reading JSON: which columns there are, and values as exactly what they say.
 
 use crate::config::{Read, ENDINGS};
-use crate::input::{next_line, records, Place, Record, Wrong};
+use crate::input::{geojson_records, next_line, records, Place, Record, Wrong};
 use crate::parse::{unescape, Issue, Keys, Kind};
 use elver_files::cursor::Key;
 use elver_files::input::{bad, preamble, Head, Part};
@@ -112,6 +112,7 @@ impl source::Row for Record<'_> {
                  type in types, or a higher sample_rows"
             ),
             Wrong::Issue(Issue::Unknown(_)) => return None,
+            Wrong::Geo(why) => why.clone(),
         })
     }
 
@@ -294,7 +295,14 @@ impl Format for Json {
         let (mut rows, mut last, mut counted) = (0, 0, true);
         let (mut first_wrong, mut good) = (None, false);
         let mut scratch = vec![];
-        let whole = records(&part, &self.config.records, &mut keys, cancel, |record, _| {
+        let geojson = self.config.geojson(name);
+        if geojson && !self.config.records.is_empty() {
+            return Err(elver_sdk::Error::config(
+                "records and a .geojson file cannot be set together; GeoJSON features are the \
+                 records, or set format: json",
+            ));
+        }
+        let mut look = |record: &Record, _: &Keys| {
             if rows >= sample {
                 counted = false;
                 return Ok(Break(()));
@@ -315,7 +323,12 @@ impl Format for Json {
             seen.resize_with(record.values.len(), Seen::default);
             seen.iter_mut().enumerate().for_each(|(i, s)| s.add(record, i, &mut scratch));
             Ok(Continue(()))
-        })?;
+        };
+        let whole = if geojson {
+            geojson_records(&part, &self.config.geometry, &mut keys, cancel, &mut look)?
+        } else {
+            records(&part, &self.config.records, self.config.list(), &mut keys, cancel, &mut look)?
+        };
         if let Some(why) = first_wrong.filter(|_| !good) {
             let hint = if whole {
                 ""
@@ -341,6 +354,10 @@ impl Format for Json {
         pieces: u64,
         cancel: &Cancel,
     ) -> Result<Vec<Range<u64>>> {
+        if self.config.geojson(&file.entry.name) {
+            // A collection is read from start to end, as a list is.
+            return Ok(vec![range]);
+        }
         self.cuts(&file.after(Head { bytes: range.start, lines: 0 }), pieces, cancel)
     }
 
@@ -352,10 +369,25 @@ impl Format for Json {
         cancel: &Cancel,
         mut each: impl FnMut(&Record<'_>) -> Result<()>,
     ) -> Result<()> {
-        records(part, &self.config.records, &mut self.keys(columns), cancel, |record, _| {
-            each(record)?;
-            Ok(Continue(()))
-        })?;
+        let mut keys = self.keys(columns);
+        if self.config.geojson(&part.name) {
+            geojson_records(part, &self.config.geometry, &mut keys, cancel, |record, _| {
+                each(record)?;
+                Ok(Continue(()))
+            })?;
+        } else {
+            records(
+                part,
+                &self.config.records,
+                self.config.list(),
+                &mut keys,
+                cancel,
+                |record, _| {
+                    each(record)?;
+                    Ok(Continue(()))
+                },
+            )?;
+        }
         Ok(())
     }
 }
