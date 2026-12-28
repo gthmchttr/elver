@@ -520,6 +520,21 @@ mod tests {
     }
 
     #[test]
+    fn unknown_types_are_refused_with_a_way_out() {
+        let e = column("v", "NestedTuple(a Int32)", "").err().unwrap();
+        assert!(e.message.contains("cast it in a view"), "{e}");
+        assert_eq!(e.class, ErrorClass::Schema);
+        // Geo and JSON-ish types load as JSON; comments name Elver's own kinds.
+        assert_eq!(column("v", "Polygon", "").unwrap().field.ty, T::Json);
+        assert_eq!(column("v", "String", "elver:numeric").unwrap().field.ty, T::NumericText);
+        assert_eq!(
+            column("v", "Nullable(DateTime64(3, 'UTC'))", "").unwrap().field.ty,
+            T::Timestamp { utc: true }
+        );
+        assert_eq!(column("v", "Time64(3)", "").unwrap().field.ty, T::Time);
+    }
+
+    #[test]
     fn expressions_cast_what_arrow_would_lose() {
         let expr = |named| column("v", named, "").unwrap().expr();
         assert_eq!(expr("Enum8('a' = 1)"), "CAST(\"v\" AS String) AS \"v\"");

@@ -113,6 +113,21 @@ mod tests {
     }
 
     #[test]
+    fn client_parameters_and_timeout_are_understood() {
+        // Parameters other ClickHouse clients put in URLs change nothing here.
+        let s = Settings::new(&json!({
+            "url": "clickhouse://h/shop?session_timezone=UTC&compress=1&decompress=0",
+            "timeout": 45,
+        }))
+        .unwrap();
+        assert_eq!(s.timeout, 45);
+        assert_eq!(s.database(), "shop");
+        let e = Settings::new(&json!({ "url": "clickhouse://h/?secure=maybe" })).err().unwrap();
+        assert!(e.message.contains("secure must be 1 or 0"), "{e}");
+        assert!(!Settings::new(&json!({})).unwrap().named_database());
+    }
+
+    #[test]
     fn errors_never_quote_the_url() {
         for url in ["postgres://u:hunter2@h", "clickhouse://u:hunter2%zz@h"] {
             let e = Settings::new(&json!({ "url": url })).err().unwrap();

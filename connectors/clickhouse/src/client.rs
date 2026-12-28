@@ -572,5 +572,210 @@ mod tests {
         assert_eq!(unescape("a\\tb\\nc\\\\d").unwrap(), "a\tb\nc\\d");
         assert_eq!(unescape("plain").unwrap(), "plain");
         assert_eq!(literal("a'b\\c"), "'a\\'b\\\\c'");
+        // Every escape ClickHouse writes in TSV, and a trailing backslash kept.
+        assert_eq!(unescape("\\r\\0\\b\\f\\x\\").unwrap(), "\r\0\u{8}\u{c}x\\");
+    }
+
+    #[test]
+    fn exception_classes_cover_the_codes() {
+        let class = |body: &str, status| exception(body, status).class;
+        // Too slow / too much memory is worth retrying; a cancelled query is not.
+        assert_eq!(class("Code: 159. DB::Exception: Timeout exceeded", 500), ErrorClass::Transient);
+        assert_eq!(
+            class("Code: 241. DB::Exception: Memory limit exceeded", 500),
+            ErrorClass::Transient
+        );
+        assert_eq!(
+            class("Code: 394. DB::Exception: Query was cancelled", 500),
+            ErrorClass::Cancelled
+        );
+        assert_eq!(class("Code: 47. DB::Exception: Unknown identifier", 500), ErrorClass::Schema);
+        assert_eq!(class("Code: 62. DB::Exception: Syntax error", 500), ErrorClass::Config);
+        // No code at all: a proxy's answer, classed by status alone, message kept short.
+        assert_eq!(class("", 400), ErrorClass::Fatal);
+        assert_eq!(exception("", 400).message, "ClickHouse answered HTTP 400 with no reason");
+        assert_eq!(class("Bad Gateway", 502), ErrorClass::Transient);
+        assert_eq!(exception("Bad Gateway", 502).message, "Bad Gateway");
+        // A header value may not smuggle in another header.
+        assert!(header("a\r\nX-Evil: 1").is_err());
+        assert_eq!(header("plain").unwrap(), "plain");
+    }
+
+    /// A pretend server: each inner list is the answers to the requests of one
+    /// connection, in order. Returns the client and a handle giving the requests.
+    fn pretend(
+        connections: Vec<Vec<String>>,
+        config: impl Fn(u16) -> serde_json::Value,
+    ) -> (Client, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = vec![];
+            for answers in connections {
+                let (mut stream, _) = listener.accept().unwrap();
+                for answer in answers {
+                    if answer.is_empty() {
+                        // Hang up without answering: a kept-alive connection gone
+                        // dead, or a plain port refusing a TLS handshake.
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        requests.push(String::new());
+                        break;
+                    }
+                    // Read one request: head, then Content-Length bytes of body.
+                    let mut all = vec![];
+                    let mut buf = [0u8; 4096];
+                    let head_end = loop {
+                        let n = stream.read(&mut buf).unwrap();
+                        assert!(n > 0, "the client closed mid-request");
+                        all.extend_from_slice(&buf[..n]);
+                        if let Some(at) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&all[..head_end]).into_owned();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(str::to_string)
+                        })
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    while all.len() < head_end + length {
+                        let n = stream.read(&mut buf).unwrap();
+                        all.extend_from_slice(&buf[..n]);
+                    }
+                    requests.push(String::from_utf8_lossy(&all).into_owned());
+                    stream.write_all(answer.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+            requests
+        });
+        let settings = Settings::new(&config(port)).unwrap();
+        (Client::new(settings), server)
+    }
+
+    fn http(port: u16) -> serde_json::Value {
+        serde_json::json!({ "url": format!("http://127.0.0.1:{port}/shop") })
+    }
+
+    #[test]
+    fn answers_in_every_framing_are_read() {
+        let cancel = Cancel::default();
+        // Content-Length, then a second query on the same kept-alive connection,
+        // answered chunked with a trailer.
+        let (mut client, server) = pretend(
+            vec![vec![
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n42\n".into(),
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 2;ext=1\r\n7\n\r\n0\r\nX-Trailer: done\r\n\r\n"
+                    .into(),
+            ]],
+            http,
+        );
+        assert_eq!(client.count(&cancel, "SELECT 42").unwrap(), 42);
+        assert_eq!(client.count(&cancel, "SELECT 7").unwrap(), 7);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("X-ClickHouse-Database: shop"), "{}", requests[0]);
+
+        // No length and no chunks: the body is whatever arrives before the close.
+        let (mut client, server) =
+            pretend(vec![vec!["HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n9\n".into()]], http);
+        assert_eq!(client.count(&cancel, "SELECT 9").unwrap(), 9);
+        server.join().unwrap();
+
+        // An empty answer is not a count, and not a ClickHouse greeting either.
+        let (mut client, server) = pretend(
+            vec![vec![
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
+            ]],
+            http,
+        );
+        assert!(client.count(&cancel, "SELECT 1").is_err());
+        assert!(client.check(&cancel).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_dead_connection_is_retried_for_a_query_but_not_a_statement() {
+        let cancel = Cancel::default();
+        // First connection hangs up; the query is sent again on a fresh one, with
+        // the timeout setting told to the server.
+        let (mut client, server) = pretend(
+            vec![
+                vec![String::new()],
+                vec!["HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n42\n".into()],
+            ],
+            |port| serde_json::json!({ "url": format!("http://127.0.0.1:{port}/shop"), "timeout": 30 }),
+        );
+        assert_eq!(client.count(&cancel, "SELECT 42").unwrap(), 42);
+        let requests = server.join().unwrap();
+        assert!(requests[1].contains("max_execution_time=30"), "{}", requests[1]);
+
+        // A statement is never sent again: the server may have done it.
+        let (mut client, server) = pretend(vec![vec![String::new()]], http);
+        let error = client.execute(&cancel, "DROP TABLE t").unwrap_err();
+        assert_eq!(error.class, ErrorClass::Transient);
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn broken_answers_are_refused_clearly() {
+        let cancel = Cancel::default();
+        // Not HTTP at all: probably the native port.
+        let (mut client, server) =
+            pretend(vec![vec!["hello, this is not http\r\n\r\n".into()]], http);
+        let error = client.execute(&cancel, "SELECT 1").unwrap_err();
+        assert!(error.message.contains("8123"), "{error}");
+        server.join().unwrap();
+
+        // A body that ends before its Content-Length.
+        let (mut client, server) =
+            pretend(vec![vec!["HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc".into()]], http);
+        assert!(client.execute(&cancel, "SELECT 1").is_err());
+        server.join().unwrap();
+
+        // A chunk size that is not a number.
+        let (mut client, server) = pretend(
+            vec![vec!["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n".into()]],
+            http,
+        );
+        assert!(client.execute(&cancel, "SELECT 1").is_err());
+        server.join().unwrap();
+
+        // An error status with a coded exception keeps its class.
+        let body = "Code: 60. DB::Exception: Table shop.t does not exist. (UNKNOWN_TABLE)";
+        let (mut client, server) = pretend(
+            vec![vec![format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )]],
+            http,
+        );
+        let error = client.execute(&cancel, "SELECT * FROM t").unwrap_err();
+        assert_eq!(error.class, ErrorClass::Schema);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn preferring_tls_falls_back_to_plain_http() {
+        // clickhouse:// prefers TLS; the pretend server speaks plain HTTP, so the
+        // handshake fails and the connector speaks plainly instead of refusing.
+        let cancel = Cancel::default();
+        let (mut client, server) = pretend(
+            vec![
+                vec![String::new()],
+                vec!["HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n42\n".into()],
+            ],
+            |port| serde_json::json!({ "url": format!("clickhouse://127.0.0.1:{port}/shop") }),
+        );
+        assert_eq!(client.count(&cancel, "SELECT 42").unwrap(), 42);
+        server.join().unwrap();
     }
 }

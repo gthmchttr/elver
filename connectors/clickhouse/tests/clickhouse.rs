@@ -327,3 +327,60 @@ fn a_where_setting_narrows_the_read() {
     let filter = streams.iter().find(|s| s.id.name == "t").unwrap().filter.clone().unwrap();
     assert!(filter.refused.is_some(), "{filter:?}");
 }
+
+#[test]
+fn targets_that_are_not_plain_merge_tree_are_refused() {
+    let db = Database::new();
+    // A Log table has no parts to move or exchange.
+    db.run("CREATE TABLE loggy (id Int64) ENGINE = Log");
+    let table = TableDef::new("loggy", &[("id", T::Int64)], &["id"]);
+    let sink = start(PROGRAM, Role::Sink, &db.settings(), &[]).unwrap();
+    let error =
+        driver::load(sink, "log", WriteMode::Append, &table, &[vec![Cell::Int(1)]]).unwrap_err();
+    assert!(error.message.contains("MergeTree"), "{error}");
+    // Reading a table that is not there says so, naming it.
+    let error = read_table(&source(&db), "nosuch", 1, 0).unwrap_err();
+    assert!(error.message.contains("nosuch"), "{error}");
+}
+
+#[test]
+fn values_that_cannot_be_carried_exactly_are_bad_rows() {
+    let db = Database::new();
+    // Invalid UTF-8 in a String column.
+    db.run("CREATE TABLE t (n Int64, v String) ENGINE = MergeTree ORDER BY n");
+    db.run("INSERT INTO t VALUES (0, 'ok'), (1, unhex('fffe'))");
+    let got = read_table(&source(&db), "t", 1, 10).unwrap();
+    assert_eq!(got.rows.len(), 1);
+    assert_eq!(got.rejected.count, 1);
+    // A timestamp finer than a microsecond.
+    db.run("DROP TABLE t");
+    db.run("CREATE TABLE t (n Int64, v DateTime64(9)) ENGINE = MergeTree ORDER BY n");
+    db.run("INSERT INTO t VALUES (0, '2026-01-15 12:00:00.123456789'), (1, '2026-01-15 12:00:00')");
+    let got = read_table(&source(&db), "t", 1, 10).unwrap();
+    assert_eq!(got.rows.len(), 1);
+    assert_eq!(got.rejected.count, 1);
+    // A sink timestamp outside 1900..2299, and a time beyond Time64's reach.
+    let table =
+        TableDef::new("ts", &[("id", T::Int64), ("at", T::Timestamp { utc: false })], &["id"]);
+    let sink = start(PROGRAM, Role::Sink, &db.settings(), &[]).unwrap();
+    let error = driver::load(
+        sink,
+        "far-future",
+        WriteMode::Append,
+        &table,
+        &[vec![Cell::Int(1), Cell::Int(253_402_300_800_000_000)]],
+    )
+    .unwrap_err();
+    assert!(error.message.contains("1900"), "{error}");
+    let table = TableDef::new("tm", &[("id", T::Int64), ("at", T::Time)], &["id"]);
+    let sink = start(PROGRAM, Role::Sink, &db.settings(), &[]).unwrap();
+    let error = driver::load(
+        sink,
+        "long-time",
+        WriteMode::Append,
+        &table,
+        &[vec![Cell::Int(1), Cell::Int(2_000 * 3600 * 1_000_000)]],
+    )
+    .unwrap_err();
+    assert!(error.message.contains("cannot hold"), "{error}");
+}
