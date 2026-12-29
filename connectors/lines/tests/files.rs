@@ -308,15 +308,15 @@ fn bad_rows_are_kept_as_they_were() {
     assert_eq!(kept(config, Some(&["id"])), (1, some.to_vec()));
 
     let path = dir.path().join("t.logfmt");
-    fs::write(&path, "id=1\nid=x s=\"a b\" f\nid=\"y\"z\n").unwrap();
+    fs::write(&path, "id=1\nid=x s=\"a b\" f \"k 1\"=2\nid=\"y\"z\n").unwrap();
     let config = json!({"path": path, "types": {"id": "bigint"}, "sample_rows": 0});
     let row = |line, column: &str, raw: &str| {
         ("t.logfmt".into(), Some(line), column.into(), raw.into(), "".into())
     };
-    let all = [row(2, "id", "id=x s=\"a b\" f"), row(3, "", "id=\"y\"z")];
+    let all = [row(2, "id", "id=x s=\"a b\" f \"k 1\"=2"), row(3, "", "id=\"y\"z")];
     assert_eq!(kept(config.clone(), None), (1, all.to_vec()));
-    let some = [row(2, "id", "s=\"a b\" f id=x"), row(3, "", "")];
-    assert_eq!(kept(config, Some(&["s", "f", "id"])), (1, some.to_vec()));
+    let some = [row(2, "id", "s=\"a b\" f \"k 1\"=2 id=x"), row(3, "", "")];
+    assert_eq!(kept(config, Some(&["s", "f", "k 1", "id"])), (1, some.to_vec()));
 }
 
 /// Bad rows of both formats are logfmt files, and can be read from there.

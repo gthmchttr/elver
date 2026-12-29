@@ -283,12 +283,13 @@ impl source::Row for LogfmtRow<'_> {
             if !out.is_empty() {
                 out.push(b' ');
             }
-            out.extend_from_slice(name.as_bytes());
-            let quote = usize::from(matches!(value.kind, Kind::Quoted { .. }));
-            if value.kind != Kind::Bare {
-                out.push(b'=');
-                out.extend(&self.line[value.start as usize - quote..value.end as usize + quote]);
+            if value.kind == Kind::Bare {
+                out.extend_from_slice(name.as_bytes());
+                continue;
             }
+            out.extend(usual(name));
+            let quote = usize::from(matches!(value.kind, Kind::Quoted { .. }));
+            out.extend(&self.line[value.start as usize - quote..value.end as usize + quote]);
         }
         out
     }
