@@ -69,8 +69,7 @@ file of the stream lacks it.
 | a union of several types | `json`, holding the value it holds |
 | `record`, `array`, `map` | `json` |
 
-Inside `json`, records and maps are objects, arrays are lists, `bytes` and `fixed` are base64
-text, decimals are numbers, and dates, times, timestamps, uuids, enums and durations are text.
+Inside `json`, records and maps are objects, arrays are lists, `bytes` and `fixed` are `\x` and hex, decimals are numbers, and dates, times, timestamps, uuids, enums and durations are text.
 Recursive records are fine; a value nested deeper than 512 levels refuses the row, as does `NaN`
 or infinity inside a nested value, which JSON has no numbers for.
 
@@ -121,6 +120,9 @@ If a file changes while it is read, the load fails and nothing is committed.
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
 | `compression` | `zstd` | `zstd`, `snappy`, `deflate`, `xz` or `none`, for the blocks inside the file |
 | `block_rows` | `100000` | most rows in one block; one also ends at 16 MB |
+
+Every Avro library reads `deflate` and `none`, and most read `snappy`. DuckDB and Polars do not read
+`zstd`: choose `snappy` for files they will read.
 
 The schema written into a file is a record called `elver.row`, with one field per column. A column
 that may be null is a union of `null` and its type, with `null` as the default; a column that may

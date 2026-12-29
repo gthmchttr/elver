@@ -10,6 +10,7 @@ use elver_sdk::protocol::{ColumnType, Field};
 use elver_sdk::{Error, ErrorClass, Result};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write;
 
 /// A file's schema and the columns it makes.
 pub struct Columns {
@@ -294,18 +295,11 @@ pub fn timestamp_text(value: i64, digits: u32, utc: bool) -> String {
     out
 }
 
-pub fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
+/// Bytes inside JSON, as Elver writes them everywhere.
+pub fn hex(bytes: &[u8]) -> String {
+    let mut out = String::from("\\x");
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
     }
     out
 }
@@ -647,7 +641,11 @@ mod tests {
         gives(Value::Boolean(true), r#""boolean""#, "true");
         gives(Value::Float(1.5), r#""float""#, "1.5");
         assert!(json(Value::Double(f64::INFINITY), r#""double""#).is_err());
-        gives(Value::Fixed(2, vec![1, 2]), r#"{"type":"fixed","name":"f","size":2}"#, "\"AQI=\"");
+        gives(
+            Value::Fixed(2, vec![1, 2]),
+            r#"{"type":"fixed","name":"f","size":2}"#,
+            "\"\\\\x0102\"",
+        );
         gives(Value::Enum(0, "A".into()), r#"{"type":"enum","name":"e","symbols":["A"]}"#, "\"A\"");
         gives(
             Value::Uuid(apache_avro::Uuid::from_bytes([0; 16])),
@@ -676,9 +674,7 @@ mod tests {
             r#"{"type":"map","values":"long"}"#,
             "{\"k\":-3}",
         );
-        assert_eq!(base64(&[]), "");
-        assert_eq!(base64(&[1]), "AQ==");
-        assert_eq!(base64(&[1, 2]), "AQI=");
+        assert_eq!(hex(&[0, 255]), "\\x00ff");
         assert_eq!(date_text(-1), "1969-12-31");
         assert_eq!(time_text(3_723_004_005), "01:02:03.004005");
     }

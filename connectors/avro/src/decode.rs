@@ -358,7 +358,7 @@ impl Types {
     }
 
     /// The next value as JSON text: records and maps as objects, arrays as lists, bytes and
-    /// fixed as base64 text, decimals as numbers, dates, times, timestamps, uuids, enums and
+    /// fixed as `\x` and hex, decimals as numbers, dates, times, timestamps, uuids, enums and
     /// durations as text, unions as the value they hold.
     pub fn json(
         &self,
@@ -389,8 +389,8 @@ impl Types {
                 finite(v.is_finite())?;
                 let _ = serde_json::to_writer(out, &v);
             }
-            Node::Bytes => json_string(out, &convert::base64(bytes(input)?)),
-            Node::Fixed(size) => json_string(out, &convert::base64(take(input, *size)?)),
+            Node::Bytes => json_string(out, &convert::hex(bytes(input)?)),
+            Node::Fixed(size) => json_string(out, &convert::hex(take(input, *size)?)),
             Node::String => json_string(out, text(input)?),
             Node::Enum(symbols) => json_string(out, chosen(input, symbols)?),
             Node::UuidText | Node::UuidBytes { .. } => {

@@ -235,7 +235,7 @@ fn nested_values_are_json() {
         ],
     );
     let got = read_bytes(&content, json!({}), 1).unwrap();
-    assert_eq!(got.rows, [vec![t("[1.5,null]"), t("[\"AAEC\"]"), t("[\"1970-01-01\"]")]]);
+    assert_eq!(got.rows, [vec![t("[1.5,null]"), t(r#"["\\x000102"]"#), t("[\"1970-01-01\"]")]]);
     assert_eq!(got.rejected.count, 1);
     assert!(got.rejected.samples[0].contains("NaN"), "{:?}", got.rejected);
 }
@@ -1077,7 +1077,7 @@ fn every_type_read_and_stepped_over() {
             t(&format!("[\"{text}\",\"{text}\"]")),
         ]
     );
-    assert_eq!(got.rows[0][12], t("{\"a\":\"AwQ=\",\"b\":\"PT0S\"}"));
+    assert_eq!(got.rows[0][12], t(r#"{"a":"\\x0304","b":"PT0S"}"#));
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("t.avro");
