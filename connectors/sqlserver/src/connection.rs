@@ -66,10 +66,14 @@ impl Connection {
             }
             let db = Self::login(settings, host.clone(), cancel, 0);
             let mut db = match db {
-                Err(e) if code(&e) == CANNOT_OPEN && Self::is_starting(settings, host, cancel) => {
-                    let why =
-                        "the server has just started and does not have the database ready yet";
-                    return Err(Error::new(ErrorClass::Transient, why));
+                Err(e) if code(&e) == CANNOT_OPEN => {
+                    if Self::is_starting(settings, host.clone(), cancel) {
+                        let why =
+                            "the server has just started and does not have the database ready yet";
+                        return Err(Error::new(ErrorClass::Transient, why));
+                    }
+                    // It may have become ready just now.
+                    Self::login(settings, host, cancel, 0)?
                 }
                 db => db?,
             };

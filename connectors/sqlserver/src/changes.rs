@@ -23,6 +23,9 @@ pub const NOT_NARROWED: &str = "changes cannot be narrowed by `where`, because a
                                 update moves out of it would stay in the destination; read with a \
                                 cursor or in full, or leave `where` out";
 
+const OTHER: &str =
+    "the database is not the one that was read before, or was restored from a backup";
+
 /// Where the next read continues, and what it must find unchanged there. Stored by the runner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Position {
@@ -224,8 +227,10 @@ pub fn open(
     }
     let past = position.map(read_position).transpose()?;
     let lanes = if past.is_some() { 1 } else { LANES };
+    let settings = open.settings;
     let mut view = View::open(open, db, lanes)?;
-    let changes = view.pool.with(cancel, |db| find(db, &view.streams, past, max_rows))?;
+    let outside = || current(&mut Connection::open(settings, cancel)?);
+    let changes = view.pool.with(cancel, |db| find(db, &view.streams, past, max_rows, outside))?;
     view.changes = Some(changes);
     Ok(Box::new(view))
 }
@@ -238,26 +243,42 @@ fn read_position(position: &Value) -> Result<(Position, Vec<Past>)> {
     Ok((position, past))
 }
 
-/// Everything here happens inside the snapshot.
+fn current(db: &mut Connection) -> Result<i64> {
+    number(db, "SELECT CHANGE_TRACKING_CURRENT_VERSION()")?.ok_or_else(garbled)
+}
+
+/// Everything here happens inside the snapshot, but `outside` asks for the count as it is by now.
 fn find(
     db: &mut Connection,
     streams: &[Stream],
     past: Option<(Position, Vec<Past>)>,
     max_rows: Option<u64>,
+    outside: impl FnOnce() -> Result<i64>,
 ) -> Result<Changes> {
-    let now = number(db, "SELECT CHANGE_TRACKING_CURRENT_VERSION()")?.ok_or_else(garbled)?;
+    let now = current(db)?;
     let sql = "SELECT CAST(recovery_fork_guid AS nvarchar(36)) FROM sys.database_recovery_status \
                WHERE database_id = DB_ID()";
     let fork = db.value(sql, &[])?.unwrap_or_default();
 
+    let known = past.as_ref().map(|(position, _)| position);
+    if known.is_some_and(|p| p.fork != fork) {
+        return Err(position_lost(OTHER));
+    }
+    // A snapshot that begins right after the server has started may have a count of zero.
+    let least = known.map_or(1, |p| p.version);
+    if now < least {
+        if outside()? >= least {
+            let why = "the server has just started and does not know yet how much has changed";
+            return Err(Error::new(ErrorClass::Transient, why));
+        }
+        if known.is_some() {
+            return Err(position_lost(OTHER));
+        }
+    }
+
     let mut since = vec![];
     let mut upto = now;
     if let Some((position, past)) = past {
-        if position.fork != fork || now < position.version {
-            return Err(position_lost(
-                "the database is not the one that was read before, or was restored from a backup",
-            ));
-        }
         if past.len() != streams.len() {
             return Err(position_lost("other tables were read before"));
         }
