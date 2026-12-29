@@ -1,11 +1,16 @@
 //! Excel and OpenDocument workbooks as a source and a sink. See README.md for how files,
 //! sheets and streams belong together.
 
+mod binary;
 mod cell;
 mod config;
 mod ods;
+mod package;
+mod sheet;
 mod sink;
 mod source;
+mod xlsx;
+mod xml;
 
 use elver_files::settings::{Find, Place, Writing};
 use elver_sdk::protocol::{errors_schema, Capabilities};
@@ -38,11 +43,8 @@ impl Connector for Excel {
                 && !path.contains(['*', '?', '['])
                 && config::SOURCE_ENDINGS.iter().any(|ending| plain.ends_with(ending))
         };
-        let reads = Find::each_with(
-            config,
-            |c| Ok(source::Excel { config: config::Read::new(c)? }),
-            own_stream,
-        )?;
+        let reads =
+            Find::each_with(config, |c| Ok(source::Excel::new(config::Read::new(c)?)), own_stream)?;
         Ok(Box::new(elver_files::source::Files(reads)))
     }
     fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {

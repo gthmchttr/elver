@@ -1,23 +1,20 @@
 //! Writing: one sheet in each workbook, with the values as the format holds them.
 //!
 //! The workbook is written here rather than by a library, because the libraries drop empty
-//! text cells, and empty text is not null. It is a zip of XML parts: the sheet, its styles
-//! (the number formats that say a serial is a date, a time or a decimal with its places), and
-//! the parts that name them. OpenDocument (`.ods`) workbooks are written the same way, in
-//! [`crate::ods`]: a zip whose first part is the uncompressed `mimetype`, then `content.xml`
-//! with the sheet in it.
+//! text cells, and empty text is not null. Rows are compressed into the zip as they come, so
+//! memory is the size of the file, and not of the rows.
 //!
 //! A value a cell cannot hold exactly is written as the text that reads back to it, as in CSV:
 //! a bigint too large for a double, a decimal whose digits a double would change, NaN, binary
-//! as `\x` hex, a UUID, JSON. Dates and times differ by format: Excel holds serial numbers, so
-//! a date before 1900 and a timestamp whose microsecond a serial cannot hold are text in
-//! `.xlsx`, while OpenDocument holds ISO dates and times, so they are date and time cells in
-//! `.ods`. With the same `types` either reads back exactly; without them it is text, which is
-//! what it looks like. A cell holds at most 32,767 characters in either format, as Excel and
-//! LibreOffice both stop there, so a longer value is refused rather than cut.
+//! as `\x` hex, a UUID, JSON. Excel holds dates and times as serial numbers, so a date before
+//! 1900 and a timestamp whose microsecond a serial cannot hold are text in `.xlsx`, while
+//! OpenDocument holds ISO dates and times, so they are date and time cells in `.ods`. A cell
+//! holds at most 32,767 characters, so a longer value is refused rather than cut.
 
 use crate::cell;
 use crate::config::{Book, Write as Settings, MAX_COLUMNS, MAX_TEXT, SINK_ENDINGS};
+use crate::ods;
+use crate::xlsx::TABLE;
 use elver_files::input::bad;
 use elver_files::out::Out;
 use elver_files::settings::Compress;
@@ -27,80 +24,36 @@ use elver_files::write::{Cells, Target};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{ColumnType as T, Field};
 use elver_sdk::{Error, Result};
-use std::io::{Read as _, Write as _};
+use std::borrow::Cow;
+use std::io::{BufRead, BufReader, Cursor, Read as _, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+/// Fast, and the file is about a tenth larger than with the usual level.
+const LEVEL: i64 = 1;
 
 #[derive(Debug, Clone)]
 pub struct Format {
     pub write: Settings,
 }
 
-/// One cell to write.
-#[derive(Debug, Clone)]
-pub enum OutCell {
+/// One value, as a cell holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value<'a> {
     Empty,
     Bool(bool),
-    Number(f64),
-    /// A value with a number format: a date, a time, a timestamp or a decimal. It is held as
-    /// what it means — days or microseconds since 1970 — and each format spells it its own
-    /// way: a serial number in Excel, an ISO date or duration in OpenDocument.
-    Styled(Styled),
-    Text(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Styled {
+    Int(i64),
+    /// With the decimal places its type asks to show.
+    Number(f64, Option<u8>),
     /// Days since 1970-01-01.
     Date(i64),
-    /// Microseconds since midnight. A joined part may hold more than a day.
+    /// Microseconds since midnight, up to a whole day.
     Time(i64),
     /// Microseconds since 1970-01-01, without a zone.
     Timestamp(i64),
-    /// A number, and the decimal places its type's scale asks to show.
-    Places(f64, u8),
-}
-
-/// The number format a styled cell is shown with, in Excel's terms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Style {
-    Date,
-    Time,
-    Timestamp,
-    Places(u8),
-}
-
-impl Styled {
-    fn style(self) -> Style {
-        match self {
-            Self::Date(_) => Style::Date,
-            Self::Time(_) => Style::Time,
-            Self::Timestamp(_) => Style::Timestamp,
-            Self::Places(_, places) => Style::Places(places),
-        }
-    }
-
-    /// The serial number Excel holds it as. `None` for a date or timestamp Excel cannot
-    /// hold, which `convert` has already written as text instead, so a part being joined is
-    /// the only way one arrives here — and a part was written in the same format.
-    fn serial(self) -> Option<f64> {
-        match self {
-            Self::Date(days) => cell::date_serial(days),
-            Self::Time(micros) => Some(micros as f64 / DAY as f64),
-            Self::Timestamp(micros) => cell::timestamp_serial(micros),
-            Self::Places(value, _) => Some(value),
-        }
-    }
-}
-
-impl OutCell {
-    fn bytes(&self) -> u64 {
-        match self {
-            Self::Empty => 8,
-            Self::Bool(_) => 16,
-            Self::Number(_) | Self::Styled(_) => 32,
-            Self::Text(v) => 32 + v.len() as u64,
-        }
-    }
+    Text(Cow<'a, str>),
 }
 
 impl sink::Format for Format {
@@ -116,90 +69,332 @@ impl sink::Format for Format {
         if part.compression != Compress::None {
             return Err(Error::config("a workbook is already compressed"));
         }
-        if part.fields.len() > MAX_COLUMNS {
+        let width = part.fields.len();
+        if width > MAX_COLUMNS {
             return Err(bad(format!(
-                "{} columns, more than the {MAX_COLUMNS} a sheet holds; load fewer columns, \
-                 or split the stream",
-                part.fields.len()
+                "{width} columns, more than the {MAX_COLUMNS} a sheet holds; load fewer columns, \
+                 or split the stream"
             )));
+        }
+        let mut sheet = Sheet::new(&self.write, width)?;
+        if self.write.header && part.first {
+            let names = part.fields.iter().map(|f| {
+                let what = format!("the name of column {:?}", f.name);
+                text(Cow::Borrowed(f.name.as_str()), &what, self.write.format)
+            });
+            sheet.row(&names.collect::<Result<Vec<_>>>()?);
+            sheet.header = true;
         }
         Ok(Body {
             write: self.write.clone(),
             fields: part.fields,
             columns: part.columns,
-            out: Mutex::new(Some(out)),
-            rows: Mutex::new(vec![]),
-            size: Mutex::new(0),
+            size: sheet.written.clone(),
+            sheet: Mutex::new(Some((sheet, out))),
             ended: Mutex::new(None),
         })
     }
 
-    /// Reads the parts back and writes them as one workbook. Each part is a workbook this
-    /// connector wrote, so its sheet is read with the same reader a source uses.
+    /// Takes the rows of each part's sheet into one. The parts are workbooks this connector
+    /// wrote, so their rows are known to the letter.
     fn join(&self, parts: &[Input], whole: Out) -> Result<()> {
-        let mut names: Option<Vec<String>> = None;
-        let mut rows: Vec<Vec<OutCell>> = vec![];
-        for part in parts {
+        let mut sheet = Sheet::new(&self.write, 0)?;
+        for (i, part) in parts.iter().enumerate() {
             let mut bytes = vec![];
             part.file
                 .reader(0..part.size)
                 .read_to_end(&mut bytes)
                 .map_err(|e| Error::from(e).context(&part.name))?;
-            let read = crate::config::Read {
-                sheet: Some(self.write.sheet.clone()),
-                header: self.write.header,
-                columns: None,
-                skip_rows: 0,
-                formulas: crate::config::Formulas::Cached,
-                error_cells: crate::config::ErrorCells::Reject,
-            };
-            let sheet =
-                crate::source::parse(&bytes, &format!("part{}", self.write.format.ending()), &read)
-                    .map_err(|e| e.context(&part.name))?;
-            match &names {
-                None => names = Some(sheet.names.clone()),
-                Some(names) if *names != sheet.names => {
-                    return Err(Error::fatal("the parts of a load have different columns"));
-                }
-                _ => {}
-            }
-            for row in sheet.rows {
-                rows.push(row.cells.iter().map(from_cell).collect::<Result<Vec<_>>>()?);
-            }
+            let header = self.write.header && i == 0;
+            sheet.take(&bytes, header).map_err(|e| e.context(&part.name))?;
         }
-        let names = names.unwrap_or_default();
-        let bytes = workbook(&self.write, &names, &rows)?;
-        write_out(whole, &bytes)
+        write_out(whole, &sheet.finish()?)
     }
 }
 
-/// A cell read back from a part, written again as it was. Dates and times keep what they
-/// mean, so nothing is lost by going through text.
-fn from_cell(cell: &cell::Cell) -> Result<OutCell> {
-    Ok(match cell {
-        cell::Cell::Empty => OutCell::Empty,
-        cell::Cell::Bool(v) => OutCell::Bool(*v),
-        cell::Cell::Int(v) => OutCell::Number(*v as f64),
-        cell::Cell::Number(v) => OutCell::Number(*v),
-        cell::Cell::Text(v) => OutCell::Text(v.clone()),
-        cell::Cell::Moment(m) => OutCell::Styled(match m.kind {
-            cell::Kind::Date => Styled::Date(m.micros.div_euclid(DAY)),
-            cell::Kind::Time | cell::Kind::Duration => Styled::Time(m.micros),
-            cell::Kind::Timestamp => Styled::Timestamp(m.micros),
-        }),
-        cell::Cell::Error(_) | cell::Cell::Bad(_) => {
-            return Err(Error::fatal("a part of the load cannot be read back"));
+fn zip_failed(e: zip::result::ZipError) -> Error {
+    Error::fatal(format!("writing the workbook: {e}"))
+}
+
+fn deflated() -> SimpleFileOptions {
+    SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(LEVEL))
+}
+
+/// A workbook while its sheet is written.
+struct Sheet {
+    zip: ZipWriter<Cursor<Vec<u8>>>,
+    /// About how large the file is so far.
+    written: Arc<AtomicU64>,
+    write: Settings,
+    /// Rows not yet in the zip.
+    buffer: Vec<u8>,
+    width: usize,
+    columns: Vec<String>,
+    rows: u64,
+    header: bool,
+    /// What a reader could not see without being told: blank rows and columns at the edges.
+    first_blank: bool,
+    last_blank: bool,
+    left_used: bool,
+    right_used: bool,
+}
+
+impl Sheet {
+    fn new(write: &Settings, width: usize) -> Result<Self> {
+        let written = Arc::new(AtomicU64::new(2048));
+        let mut zip = ZipWriter::new(Cursor::new(vec![]));
+        let prologue = match write.format {
+            Book::Xlsx => {
+                zip.start_file("xl/worksheets/sheet1.xml", deflated().large_file(true))
+                    .map_err(zip_failed)?;
+                let mut out = String::from(XML);
+                out += r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#;
+                if write.header {
+                    out += r#"<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>"#;
+                }
+                out + "<sheetData>"
+            }
+            Book::Ods => {
+                // The type comes first and uncompressed, so the file is told by its first bytes.
+                let stored =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                zip.start_file("mimetype", stored).map_err(zip_failed)?;
+                zip.write_all(ods::MIMETYPE.as_bytes())?;
+                zip.start_file("content.xml", deflated().large_file(true)).map_err(zip_failed)?;
+                ods::prologue(&write.sheet)
+            }
+        };
+        let mut sheet = Self {
+            zip,
+            written,
+            write: write.clone(),
+            buffer: prologue.into_bytes(),
+            width: 0,
+            columns: vec![],
+            rows: 0,
+            header: false,
+            first_blank: false,
+            last_blank: false,
+            left_used: false,
+            right_used: false,
+        };
+        sheet.widen(width);
+        Ok(sheet)
+    }
+
+    fn widen(&mut self, width: usize) {
+        if width <= self.width {
+            return;
         }
-    })
+        if self.width == 0 && self.write.format == Book::Xlsx {
+            // For joining, as a row does not say how many of its cells are blank.
+            _ = write!(self.buffer, "<!--columns:{width}-->");
+        }
+        self.width = width;
+        self.columns.extend((self.columns.len()..width).map(column_name));
+    }
+
+    /// Appends one row to the buffer.
+    fn row(&mut self, values: &[Value<'_>]) {
+        self.rows += 1;
+        let used = |v: Option<&Value>| v.is_some_and(|v| *v != Value::Empty);
+        let blank = !values.iter().any(|v| used(Some(v)));
+        self.note(blank, used(values.first()), used(values.last()));
+        let out = &mut self.buffer;
+        let before = out.len();
+        match self.write.format {
+            Book::Xlsx => {
+                let number = self.rows;
+                _ = write!(out, r#"<row r="{number}">"#);
+                for (value, column) in values.iter().zip(&self.columns) {
+                    xlsx_cell(out, column, number, value);
+                }
+                out.extend_from_slice(b"</row>");
+            }
+            Book::Ods => {
+                out.extend_from_slice(b"<table:table-row>");
+                for value in values {
+                    ods::write_cell(out, value);
+                }
+                out.extend_from_slice(b"</table:table-row>");
+            }
+        }
+        // Compressed, the rows are about a sixth.
+        self.written.fetch_add((out.len() - before) as u64 / 6, Ordering::Relaxed);
+    }
+
+    /// What a row has at its edges, counted in `rows` already.
+    fn note(&mut self, blank: bool, left: bool, right: bool) {
+        if self.rows == 1 {
+            self.first_blank = blank;
+        }
+        self.last_blank = blank;
+        self.left_used |= left;
+        self.right_used |= right;
+    }
+
+    fn flush(&mut self, at_least: usize) -> Result<()> {
+        if self.buffer.len() >= at_least {
+            self.zip.write_all(&self.buffer)?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    /// The rows of a part, which has this one's format.
+    fn take(&mut self, part: &[u8], header: bool) -> Result<()> {
+        let broken = || Error::fatal("a part of the load cannot be read back");
+        let mut archive = ZipArchive::new(Cursor::new(part)).map_err(|_| broken())?;
+        let name = match self.write.format {
+            Book::Xlsx => "xl/worksheets/sheet1.xml",
+            Book::Ods => "content.xml",
+        };
+        let entry = archive.by_name(name).map_err(|_| broken())?;
+        let mut entry = BufReader::with_capacity(64 << 10, entry);
+        // Each piece is a tag, without its `<`, and the text after it.
+        let mut piece = vec![];
+        let mut inside = false;
+        let (mut cells, mut blank, mut left, mut right) = (0, true, false, false);
+        let mut header = header;
+        loop {
+            piece.clear();
+            if entry.read_until(b'<', &mut piece)? == 0 {
+                return Ok(());
+            }
+            if piece.last() == Some(&b'<') {
+                piece.pop();
+            }
+            let row_begins = match self.write.format {
+                Book::Xlsx => {
+                    if let Some(width) = piece.strip_prefix(b"!--columns:") {
+                        let width = std::str::from_utf8(width).ok();
+                        let width = width.and_then(|w| w.strip_suffix("-->")?.parse().ok());
+                        self.widen(width.ok_or_else(broken)?);
+                    }
+                    if piece.starts_with(b"/sheetData>") {
+                        return Ok(());
+                    }
+                    piece.starts_with(b"row ")
+                }
+                Book::Ods => {
+                    if piece.starts_with(b"/table:table>") {
+                        return Ok(());
+                    }
+                    piece.starts_with(b"table:table-row>")
+                }
+            };
+            inside |= row_begins;
+            if !inside {
+                continue;
+            }
+            if row_begins {
+                self.rows += 1;
+                if self.rows > MAX_ROWS_IN_SHEET {
+                    return Err(too_many_rows(&self.write));
+                }
+                (cells, blank, left, right) = (0, true, false, false);
+            }
+            self.buffer.push(b'<');
+            match self.write.format {
+                Book::Xlsx if row_begins => {
+                    _ = write!(self.buffer, r#"row r="{}">"#, self.rows);
+                }
+                Book::Xlsx if piece.starts_with(b"c r=\"") => {
+                    let rest = &piece[5..];
+                    let letters = rest.iter().take_while(|b| b.is_ascii_uppercase()).count();
+                    let digits = rest[letters..].iter().take_while(|b| b.is_ascii_digit()).count();
+                    let column = &rest[..letters];
+                    blank = false;
+                    left |= column == b"A";
+                    right |= self.columns.last().is_some_and(|last| last.as_bytes() == column);
+                    self.buffer.extend_from_slice(&piece[..5 + letters]);
+                    _ = write!(self.buffer, "{}", self.rows);
+                    self.buffer.extend_from_slice(&rest[letters + digits..]);
+                }
+                Book::Ods if piece.starts_with(b"table:table-cell") => {
+                    let empty = piece.starts_with(b"table:table-cell/>");
+                    blank &= empty;
+                    if cells == 0 {
+                        left = !empty;
+                    }
+                    right = !empty;
+                    cells += 1;
+                    self.buffer.extend_from_slice(&piece);
+                }
+                _ => self.buffer.extend_from_slice(&piece),
+            }
+            let row_ends = match self.write.format {
+                Book::Xlsx => piece.starts_with(b"/row>"),
+                Book::Ods => piece.starts_with(b"/table:table-row>"),
+            };
+            if row_ends {
+                if self.write.format == Book::Ods {
+                    self.widen(cells);
+                }
+                if header {
+                    (header, self.header) = (false, true);
+                }
+                self.note(blank, left, right);
+                inside = false;
+                self.flush(64 << 10)?;
+            }
+        }
+    }
+
+    /// The area of the table, if a reader has to be told.
+    fn area(&self) -> Option<(u64, &str)> {
+        let data = self.rows - u64::from(self.header);
+        let needed = data > 0
+            && (self.last_blank
+                || !self.header && (self.first_blank || !self.left_used || !self.right_used));
+        let last = self.columns.last()?;
+        needed.then_some((self.rows, last.as_str()))
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        let end = match self.write.format {
+            Book::Xlsx => "</sheetData></worksheet>".into(),
+            Book::Ods => ods::epilogue(&self.write.sheet, self.area()),
+        };
+        self.buffer.extend_from_slice(end.as_bytes());
+        self.flush(0)?;
+        let parts = match self.write.format {
+            Book::Xlsx => vec![
+                ("xl/workbook.xml", workbook_xml(&self.write.sheet, self.area())),
+                ("xl/styles.xml", styles_xml()),
+                ("[Content_Types].xml", CONTENT_TYPES.into()),
+                ("_rels/.rels", RELS.into()),
+                ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS.into()),
+            ],
+            Book::Ods => vec![("META-INF/manifest.xml", ods::MANIFEST.into())],
+        };
+        for (name, content) in parts {
+            self.zip.start_file(name, deflated()).map_err(zip_failed)?;
+            self.zip.write_all(content.as_bytes())?;
+        }
+        Ok(self.zip.finish().map_err(zip_failed)?.into_inner())
+    }
+}
+
+const MAX_ROWS_IN_SHEET: u64 = crate::config::MAX_ROWS;
+
+fn too_many_rows(write: &Settings) -> Error {
+    bad(format!(
+        "more than {} rows, which one sheet cannot hold; set path to a folder, where the load is \
+         divided over several workbooks",
+        write.max_rows()
+    ))
 }
 
 pub struct Body {
     write: Settings,
     fields: Vec<Field>,
     columns: Vec<Target>,
-    out: Mutex<Option<Out>>,
-    rows: Mutex<Vec<Vec<OutCell>>>,
-    size: Mutex<u64>,
+    size: Arc<AtomicU64>,
+    /// Until the end.
+    sheet: Mutex<Option<(Sheet, Out)>>,
     ended: Mutex<Option<u64>>,
 }
 
@@ -211,25 +406,22 @@ impl sink::Body for Body {
     }
 
     fn end(&self, _complete: bool) -> Result<u64> {
-        if let Some(size) = *self.ended.lock().unwrap() {
+        let mut ended = self.ended.lock().unwrap();
+        if let Some(size) = *ended {
             return Ok(size);
         }
-        let names: Vec<String> = self.fields.iter().map(|f| f.name.clone()).collect();
-        let rows = self.rows.lock().unwrap();
-        let bytes = workbook(&self.write, &names, &rows)?;
-        let size = bytes.len() as u64;
-        let out = self.out.lock().unwrap().take();
-        if let Some(out) = out {
-            write_out(out, &bytes)?;
-        }
-        *self.ended.lock().unwrap() = Some(size);
-        Ok(size)
+        let taken = self.sheet.lock().unwrap().take();
+        let (sheet, out) =
+            taken.ok_or_else(|| Error::fatal("the workbook could not be written"))?;
+        let bytes = sheet.finish()?;
+        write_out(out, &bytes)?;
+        *ended = Some(bytes.len() as u64);
+        Ok(bytes.len() as u64)
     }
 
+    /// About right: it only decides when a new file begins.
     fn size(&self) -> u64 {
-        // About what the workbook will be: the cells, compressed. It only decides when a new
-        // file begins, so about right is right.
-        2_048 + *self.size.lock().unwrap() / 3
+        self.size.load(Ordering::Relaxed)
     }
 }
 
@@ -241,32 +433,25 @@ impl sink::Lane for Lane {
     fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         let body = &self.body;
         let columns: Vec<Cells> = body.columns.iter().map(|t| Cells::of(t, batch)).collect();
-        let mut mine = Vec::with_capacity(batch.num_rows());
-        let mut bytes = 0u64;
+        let mut sheet = body.sheet.lock().unwrap();
+        let (sheet, _) =
+            sheet.as_mut().ok_or_else(|| Error::fatal("a complete file cannot be added to"))?;
+        if sheet.rows - u64::from(sheet.header) + batch.num_rows() as u64 > body.write.max_rows() {
+            return Err(too_many_rows(&body.write));
+        }
+        let mut values = Vec::with_capacity(columns.len());
         for row in 0..batch.num_rows() {
-            let mut cells = Vec::with_capacity(columns.len());
-            for (i, column) in columns.iter().enumerate() {
-                let field = &body.fields[i];
-                let cell = if column.is_null(row) {
-                    OutCell::Empty
+            values.clear();
+            for (column, field) in columns.iter().zip(&body.fields) {
+                values.push(if column.is_null(row) {
+                    Value::Empty
                 } else {
-                    convert(column, row, field, body.write.format)?
-                };
-                bytes += cell.bytes();
-                cells.push(cell);
+                    value(column, row, field, body.write.format)?
+                });
             }
-            mine.push(cells);
+            sheet.row(&values);
+            sheet.flush(64 << 10)?;
         }
-        let mut rows = body.rows.lock().unwrap();
-        if rows.len() as u64 + mine.len() as u64 > body.write.max_rows() {
-            return Err(bad(format!(
-                "more than {} rows, which one sheet cannot hold; set path to a folder, where \
-                 the load is divided over several workbooks",
-                body.write.max_rows()
-            )));
-        }
-        rows.extend(mine);
-        *body.size.lock().unwrap() += bytes;
         Ok(())
     }
 
@@ -279,49 +464,67 @@ fn write_out(mut out: Out, bytes: &[u8]) -> Result<()> {
     out.write_all(bytes).map_err(Error::from)
 }
 
-/// One value as a cell, exactly or as the text that reads back to it.
-fn convert(cells: &Cells, row: usize, field: &Field, format: Book) -> Result<OutCell> {
-    let text = |v: String| -> Result<OutCell> {
-        if v.chars().count() > MAX_TEXT {
-            return Err(bad(format!(
-                "column {:?}: a value longer than 32,767 characters, which a cell cannot \
-                 hold; load it to another format, or shorten it first",
-                field.name
-            )));
+/// Text that fits in a cell.
+fn text<'a>(v: Cow<'a, str>, what: &str, format: Book) -> Result<Value<'a>> {
+    // As Excel counts them. No text has more of these than it has bytes.
+    if v.len() > MAX_TEXT && v.encode_utf16().count() > MAX_TEXT {
+        return Err(bad(format!(
+            "{what}: longer than 32,767 characters, which a cell cannot hold; load it to \
+             another format, or shorten it first"
+        )));
+    }
+    // OpenDocument is XML, which cannot hold control characters but tab and the line endings.
+    // Excel spells them `_x0001_`; OpenDocument has no such spelling.
+    if format == Book::Ods && v.chars().any(ods::unholdable) {
+        return Err(bad(format!(
+            "{what}: has control characters, which an OpenDocument cell cannot hold; write xlsx \
+             instead, or take them out first"
+        )));
+    }
+    Ok(Value::Text(v))
+}
+
+/// One value, exactly or as the text that reads back to it.
+fn value<'a>(cells: &Cells<'a>, row: usize, field: &Field, format: Book) -> Result<Value<'a>> {
+    let what = || format!("column {:?}: a value", field.name);
+    let keep = |v: Cow<'a, str>| {
+        // The message is only made for what may not fit.
+        if v.len() <= MAX_TEXT && format == Book::Xlsx {
+            return Ok(Value::Text(v));
         }
-        // OpenDocument is XML, which cannot hold control characters but tab and the line
-        // endings. Excel spells them `_x0001_` and reads them back; OpenDocument has no such
-        // spelling, so the value is refused rather than changed.
-        if format == Book::Ods && v.chars().any(crate::ods::unholdable) {
-            return Err(bad(format!(
-                "column {:?}: a value with control characters, which an OpenDocument cell \
-                 cannot hold; write xlsx instead, or take them out first",
-                field.name
-            )));
-        }
-        Ok(OutCell::Text(v))
+        text(v, &what(), format)
     };
-    let shown = |cells: &Cells| -> Result<String> {
+    let shown = || -> Result<Value<'a>> {
         let mut out = vec![];
         cells.show(row, b'T', &mut out)?;
-        Ok(String::from_utf8(out).unwrap_or_default())
+        keep(String::from_utf8(out).unwrap_or_default().into())
+    };
+    let float = |v: f64| {
+        Ok(if v.is_nan() {
+            Value::Text("NaN".into())
+        } else if v.is_infinite() {
+            Value::Text(if v > 0.0 { "Infinity".into() } else { "-Infinity".into() })
+        } else {
+            Value::Number(v, None)
+        })
     };
     Ok(match cells {
-        Cells::Missing => OutCell::Empty,
-        Cells::Bool(a) => OutCell::Bool(a.value(row)),
-        Cells::Int16(a) => OutCell::Number(f64::from(a.value(row))),
-        Cells::Int32(a) => OutCell::Number(f64::from(a.value(row))),
+        Cells::Missing => Value::Empty,
+        Cells::Bool(a) => Value::Bool(a.value(row)),
+        Cells::Int16(a) => Value::Int(a.value(row).into()),
+        Cells::Int32(a) => Value::Int(a.value(row).into()),
         Cells::Int64(a) => {
             let v = a.value(row);
+            // Excel holds every number as a double.
             if v.unsigned_abs() <= 1 << 53 {
-                OutCell::Number(v as f64)
+                Value::Int(v)
             } else {
-                text(v.to_string())?
+                keep(v.to_string().into())?
             }
         }
-        Cells::Float32(a) => float(f64::from(a.value(row)), &text)?,
-        Cells::Widened(a) => float(f64::from(a.value(row)), &text)?,
-        Cells::Float64(a) => float(a.value(row), &text)?,
+        Cells::Float32(a) => return float(a.value(row).into()),
+        Cells::Widened(a) => return float(a.value(row).into()),
+        Cells::Float64(a) => return float(a.value(row)),
         Cells::Decimal(a, scale) => {
             let (value, scale) = (a.value(row), *scale);
             let mut out = vec![];
@@ -332,46 +535,38 @@ fn convert(cells: &Cells, row: usize, field: &Field, format: Book) -> Result<Out
                 v.is_finite() && decimal(cell::shown_number(*v).as_bytes(), 38, scale) == Ok(value)
             });
             match number {
-                Some(v) if (0..=30).contains(&scale) => {
-                    OutCell::Styled(Styled::Places(v, scale as u8))
-                }
-                Some(v) => OutCell::Number(v),
-                None => text(shown)?,
+                Some(v) => Value::Number(v, u8::try_from(scale).ok().filter(|s| *s <= 30)),
+                None => keep(shown.into())?,
             }
         }
         Cells::Text(a) => {
             let v = a.value(row);
-            match &field.ty {
-                // Written as a number only if it is already the plain form of one, so that
-                // reading it back gives the same text. Otherwise it stays text.
-                T::NumericText => match v.parse::<f64>() {
-                    Ok(n)
-                        if n.is_finite()
-                            && Number::parse(cell::shown_number(n).as_bytes())
-                                .map(|p| p.plain())
-                                .as_deref()
-                                == Some(v) =>
-                    {
-                        OutCell::Number(n)
-                    }
-                    _ => text(v.into())?,
-                },
-                _ => text(v.into())?,
+            // A numeric is a number only if reading it back gives the same text.
+            let number =
+                (field.ty == T::NumericText).then(|| v.parse::<f64>().ok()).flatten().filter(|n| {
+                    n.is_finite()
+                        && Number::parse(cell::shown_number(*n).as_bytes())
+                            .map(|p| p.plain())
+                            .as_deref()
+                            == Some(v)
+                });
+            match number {
+                Some(n) => Value::Number(n, None),
+                None => keep(v.into())?,
             }
         }
-        Cells::Binary(_) | Cells::Uuid(_) => text(shown(cells)?)?,
+        Cells::Binary(_) | Cells::Uuid(_) => shown()?,
         Cells::Date(a) => {
             let days = i64::from(a.value(row));
-            // Excel holds serials from 1900; OpenDocument holds the ISO date itself, from
-            // year 0000 to 9999. Outside what the format holds, the text reads back to it.
+            // Excel holds serials from 1900; OpenDocument ISO dates, from year 0000 to 9999.
             let held = match format {
                 Book::Xlsx => cell::date_serial(days).is_some(),
-                Book::Ods => crate::ods::holds_date(days),
+                Book::Ods => ods::holds_date(days),
             };
             if held {
-                OutCell::Styled(Styled::Date(days))
+                Value::Date(days)
             } else {
-                text(shown(cells)?)?
+                shown()?
             }
         }
         Cells::Time(a) => {
@@ -379,219 +574,91 @@ fn convert(cells: &Cells, row: usize, field: &Field, format: Book) -> Result<Out
             if !(0..=DAY).contains(&v) {
                 return Err(bad("a time of day is not between 00:00 and 24:00"));
             }
-            OutCell::Styled(Styled::Time(v))
+            Value::Time(v)
         }
         Cells::Timestamp(a, _) => {
             let micros = a.value(row);
-            // A serial cannot always hold the microsecond; an ISO date and time always can,
-            // within the years OpenDocument holds.
+            // A serial cannot always hold the microsecond.
             let held = match format {
                 Book::Xlsx => cell::timestamp_serial(micros).is_some(),
-                Book::Ods => crate::ods::holds_date(micros.div_euclid(DAY)),
+                Book::Ods => ods::holds_date(micros.div_euclid(DAY)),
             };
             if held {
-                OutCell::Styled(Styled::Timestamp(micros))
+                Value::Timestamp(micros)
             } else {
-                text(shown(cells)?)?
+                shown()?
             }
         }
     })
 }
 
-fn float(v: f64, text: &impl Fn(String) -> Result<OutCell>) -> Result<OutCell> {
-    if v.is_nan() {
-        text("NaN".into())
-    } else if v.is_infinite() {
-        text(if v > 0.0 { "Infinity".into() } else { "-Infinity".into() })
-    } else {
-        Ok(OutCell::Number(v))
+/// The styles of `styles.xml`, by their number there.
+const DATE: u8 = 1;
+const TIME: u8 = 2;
+const TIMESTAMP: u8 = 3;
+/// 24:00 is a whole day, which only a format for durations shows as one.
+const END_OF_DAY: u8 = 4;
+const PLACES: u8 = 5;
+
+fn number(out: &mut Vec<u8>, v: f64) {
+    if v == 0.0 && v.is_sign_negative() {
+        return out.extend_from_slice(b"-0");
     }
+    let mut buffer = ryu::Buffer::new();
+    let shown = buffer.format_finite(v);
+    out.extend_from_slice(shown.strip_suffix(".0").unwrap_or(shown).as_bytes());
 }
 
-/// The workbook itself: a zip of the parts Excel and LibreOffice need.
-fn workbook(write: &Settings, names: &[String], rows: &[Vec<OutCell>]) -> Result<Vec<u8>> {
-    if names.len() > MAX_COLUMNS {
-        return Err(bad(format!("{} columns, more than a sheet holds", names.len())));
+fn xlsx_cell(out: &mut Vec<u8>, column: &str, row: u64, value: &Value<'_>) {
+    if *value == Value::Empty {
+        return;
     }
-    if rows.len() as u64 > write.max_rows() {
-        return Err(bad(format!(
-            "more than {} rows, which one sheet cannot hold; set path to a folder, where the \
-             load is divided over several workbooks",
-            write.max_rows()
-        )));
-    }
-    for name in names {
-        if name.chars().count() > MAX_TEXT {
-            return Err(bad(
-                "a column name longer than 32,767 characters, which a cell cannot hold",
-            ));
-        }
-        if write.format == Book::Ods && name.chars().any(crate::ods::unholdable) {
-            return Err(bad(
-                "a column name with control characters, which an OpenDocument cell cannot \
-                 hold; write xlsx instead",
-            ));
-        }
-    }
-    if write.format == Book::Ods {
-        return crate::ods::workbook(write, names, rows);
-    }
-    let sheet = sheet_xml(write, names, rows)?;
-    let styles = styles_xml(rows);
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    let mut part = |name: &str, content: &str| -> Result<()> {
-        zip.start_file(name, options).map_err(zip_failed)?;
-        zip.write_all(content.as_bytes()).map_err(Error::from)?;
-        Ok(())
+    let mut digits = itoa::Buffer::new();
+    out.extend_from_slice(b"<c r=\"");
+    out.extend_from_slice(column.as_bytes());
+    out.extend_from_slice(digits.format(row).as_bytes());
+    out.push(b'"');
+    let style = match value {
+        Value::Number(_, Some(places)) => Some(PLACES + places),
+        Value::Date(_) => Some(DATE),
+        Value::Time(v) if *v == DAY => Some(END_OF_DAY),
+        Value::Time(_) => Some(TIME),
+        Value::Timestamp(_) => Some(TIMESTAMP),
+        _ => None,
     };
-    part("[Content_Types].xml", CONTENT_TYPES)?;
-    part("_rels/.rels", RELS)?;
-    part("xl/workbook.xml", &workbook_xml(&write.sheet))?;
-    part("xl/_rels/workbook.xml.rels", WORKBOOK_RELS)?;
-    part("xl/styles.xml", &styles)?;
-    part("xl/worksheets/sheet1.xml", &sheet)?;
-    Ok(zip.finish().map_err(zip_failed)?.into_inner())
-}
-
-pub fn zip_failed(e: zip::result::ZipError) -> Error {
-    Error::fatal(format!("writing the workbook: {e}"))
-}
-
-const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#;
-
-const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
-
-const WORKBOOK_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
-
-fn workbook_xml(sheet: &str) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-        escape(sheet)
-    )
-}
-
-/// The number formats used, in the order their style indexes count.
-fn styles_used(rows: &[Vec<OutCell>]) -> Vec<Style> {
-    let mut used = vec![];
-    for row in rows {
-        for cell in row {
-            if let OutCell::Styled(styled) = cell {
-                let style = styled.style();
-                if !used.contains(&style) {
-                    used.push(style);
+    if let Some(style) = style {
+        out.extend_from_slice(b" s=\"");
+        out.extend_from_slice(digits.format(style).as_bytes());
+        out.push(b'"');
+    }
+    match value {
+        // Inline, so that empty text is a cell and not nothing.
+        Value::Text(v) => {
+            out.extend_from_slice(b" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+            escape(v, out);
+            out.extend_from_slice(b"</t></is></c>");
+            return;
+        }
+        Value::Bool(v) => {
+            out.extend_from_slice(b" t=\"b\"><v>");
+            out.push(if *v { b'1' } else { b'0' });
+        }
+        _ => {
+            out.extend_from_slice(b"><v>");
+            match value {
+                Value::Int(v) => out.extend_from_slice(digits.format(*v).as_bytes()),
+                Value::Number(v, _) => number(out, *v),
+                // `value` has checked that there is one.
+                Value::Date(days) => number(out, cell::date_serial(*days).unwrap_or_default()),
+                Value::Time(micros) => number(out, *micros as f64 / DAY as f64),
+                Value::Timestamp(micros) => {
+                    number(out, cell::timestamp_serial(*micros).unwrap_or_default());
                 }
+                Value::Empty | Value::Bool(_) | Value::Text(_) => {}
             }
         }
     }
-    used
-}
-
-fn format_code(style: Style) -> String {
-    match style {
-        Style::Date => "yyyy-mm-dd".into(),
-        Style::Time => "hh:mm:ss.000000".into(),
-        Style::Timestamp => "yyyy-mm-dd hh:mm:ss.000000".into(),
-        Style::Places(0) => "0".into(),
-        Style::Places(places) => format!("0.{}", "0".repeat(usize::from(places))),
-    }
-}
-
-fn styles_xml(rows: &[Vec<OutCell>]) -> String {
-    let used = styles_used(rows);
-    let mut formats = String::new();
-    let mut cell_formats = String::from(r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>"#);
-    for (i, style) in used.iter().enumerate() {
-        let id = 164 + i;
-        formats +=
-            &format!(r#"<numFmt numFmtId="{id}" formatCode="{}"/>"#, escape(&format_code(*style)));
-        cell_formats += &format!(
-            r#"<xf numFmtId="{id}" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/>"#
-        );
-    }
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="{}">{formats}</numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="{}">{cell_formats}</cellXfs></styleSheet>"#,
-        used.len(),
-        used.len() + 1
-    )
-}
-
-fn sheet_xml(write: &Settings, names: &[String], rows: &[Vec<OutCell>]) -> Result<String> {
-    let used = styles_used(rows);
-    let style_index = |style: Style| used.iter().position(|s| *s == style).map_or(0, |i| i + 1);
-    let height = rows.len() + usize::from(write.header);
-    let width = names.len().max(1);
-    let mut out = String::with_capacity(1024 + rows.len() * names.len().max(1) * 24);
-    out += r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
-    out += r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#;
-    if height > 0 {
-        out += &format!(r#"<dimension ref="A1:{}{height}"/>"#, column_name(width - 1));
-    }
-    if write.header && !rows.is_empty() {
-        out += r#"<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>"#;
-    }
-    out += "<sheetData>";
-    let mut number = 0usize;
-    if write.header {
-        number += 1;
-        out += &format!(r#"<row r="{number}">"#);
-        for (i, name) in names.iter().enumerate() {
-            out += &text_cell(&format!("{}{number}", column_name(i)), name);
-        }
-        out += "</row>";
-    }
-    for row in rows {
-        number += 1;
-        out += &format!(r#"<row r="{number}">"#);
-        for (i, cell) in row.iter().enumerate() {
-            let at = format!("{}{number}", column_name(i));
-            match cell {
-                OutCell::Empty => {}
-                OutCell::Bool(v) => {
-                    out += &format!(r#"<c r="{at}" t="b"><v>{}</v></c>"#, u8::from(*v));
-                }
-                OutCell::Number(v) => {
-                    out += &format!(r#"<c r="{at}"><v>{}</v></c>"#, number_text(*v));
-                }
-                OutCell::Styled(styled) => {
-                    let serial = styled
-                        .serial()
-                        .ok_or_else(|| Error::fatal("a date or timestamp Excel cannot hold"))?;
-                    out += &format!(
-                        r#"<c r="{at}" s="{}"><v>{}</v></c>"#,
-                        style_index(styled.style()),
-                        number_text(serial)
-                    );
-                }
-                OutCell::Text(v) => out += &text_cell(&at, v),
-            }
-        }
-        out += "</row>";
-    }
-    out += "</sheetData></worksheet>";
-    Ok(out)
-}
-
-/// A text cell, inline so that empty text is a cell and not nothing.
-fn text_cell(at: &str, value: &str) -> String {
-    format!(
-        r#"<c r="{at}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#,
-        escape(value)
-    )
-}
-
-/// A double in full, so that it reads back to the same one.
-pub fn number_text(v: f64) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0".into() } else { "0".into() };
-    }
-    format!("{v:.17e}")
+    out.extend_from_slice(b"</v></c>");
 }
 
 /// `A`, `B`, ..., `Z`, `AA`, as a sheet names its columns.
@@ -610,35 +677,117 @@ fn column_name(mut index: usize) -> String {
 
 /// XML text, with the characters XML cannot hold written as Excel writes them: `_x0000_` and
 /// the like, and a literal `_x0000_` in the text protected as `_x005F_x0000_`.
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("_x") {
-            let hex = after.get(..4);
-            if hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
-                && after[4..].starts_with('_')
+fn escape(text: &str, out: &mut Vec<u8>) {
+    let bytes = text.as_bytes();
+    let mut done = 0;
+    for (i, b) in bytes.iter().enumerate() {
+        let mut code = [0u8; 8];
+        let (with, length): (&[u8], usize) = match b {
+            b'&' => (b"&amp;", 1),
+            b'<' => (b"&lt;", 1),
+            b'>' => (b"&gt;", 1),
+            b'"' => (b"&quot;", 1),
+            b'\r' => (b"&#13;", 1),
+            b'\t' | b'\n' => continue,
+            0..0x20 => {
+                _ = write!(&mut code[..], "_x{b:04X}_");
+                (&code[..7], 1)
+            }
+            // U+FFFE and U+FFFF.
+            0xEF if bytes.get(i + 1) == Some(&0xBF)
+                && matches!(bytes.get(i + 2), Some(0xBE | 0xBF)) =>
             {
-                out += "_x005F_x";
-                rest = &rest[2..];
-                continue;
+                (if bytes[i + 2] == 0xBE { b"_xFFFE_" } else { b"_xFFFF_" }, 3)
             }
-        }
-        let c = rest.chars().next().unwrap();
-        rest = &rest[c.len_utf8()..];
-        match c {
-            '&' => out += "&amp;",
-            '<' => out += "&lt;",
-            '>' => out += "&gt;",
-            '"' => out += "&quot;",
-            '\'' => out += "&apos;",
-            '\t' | '\n' => out.push(c),
-            '\r' => out += "&#13;",
-            c if (c as u32) < 0x20 || matches!(c as u32, 0xFFFE | 0xFFFF) => {
-                out += &format!("_x{:04X}_", c as u32);
-            }
-            c => out.push(c),
-        }
+            b'_' if looks_escaped(&bytes[i..]) => (b"_x005F_", 1),
+            _ => continue,
+        };
+        out.extend_from_slice(&bytes[done..i]);
+        out.extend_from_slice(with);
+        done = i + length;
     }
-    out
+    out.extend_from_slice(&bytes[done..]);
+}
+
+/// Whether this begins like `_x0041_`.
+fn looks_escaped(bytes: &[u8]) -> bool {
+    bytes.len() >= 7
+        && bytes[1] == b'x'
+        && bytes[2..6].iter().all(u8::is_ascii_hexdigit)
+        && bytes[6] == b'_'
+}
+
+const XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+
+const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#;
+
+const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+
+const WORKBOOK_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+
+/// `area` is where the table is, if blank cells are at its edges.
+fn workbook_xml(sheet: &str, area: Option<(u64, &str)>) -> String {
+    let attribute = |text: &str| {
+        let mut out = vec![];
+        escape(text, &mut out);
+        String::from_utf8(out).unwrap_or_default()
+    };
+    let names = area.map_or(String::new(), |(rows, last_column)| {
+        let sheet = attribute(&sheet.replace('\'', "''"));
+        format!(
+            r#"<definedNames><definedName name="{TABLE}" hidden="1">'{sheet}'!$A$1:${last_column}${rows}</definedName></definedNames>"#
+        )
+    });
+    format!(
+        r#"{XML}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets>{names}</workbook>"#,
+        attribute(sheet)
+    )
+}
+
+fn styles_xml() -> String {
+    let codes = [
+        "yyyy-mm-dd".into(),
+        "hh:mm:ss.000".into(),
+        "yyyy-mm-dd hh:mm:ss.000".into(),
+        "[hh]:mm:ss.000".into(),
+        "0".into(),
+    ]
+    .into_iter()
+    .chain((1..=30).map(|places| format!("0.{}", "0".repeat(places))));
+    let mut formats = String::new();
+    let mut styles = String::from(r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>"#);
+    let mut count = 0;
+    for (id, code) in (164..).zip(codes) {
+        formats += &format!(r#"<numFmt numFmtId="{id}" formatCode="{code}"/>"#);
+        styles += &format!(
+            r#"<xf numFmtId="{id}" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/>"#
+        );
+        count += 1;
+    }
+    format!(
+        r#"{XML}<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="{count}">{formats}</numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="{}">{styles}</cellXfs></styleSheet>"#,
+        count + 1
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_escaped() {
+        let escaped = |text| {
+            let mut out = vec![];
+            escape(text, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(escaped("a<b>&\"c\"\t\n\r"), "a&lt;b&gt;&amp;&quot;c&quot;\t\n&#13;");
+        assert_eq!(escaped("\u{1}é\u{fffe}\u{ffff}"), "_x0001_é_xFFFE__xFFFF_");
+        assert_eq!(escaped("_x0041_ _x41_"), "_x005F_x0041_ _x41_");
+        assert_eq!(column_name(0), "A");
+        assert_eq!(column_name(MAX_COLUMNS - 1), "XFD");
+    }
 }

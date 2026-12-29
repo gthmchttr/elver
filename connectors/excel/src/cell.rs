@@ -6,11 +6,13 @@
 //! types are worked out from the cells themselves, as in CSV, and a user can set them with
 //! `types`. A value that does not fit is a bad row, never rounded, cut or turned into null.
 
+use crate::sheet::Stored;
 use elver_files::cursor::Key;
 use elver_files::source::Guess as GuessTrait;
 use elver_files::value::{civil, decimal, Bad, Number, Reader, TextGuess, DAY, NULL_KEY};
 use elver_sdk::protocol::ColumnType as T;
 use elver_sdk::rows::Column;
+use std::borrow::Cow;
 
 /// What a date or time cell is, from its format and value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,37 +33,92 @@ pub struct Moment {
     pub serial: f64,
 }
 
-#[derive(Debug, Clone)]
-pub enum Cell {
+/// What the number format of a cell says its number is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    Number,
+    /// It shows a day, perhaps with a time.
+    Date,
+    /// It shows a time only.
+    Time,
+    Duration,
+    /// A day or a time, which the reader of the old formats does not say.
+    DateTime,
+}
+
+impl Shown {
+    /// The formats that have a number and no code.
+    pub fn builtin(id: &str) -> Self {
+        match id.parse().unwrap_or(0) {
+            14..=17 | 22 | 27..=31 | 36 | 50..=54 | 57..=58 => Self::Date,
+            18..=21 | 32..=35 | 45 | 47 | 55..=56 => Self::Time,
+            46 => Self::Duration,
+            _ => Self::Number,
+        }
+    }
+
+    /// From a code like `yyyy-mm-dd` or `[h]:mm`. Quoted and escaped characters are only shown,
+    /// and so is what is in brackets, but for elapsed hours, minutes and seconds.
+    pub fn of(code: &str) -> Self {
+        let mut chars = code.chars();
+        let (mut date, mut time, mut month) = (false, false, false);
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => _ = chars.find(|c| *c == '"'),
+                '\\' | '_' | '*' => _ = chars.next(),
+                '[' => {
+                    let inside: String = chars.by_ref().take_while(|c| *c != ']').collect();
+                    let unit = inside.chars().next().map(|c| c.to_ascii_lowercase());
+                    let same = |c: char| Some(c.to_ascii_lowercase()) == unit;
+                    if matches!(unit, Some('h' | 'm' | 's')) && inside.chars().all(same) {
+                        return Self::Duration;
+                    }
+                }
+                // Only the first of the four parts, for numbers above zero, matters.
+                ';' => break,
+                'y' | 'Y' | 'd' | 'D' => date = true,
+                'h' | 'H' | 's' | 'S' => time = true,
+                'm' | 'M' => month = true,
+                // General, and the exponent of 0.00E+00.
+                'G' | 'g' | 'E' | 'e' if !date && !time => return Self::Number,
+                _ => {}
+            }
+        }
+        match (date, time, month) {
+            (true, ..) | (false, false, true) => Self::Date,
+            (false, true, _) => Self::Time,
+            _ => Self::Number,
+        }
+    }
+}
+
+/// A cell of a row. Its text is the row's.
+#[derive(Debug, Clone, Copy)]
+pub enum Cell<'a> {
     Empty,
     Bool(bool),
     Int(i64),
     Number(f64),
-    Text(String),
+    Text(&'a str),
     Moment(Moment),
     /// Like `#DIV/0!`, as the file spells it.
-    Error(String),
+    Error(&'a str),
     /// A value that cannot be loaded at all, and why. It is kept so that the row can be
     /// rejected with the reason, and so that other columns of the row still load.
     Bad(Bad),
 }
 
-impl Cell {
-    pub fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
-    }
-
+impl<'a> Cell<'a> {
     /// The plain text of the value, as a `text` column or a saved bad row would have it.
     /// `None` for empty and for a value that cannot be loaded.
-    pub fn shown(&self, utc: bool) -> Option<String> {
+    pub fn shown(&self, utc: bool) -> Option<Cow<'a, str>> {
         Some(match self {
             Self::Empty | Self::Bad(_) => return None,
-            Self::Bool(v) => v.to_string(),
-            Self::Int(v) => v.to_string(),
-            Self::Number(v) => shown_number(*v),
-            Self::Text(v) => v.clone(),
-            Self::Moment(m) => shown_moment(m, utc),
-            Self::Error(v) => v.clone(),
+            Self::Bool(v) => v.to_string().into(),
+            Self::Int(v) => v.to_string().into(),
+            Self::Number(v) => shown_number(*v).into(),
+            Self::Text(v) | Self::Error(v) => (*v).into(),
+            Self::Moment(m) => shown_moment(m, utc).into(),
         })
     }
 
@@ -72,7 +129,7 @@ impl Cell {
             Self::Bool(v) => Value::Bool(*v),
             Self::Int(v) => Value::from(*v),
             Self::Number(v) => serde_json::Number::from_f64(*v).map_or(Value::Null, Value::Number),
-            Self::Text(v) | Self::Error(v) => Value::String(v.clone()),
+            Self::Text(v) | Self::Error(v) => Value::from(*v),
             Self::Moment(m) => Value::String(shown_moment(m, false)),
         }
     }
@@ -170,15 +227,56 @@ const DAYS_1904: i64 = -24_107;
 const MAX_SERIAL_1900: f64 = 2_958_465.0;
 const MAX_SERIAL_1904: f64 = 2_957_003.0;
 
+/// A number as it is written in a workbook.
+pub fn number(text: &str, shown: Shown, is_1904: bool) -> Stored {
+    let text = text.trim();
+    if shown == Shown::Number {
+        // A whole number is kept as one, so that none of its digits is lost.
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.bytes().all(|b| b.is_ascii_digit()) && text != "-0" {
+            if let Ok(v) = text.parse() {
+                return Stored::Int(v);
+            }
+        }
+    }
+    let Ok(v) = text.parse::<f64>() else { return Stored::Bad("a number that cannot be read") };
+    if !v.is_finite() {
+        return Stored::Bad("a number too large to hold");
+    }
+    if shown == Shown::Number {
+        return Stored::Number(v);
+    }
+    let digits = text.split(['e', 'E']).next().unwrap_or_default().bytes();
+    let digits = digits.filter(u8::is_ascii_digit).skip_while(|d| *d == b'0').count();
+    moment(v, is_1904, shown, digits <= 15).map_or_else(Stored::Bad, Stored::Moment)
+}
+
+/// The microseconds of a number of days. A program that writes 15 digits, as LibreOffice does,
+/// is some microseconds off, so a whole millisecond that is that near is what was meant.
+fn micros_of(days: f64, short: bool) -> f64 {
+    let micros = (days * DAY as f64).round();
+    if !short || days == 0.0 {
+        return micros;
+    }
+    let half_unit = 0.5 * 10f64.powi(days.abs().log10().floor() as i32 - 14) * DAY as f64;
+    let whole = (micros / 1000.0).round() * 1000.0;
+    if (days * DAY as f64 - whole).abs() <= half_unit {
+        whole
+    } else {
+        micros
+    }
+}
+
 /// A serial number as a date or time. The 1900 system counts a 29 February 1900 that never was:
-/// serial 59 is 28 February, 60 is that day, and 61 is 1 March.
-pub fn moment(serial: f64, is_1904: bool, duration: bool) -> Result<Moment, Bad> {
+/// serial 59 is 28 February, 60 is that day, and 61 is 1 March. `short`: it was written with 15
+/// digits or fewer.
+pub fn moment(serial: f64, is_1904: bool, shown: Shown, short: bool) -> Result<Moment, Bad> {
     if !serial.is_finite() {
         return Err("a date or time that is not a number");
     }
-    if duration {
-        let micros = (serial * DAY as f64).round();
-        if micros.abs() > i64::MAX as f64 {
+    if shown == Shown::Duration {
+        let micros = micros_of(serial, short);
+        if micros.abs() >= i64::MAX as f64 {
             return Err("a duration too long to hold");
         }
         return Ok(Moment { micros: micros as i64, kind: Kind::Duration, serial });
@@ -190,15 +288,10 @@ pub fn moment(serial: f64, is_1904: bool, duration: bool) -> Result<Moment, Bad>
     if serial >= max + 1.0 {
         return Err("a date after 9999-12-31, which Excel cannot hold");
     }
-    if !is_1904 && (60.0..61.0).contains(&serial) {
+    let total = micros_of(serial, short) as i64;
+    let (days, micros) = (total / DAY, total % DAY);
+    if !is_1904 && days == 60 {
         return Err("29 February 1900, a day that never was but Excel counts");
-    }
-    let whole = serial.floor();
-    let mut micros = ((serial - whole) * DAY as f64).round() as i64;
-    let mut days = whole as i64;
-    if micros >= DAY {
-        micros -= DAY;
-        days += 1;
     }
     // Serial 1 is 1900-01-01 and serial 0 the day before it, shown as 1900-01-00. From
     // 1 March 1900 on, the day that never was is counted, so one more comes off.
@@ -210,7 +303,8 @@ pub fn moment(serial: f64, is_1904: bool, duration: bool) -> Result<Moment, Bad>
         DAYS_1900 - 1
     };
     let date = epoch + days;
-    let kind = if days == 0 {
+    // Less than a day is a time, but the first day of the 1904 system is a day like any other.
+    let kind = if days == 0 && !(is_1904 && shown == Shown::Date) {
         Kind::Time
     } else if micros == 0 {
         Kind::Date
@@ -237,8 +331,10 @@ pub fn date_serial(days: i64) -> Option<f64> {
 pub fn timestamp_serial(micros: i64) -> Option<f64> {
     let days = micros.div_euclid(DAY);
     let serial = date_serial(days)? + micros.rem_euclid(DAY) as f64 / DAY as f64;
-    match moment(serial, false, false) {
-        Ok(back) if back.micros == micros => Some(serial),
+    // As the reader will see it, which depends on how many digits it takes to write.
+    let text = ryu::Buffer::new().format_finite(serial).to_string();
+    match number(&text, Shown::Date, false) {
+        Stored::Moment(back) if back.micros == micros => Some(serial),
         _ => None,
     }
 }
@@ -298,18 +394,24 @@ fn iso_clock(text: &str) -> Option<i64> {
     if !(0..=59).contains(&minute) || !(0..=60).contains(&second) || hour < 0 {
         return None;
     }
-    let mut micros = (hour * 3600 + minute * 60 + second) * 1_000_000;
+    let mut micros = hour.checked_mul(3600)?.checked_add(minute * 60 + second)?;
+    micros = micros.checked_mul(1_000_000)?;
     if let Some(part) = part {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let kept = &part[..part.len().min(6)];
-        if part[kept.len()..].bytes().any(|b| b != b'0') {
-            return None;
-        }
-        micros += kept.parse::<i64>().ok()? * 10i64.pow(6 - kept.len() as u32);
+        micros += fraction(part)?;
     }
-    Some(micros)
+    (micros <= DAY).then_some(micros)
+}
+
+/// The microseconds of the digits after a point. None if there are not only digits, or finer ones.
+fn fraction(digits: &str) -> Option<i64> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (kept, rest) = digits.split_at(digits.len().min(6));
+    if rest.bytes().any(|b| b != b'0') {
+        return None;
+    }
+    Some(kept.parse::<i64>().ok()? * 10i64.pow(6 - kept.len() as u32))
 }
 
 /// A duration as an ODS file spells it, like `PT1H30M` or `P2DT3H`.
@@ -342,15 +444,12 @@ pub fn iso_duration(text: &str) -> Result<Moment, Bad> {
                 };
                 micros += i128::from(whole.parse::<i64>().map_err(|_| bad)?) * each;
                 if let Some(part) = part {
-                    if unit != 'S' || part.is_empty() {
+                    if unit != 'S' {
                         return Err(bad);
                     }
-                    let kept = &part[..part.len().min(6)];
-                    if part[kept.len()..].bytes().any(|b| b != b'0') {
-                        return Err("a duration finer than microseconds");
-                    }
-                    micros += i128::from(kept.parse::<i64>().map_err(|_| bad)?)
-                        * 10i128.pow(6 - kept.len() as u32);
+                    let part = fraction(part)
+                        .ok_or("a duration finer than microseconds, or one that cannot be read")?;
+                    micros += i128::from(part);
                 }
             }
         }
@@ -395,6 +494,8 @@ pub struct Guess {
     time: bool,
     timestamp: bool,
     duration: bool,
+    /// A duration that is no time of day.
+    long: bool,
     text: TextGuess,
     any_text: bool,
     /// Every text is NaN or an infinity, which a number column can hold.
@@ -411,6 +512,7 @@ impl Default for Guess {
             time: false,
             timestamp: false,
             duration: false,
+            long: false,
             text: TextGuess::default(),
             any_text: false,
             special_text: false,
@@ -419,14 +521,14 @@ impl Default for Guess {
 }
 
 impl Guess {
-    pub fn add(&mut self, cell: &Cell) {
+    pub fn add(&mut self, cell: Cell<'_>) {
         match cell {
             Cell::Empty | Cell::Error(_) | Cell::Bad(_) => {}
             Cell::Bool(_) => self.bool = true,
             Cell::Int(_) => self.number = true,
             Cell::Number(v) => {
                 self.number = true;
-                if whole(*v).is_none() {
+                if whole(v).is_none() {
                     self.whole = false;
                 }
             }
@@ -435,14 +537,17 @@ impl Guess {
                     self.special_text = true;
                 }
                 self.any_text = true;
-                self.special_text &= matches!(v.as_str(), "NaN" | "Infinity" | "-Infinity");
+                self.special_text &= matches!(v, "NaN" | "Infinity" | "-Infinity");
                 self.text.add(v.as_bytes());
             }
             Cell::Moment(m) => match m.kind {
                 Kind::Date => self.date = true,
                 Kind::Time => self.time = true,
                 Kind::Timestamp => self.timestamp = true,
-                Kind::Duration => self.duration = true,
+                Kind::Duration => {
+                    self.duration = true;
+                    self.long |= !(0..=DAY).contains(&m.micros);
+                }
             },
         }
     }
@@ -457,6 +562,7 @@ impl GuessTrait for Guess {
         self.time |= other.time;
         self.timestamp |= other.timestamp;
         self.duration |= other.duration;
+        self.long |= other.long;
         self.text.join(&other.text);
         self.special_text = match (self.any_text, other.any_text) {
             (true, true) => self.special_text && other.special_text,
@@ -469,6 +575,9 @@ impl GuessTrait for Guess {
 
     fn ty(&self) -> T {
         let moments = self.date || self.time || self.timestamp || self.duration;
+        if self.long {
+            return T::Text;
+        }
         if self.any_text {
             let text = self.text.ty();
             let others = self.bool || self.number || moments;
@@ -515,7 +624,7 @@ impl GuessTrait for Guess {
     }
 }
 
-fn kind_of(cell: &Cell) -> Bad {
+fn kind_of(cell: &Cell<'_>) -> Bad {
     match cell {
         Cell::Bool(_) => "true or false, unlike the first rows",
         Cell::Int(_) | Cell::Number(_) => "a number, unlike the first rows",
@@ -531,7 +640,7 @@ fn whole(v: f64) -> Option<i64> {
 }
 
 /// The value as a whole number, days or microseconds, for the types that hold those.
-fn as_int(cell: &Cell, reader: &Reader) -> Result<i64, Bad> {
+fn as_int(cell: &Cell<'_>, reader: &Reader) -> Result<i64, Bad> {
     let strict = reader.strict;
     match (&reader.ty, cell) {
         (T::Int16 | T::Int32 | T::Int64, Cell::Int(v)) => Ok(*v),
@@ -543,10 +652,10 @@ fn as_int(cell: &Cell, reader: &Reader) -> Result<i64, Bad> {
             Kind::Time | Kind::Duration => Err("a time, not a date"),
         },
         (T::Date, Cell::Int(v)) if !strict => {
-            Ok(moment(*v as f64, false, false)?.micros.div_euclid(DAY))
+            Ok(moment(*v as f64, false, Shown::DateTime, false)?.micros.div_euclid(DAY))
         }
         (T::Date, Cell::Number(v)) if !strict => {
-            let m = moment(*v, false, false)?;
+            let m = moment(*v, false, Shown::DateTime, false)?;
             if m.micros.rem_euclid(DAY) == 0 && m.kind != Kind::Time {
                 Ok(m.micros.div_euclid(DAY))
             } else {
@@ -561,26 +670,28 @@ fn as_int(cell: &Cell, reader: &Reader) -> Result<i64, Bad> {
             Kind::Date | Kind::Timestamp => Err(kind_of(cell)),
         },
         (T::Time, Cell::Int(v)) if !strict => {
-            Ok(moment(*v as f64, false, false)?.micros.rem_euclid(DAY))
+            Ok(moment(*v as f64, false, Shown::DateTime, false)?.micros.rem_euclid(DAY))
         }
         (T::Time, Cell::Number(v)) if !strict => {
-            Ok(moment(*v, false, false)?.micros.rem_euclid(DAY))
+            Ok(moment(*v, false, Shown::DateTime, false)?.micros.rem_euclid(DAY))
         }
         (T::Timestamp { .. }, Cell::Moment(m)) => match m.kind {
             Kind::Date | Kind::Timestamp => Ok(m.micros),
             Kind::Time | Kind::Duration => Err("a time with no date, not a timestamp"),
         },
         (T::Timestamp { .. }, Cell::Int(v)) if !strict => {
-            Ok(moment(*v as f64, false, false)?.micros)
+            Ok(moment(*v as f64, false, Shown::DateTime, false)?.micros)
         }
-        (T::Timestamp { .. }, Cell::Number(v)) if !strict => Ok(moment(*v, false, false)?.micros),
+        (T::Timestamp { .. }, Cell::Number(v)) if !strict => {
+            Ok(moment(*v, false, Shown::DateTime, false)?.micros)
+        }
         _ => Err(kind_of(cell)),
     }
 }
 
 /// Appends the cell to its column, or nothing at all if it does not fit.
 pub fn read(
-    cell: &Cell,
+    cell: &Cell<'_>,
     reader: &Reader,
     scratch: &mut Vec<u8>,
     out: &mut Column,
@@ -606,9 +717,9 @@ pub fn read(
         T::Json => {
             let shown = match cell {
                 Cell::Moment(_) => {
-                    serde_json::Value::String(cell.shown(false).unwrap_or_default()).to_string()
+                    serde_json::Value::from(cell.shown(false).unwrap_or_default()).to_string()
                 }
-                _ => cell.shown(false).ok_or("a value that cannot be loaded")?,
+                _ => cell.shown(false).ok_or("a value that cannot be loaded")?.into_owned(),
             };
             append_text(out, &shown)
         }
@@ -663,16 +774,18 @@ fn plain_number_text(text: &str) -> String {
     Number::parse(text.as_bytes()).map_or_else(|| text.into(), |n| n.plain())
 }
 
-fn as_float(cell: &Cell, reader: &Reader) -> Result<f64, Bad> {
+fn as_float(cell: &Cell<'_>, reader: &Reader) -> Result<f64, Bad> {
     match cell {
-        Cell::Int(v) => Ok(*v as f64),
+        // A whole number with more digits than a double holds would be rounded.
+        Cell::Int(v) if (*v as f64) as i128 == i128::from(*v) => Ok(*v as f64),
+        Cell::Int(_) => Err("a whole number with more digits than a double holds"),
         Cell::Number(v) => Ok(*v),
         Cell::Moment(m) if !reader.strict => Ok(m.serial),
         _ => Err(kind_of(cell)),
     }
 }
 
-fn as_number_text(cell: &Cell, reader: &Reader) -> Result<String, Bad> {
+fn as_number_text(cell: &Cell<'_>, reader: &Reader) -> Result<String, Bad> {
     match cell {
         Cell::Int(v) => Ok(v.to_string()),
         Cell::Number(v) => Ok(plain_number(*v)),
@@ -793,7 +906,7 @@ fn append_timestamp(out: &mut Column, v: i64) -> Result<(), Bad> {
 
 /// The value of a cursor column, `None` if it is null.
 pub fn key<'a>(
-    cell: &'a Cell,
+    cell: Cell<'a>,
     reader: &Reader,
     scratch: &'a mut Vec<u8>,
 ) -> Result<Option<Key<'a>>, Bad> {
@@ -816,8 +929,8 @@ pub fn key<'a>(
         }
         T::Decimal { .. } | T::NumericText => {
             let text = match cell {
-                Cell::Text(v) => v.clone(),
-                _ => as_number_text(cell, reader)?,
+                Cell::Text(v) => v.into(),
+                _ => as_number_text(&cell, reader)?,
             };
             if let T::Decimal { precision, scale } = reader.ty {
                 decimal(text.as_bytes(), precision, scale)?;
@@ -831,7 +944,7 @@ pub fn key<'a>(
             if let Cell::Text(v) = cell {
                 return Key::parse(reader, v.as_bytes()).map(Some);
             }
-            Ok(Some(Key::Int(as_int(cell, reader)?)))
+            Ok(Some(Key::Int(as_int(&cell, reader)?)))
         }
         _ => Err("a cursor must be a whole number, a decimal, a date, a timestamp or text"),
     }
@@ -843,14 +956,16 @@ mod tests {
 
     #[test]
     fn serials() {
-        let day = |serial, is_1904| moment(serial, is_1904, false).unwrap().micros.div_euclid(DAY);
+        let day = |serial, is_1904| {
+            moment(serial, is_1904, Shown::DateTime, false).unwrap().micros.div_euclid(DAY)
+        };
         assert_eq!(shown_date(day(1.0, false)), "1900-01-01");
         assert_eq!(shown_date(day(59.0, false)), "1900-02-28");
-        assert!(moment(60.0, false, false).is_err());
+        assert!(moment(60.0, false, Shown::DateTime, false).is_err());
         assert_eq!(shown_date(day(61.0, false)), "1900-03-01");
         assert_eq!(shown_date(day(1.0, true)), "1904-01-02");
         assert_eq!(shown_date(day(43831.0, true)), "2024-01-02");
-        assert_eq!(moment(0.5, false, false).unwrap().kind, Kind::Time);
+        assert_eq!(moment(0.5, false, Shown::DateTime, false).unwrap().kind, Kind::Time);
         assert_eq!(date_serial(day(45351.0, false)), Some(45351.0));
         assert_eq!(shown_date(day(45351.0, false)), "2024-02-29");
     }
@@ -900,7 +1015,7 @@ mod tests {
     #[test]
     fn shown_and_json() {
         assert_eq!(Cell::Int(42).shown(false).as_deref(), Some("42"));
-        assert_eq!(Cell::Error("#N/A".into()).shown(false).as_deref(), Some("#N/A"));
+        assert_eq!(Cell::Error("#N/A").shown(false).as_deref(), Some("#N/A"));
         assert_eq!(Cell::Int(42).json(), serde_json::json!(42));
         assert_eq!(shown_number(-0.0), "-0");
         assert_eq!(shown_number(0.0), "0");
@@ -911,13 +1026,13 @@ mod tests {
 
     #[test]
     fn moment_edges() {
-        assert!(moment(f64::NAN, false, false).is_err());
-        assert!(moment(-1.0, false, false).is_err());
-        assert!(moment(3_000_000.0, false, false).is_err());
-        assert_eq!(moment(1.5, false, true).unwrap().micros, 129_600_000_000);
-        assert!(moment(1e300, false, true).is_err());
+        assert!(moment(f64::NAN, false, Shown::DateTime, false).is_err());
+        assert!(moment(-1.0, false, Shown::DateTime, false).is_err());
+        assert!(moment(3_000_000.0, false, Shown::DateTime, false).is_err());
+        assert_eq!(moment(1.5, false, Shown::Duration, false).unwrap().micros, 129_600_000_000);
+        assert!(moment(1e300, false, Shown::Duration, false).is_err());
         // A fraction that rounds up to a whole day carries into the next one.
-        let m = moment(0.9999999999999999, false, false).unwrap();
+        let m = moment(0.9999999999999999, false, Shown::DateTime, false).unwrap();
         assert_eq!(shown_moment(&m, false), "1900-01-01");
         assert_eq!(date_serial(-25_568), None);
         assert!(timestamp_serial(253_402_300_799_999_999).is_none());
@@ -944,16 +1059,16 @@ mod tests {
     fn guesses() {
         let guess = |cells: &[Cell]| {
             let mut guess = Guess::default();
-            cells.iter().for_each(|c| guess.add(c));
+            cells.iter().for_each(|c| guess.add(*c));
             guess.ty()
         };
         let moment = |kind| Cell::Moment(Moment { micros: 0, kind, serial: 1.0 });
-        assert_eq!(guess(&[Cell::Bool(true), Cell::Text("false".into())]), T::Bool);
-        assert_eq!(guess(&[Cell::Int(1), Cell::Text("2".into())]), T::Int64);
-        assert_eq!(guess(&[Cell::Number(1.5), Cell::Text("2".into())]), T::Float64);
-        assert_eq!(guess(&[moment(Kind::Date), Cell::Text("2024-01-02".into())]), T::Date);
+        assert_eq!(guess(&[Cell::Bool(true), Cell::Text("false")]), T::Bool);
+        assert_eq!(guess(&[Cell::Int(1), Cell::Text("2")]), T::Int64);
+        assert_eq!(guess(&[Cell::Number(1.5), Cell::Text("2")]), T::Float64);
+        assert_eq!(guess(&[moment(Kind::Date), Cell::Text("2024-01-02")]), T::Date);
         assert_eq!(
-            guess(&[moment(Kind::Timestamp), Cell::Text("2024-01-02 03:04:05".into())]),
+            guess(&[moment(Kind::Timestamp), Cell::Text("2024-01-02 03:04:05")]),
             T::Timestamp { utc: false }
         );
         assert_eq!(
@@ -961,12 +1076,12 @@ mod tests {
             T::Timestamp { utc: false }
         );
         assert_eq!(guess(&[moment(Kind::Time), moment(Kind::Date)]), T::Text);
-        assert_eq!(guess(&[Cell::Number(1.0), Cell::Text("NaN".into())]), T::Float64);
+        assert_eq!(guess(&[Cell::Number(1.0), Cell::Text("NaN")]), T::Float64);
         assert_eq!(guess(&[Cell::Bool(true), Cell::Number(1.0)]), T::Text);
         // Joining guesses from two files keeps what fits both.
         let (mut a, mut b) = (Guess::default(), Guess::default());
-        a.add(&Cell::Number(1.0));
-        b.add(&Cell::Number(1.5));
+        a.add(Cell::Number(1.0));
+        b.add(Cell::Number(1.5));
         a.join(&b);
         assert_eq!(a.ty(), T::Float64);
     }
@@ -1013,8 +1128,49 @@ mod tests {
         let mut out = column(&T::Text);
         let required = Reader { ty: T::Text, strict: true, nullable: false };
         assert!(read(&Cell::Empty, &required, &mut vec![], &mut out).is_err());
-        assert!(!loads(&Cell::Error("#DIV/0!".into()), T::Text, true));
+        assert!(!loads(&Cell::Error("#DIV/0!"), T::Text, true));
         assert!(!loads(&Cell::Bad("broken"), T::Text, true));
+    }
+
+    #[test]
+    fn number_formats() {
+        for (code, shown) in [
+            ("General", Shown::Number),
+            ("0.00E+00", Shown::Number),
+            ("#,##0;[Red]\\(#,##0\\)", Shown::Number),
+            ("\"d\"0", Shown::Number),
+            ("yyyy-mm-dd", Shown::Date),
+            ("mmm", Shown::Date),
+            ("[$-409]d\\-mmm;@", Shown::Date),
+            ("hh:mm:ss.000", Shown::Time),
+            ("[h]:mm:ss", Shown::Duration),
+            ("[mm]:ss", Shown::Duration),
+        ] {
+            assert_eq!(Shown::of(code), shown, "{code}");
+        }
+        assert_eq!(Shown::builtin("14"), Shown::Date);
+        assert_eq!(Shown::builtin("20"), Shown::Time);
+        assert_eq!(Shown::builtin("46"), Shown::Duration);
+        assert_eq!(Shown::builtin("4"), Shown::Number);
+    }
+
+    #[test]
+    fn numbers_as_they_are_written() {
+        let read = |text| number(text, Shown::Number, false);
+        assert!(matches!(read("9223372036854775807"), Stored::Int(i64::MAX)));
+        assert!(matches!(read("-0"), Stored::Number(v) if v == 0.0 && v.is_sign_negative()));
+        assert!(matches!(read("1e3"), Stored::Number(v) if v == 1000.0));
+        assert!(matches!(read("1e999"), Stored::Bad(_)));
+        assert!(matches!(read("x"), Stored::Bad(_)));
+        // 15 digits are some microseconds off; more are what they say.
+        let micros = |text| match number(text, Shown::Date, false) {
+            Stored::Moment(m) => m.micros.rem_euclid(DAY),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(micros("45356.4375115741"), 37_801_000_000);
+        assert_eq!(micros("45356.43751157407"), 37_801_000_000);
+        assert_eq!(micros("45356.437511574084"), 37_801_000_001);
+        assert!(!loads(&Cell::Int(i64::MAX), T::Float64, true));
     }
 
     #[test]
@@ -1022,19 +1178,15 @@ mod tests {
         let mut scratch = vec![];
         let text = Cell::Number(42.0);
         assert!(matches!(
-            key(&text, &reader(T::Text, true), &mut scratch),
+            key(text, &reader(T::Text, true), &mut scratch),
             Ok(Some(Key::Text("42")))
         ));
         let decimal = Cell::Number(1.5);
-        assert!(key(
-            &decimal,
-            &reader(T::Decimal { precision: 12, scale: 2 }, false),
-            &mut scratch
-        )
-        .is_ok());
-        assert!(key(&Cell::Empty, &reader(T::Int64, true), &mut scratch).unwrap().is_none());
-        assert!(key(&Cell::Bad("broken"), &reader(T::Int64, true), &mut scratch).is_err());
-        assert!(key(&Cell::Error("#N/A".into()), &reader(T::Int64, true), &mut scratch).is_err());
-        assert!(key(&Cell::Bool(true), &reader(T::Bool, true), &mut scratch).is_err());
+        assert!(key(decimal, &reader(T::Decimal { precision: 12, scale: 2 }, false), &mut scratch)
+            .is_ok());
+        assert!(key(Cell::Empty, &reader(T::Int64, true), &mut scratch).unwrap().is_none());
+        assert!(key(Cell::Bad("broken"), &reader(T::Int64, true), &mut scratch).is_err());
+        assert!(key(Cell::Error("#N/A"), &reader(T::Int64, true), &mut scratch).is_err());
+        assert!(key(Cell::Bool(true), &reader(T::Bool, true), &mut scratch).is_err());
     }
 }

@@ -275,7 +275,7 @@ fn a_formula_with_no_result_is_a_bad_row() {
         part.read_to_end(&mut content).unwrap();
         if part.name().unwrap().ends_with("sheet1.xml") {
             let xml = String::from_utf8(content).unwrap();
-            let xml = xml.replace("<v>0</v>", "");
+            let xml = xml.replace("</f><v>0</v>", "</f>");
             content = xml.into_bytes();
         }
         out.start_file(part.name().unwrap().to_string(), options).unwrap();
@@ -590,7 +590,7 @@ fn workbooks_without_an_ending_are_told_by_their_contents() {
     for (name, bytes, part) in [
         ("t.xls", vec![0xD0, 0xCF, 0x11, 0xE0, 0, 0], "Excel"),
         ("t.xlsb", zip_of(&[("xl/workbook.bin", b"junk")]), "Excel"),
-        ("export", zip_of(&[("content.xml", b"junk")]), "OpenDocument"),
+        ("export", zip_of(&[("content.xml", b"junk")]), "damaged"),
         ("export", b"junk".to_vec(), "not a spreadsheet file name"),
     ] {
         let path = dir.path().join(name);
@@ -609,26 +609,6 @@ fn zip_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
         out.write_all(content).unwrap();
     }
     out.finish().unwrap().into_inner()
-}
-
-#[test]
-fn a_stale_used_range_is_refused() {
-    // A dimension far beyond the cells, as cleared formatting leaves behind.
-    let dir = tempdir().unwrap();
-    let mut book = Workbook::new();
-    let sheet = sheet(&mut book, "Sheet1");
-    header(sheet, &["id"]);
-    sheet.write_number(1, 0, 1).unwrap();
-    let bytes = book.save_to_buffer().unwrap();
-    let bytes = rewritten(&bytes, "xl/worksheets/sheet1.xml", |xml| {
-        let start = xml.find("<dimension").unwrap();
-        let end = xml[start..].find("/>").unwrap() + start + 2;
-        format!("{}<dimension ref=\"A1:XFD1048576\"/>{}", &xml[..start], &xml[end..])
-    });
-    let path = dir.path().join("t.xlsx");
-    fs::write(&path, bytes).unwrap();
-    let e = read_with(json!({ "path": path }), "t", 0).unwrap_err();
-    assert!(e.message.contains("clear the formatting"), "{e}");
 }
 
 #[test]

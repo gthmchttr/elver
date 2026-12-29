@@ -58,7 +58,9 @@ fn write_cell(sheet: &mut Worksheet, row: u32, col: u16, ty: &T, cell: &Cell) ->
             None => write_text(sheet, row, col, &text::date(*v)),
         },
         (T::Time, Cell::Int(v)) => {
-            let format = CellFormat::new().set_num_format("hh:mm:ss.000000");
+            // 24:00 is a whole day, which only a format for durations shows as one.
+            let code = if *v == DAY { "[hh]:mm:ss" } else { "hh:mm:ss.000" };
+            let format = CellFormat::new().set_num_format(code);
             sheet
                 .write_number_with_format(row, col, *v as f64 / DAY as f64, &format)
                 .map(|_| ())
@@ -75,7 +77,7 @@ fn write_cell(sheet: &mut Worksheet, row: u32, col: u16, ty: &T, cell: &Cell) ->
                 });
             match serial {
                 Some(serial) => {
-                    let format = CellFormat::new().set_num_format("yyyy-mm-dd hh:mm:ss.000000");
+                    let format = CellFormat::new().set_num_format("yyyy-mm-dd hh:mm:ss.000");
                     sheet
                         .write_number_with_format(row, col, serial, &format)
                         .map(|_| ())
@@ -132,7 +134,7 @@ pub fn workbook(table: &TableDef, rows: &[Row]) -> Result<Vec<u8>> {
 }
 
 /// The rows of one workbook file, as cells of `table`, read with calamine. Blank rows at the
-/// end are in the declared size of the sheet, so that is read too.
+/// end are in the name that Elver gives the area of its table, if there are any.
 pub fn read_workbook(table: &TableDef, bytes: &[u8]) -> Result<(Vec<String>, Vec<Row>)> {
     let mut book: Xlsx<_> = Xlsx::new(Cursor::new(bytes.to_vec())).map_err(failed)?;
     let name = book
@@ -142,13 +144,13 @@ pub fn read_workbook(table: &TableDef, bytes: &[u8]) -> Result<(Vec<String>, Vec
         .or_else(|| book.sheets_metadata().iter().find(|s| s.typ == SheetType::WorkSheet))
         .map(|s| s.name.clone())
         .ok_or_else(|| Error::fatal("no worksheet"))?;
-    let declared = book.worksheet_cells_reader(&name).map(|reader| reader.dimensions().end).ok();
+    let area = book.defined_names().iter().find(|(n, _)| n == "_elver_table");
+    let last_row = area.and_then(|(_, range)| range.rsplit_once('$')?.1.parse::<usize>().ok());
     let range = book.worksheet_range(&name).map_err(failed)?;
-    let (start_row, start_col) = range.start().unwrap_or((0, 0));
-    let (mut height, mut width) = (range.height(), range.width());
-    if let Some((end_row, end_col)) = declared {
-        height = height.max((end_row as usize + 1).saturating_sub(start_row as usize));
-        width = width.max((end_col as usize + 1).saturating_sub(start_col as usize));
+    let start_row = range.start().unwrap_or((0, 0)).0;
+    let (mut height, width) = (range.height(), range.width());
+    if let Some(last_row) = last_row {
+        height = height.max(last_row.saturating_sub(start_row as usize));
     }
     if height == 0 {
         return Err(Error::fatal("no header"));
@@ -204,6 +206,7 @@ fn read_cell(ty: &T, data: &Data) -> Result<Cell> {
             let serial = v.as_f64();
             match ty {
                 T::Date => Cell::Int(serial_days(serial)),
+                T::Time if v.is_duration() => Cell::Int((serial * DAY as f64).round() as i64),
                 T::Time => Cell::Int((serial.fract() * DAY as f64).round() as i64),
                 T::Timestamp { .. } => {
                     let days = serial_days(serial);
