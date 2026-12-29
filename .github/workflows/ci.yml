@@ -31,6 +31,8 @@ jobs:
         with: { workspaces: core }
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # What only connectors turn on.
+      - run: cargo clippy --locked --all-targets -p elver-files --features typed -- -D warnings
 
   test:
     strategy:

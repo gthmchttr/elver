@@ -6,13 +6,12 @@ use crate::geo::{self, Geometry, Seen};
 use crate::input::Input;
 use elver_files::out::Out;
 use elver_files::sink::{self, Input as From, Part};
+use elver_files::typed::{arrow_schema, filled};
 use elver_files::write::Target;
-use elver_sdk::arrow::array::{new_null_array, Array, ArrayRef, AsArray};
-use elver_sdk::arrow::compute::{cast_with_options, CastOptions};
-use elver_sdk::arrow::datatypes::{DataType, Schema as ArrowSchema, SchemaRef};
+use elver_sdk::arrow::array::{Array, AsArray};
+use elver_sdk::arrow::datatypes::{DataType, SchemaRef};
 use elver_sdk::arrow::record_batch::RecordBatch;
-use elver_sdk::convert::to_arrow;
-use elver_sdk::protocol::{ColumnType, ErrorClass, Schema};
+use elver_sdk::protocol::{ColumnType, ErrorClass};
 use elver_sdk::{Error, Result};
 use parquet::arrow::arrow_writer::{
     compute_leaves, ArrowColumnWriter, ArrowRowGroupWriterFactory, ArrowWriter,
@@ -35,19 +34,6 @@ pub struct Format {
     /// The column that holds WKB geometries, if files are to say so. Bad rows have no such
     /// column, so the errors sink clears this.
     pub geometry: Option<Geometry>,
-}
-
-/// The types as Arrow has them. The library makes a JSON column of one that says so completely.
-fn arrow(fields: Vec<elver_sdk::protocol::Field>) -> SchemaRef {
-    let schema = to_arrow(&Schema { fields });
-    let fields = schema.fields().iter().map(|f| {
-        let mut metadata = f.metadata().clone();
-        if f.extension_type_name() == Some("arrow.json") {
-            metadata.insert("ARROW:extension:metadata", String::new());
-        }
-        f.as_ref().clone().with_metadata(metadata)
-    });
-    Arc::new(ArrowSchema::new(fields.collect::<Vec<_>>()))
 }
 
 impl sink::Format for Format {
@@ -84,7 +70,7 @@ impl sink::Format for Format {
                 })
             }
         };
-        let schema = arrow(part.fields);
+        let schema = arrow_schema(part.fields);
         let properties = WriterProperties::builder()
             .set_compression(self.compression)
             .set_created_by(PROGRAM.into())
@@ -256,17 +242,6 @@ impl Lane {
     }
 }
 
-/// A column as the file has it, which may be wider than what arrives, or not arrive at all.
-fn fill(target: &Target, to: &DataType, batch: &RecordBatch) -> Result<ArrayRef> {
-    let Some(i) = target.from else { return Ok(new_null_array(to, batch.num_rows())) };
-    let column = batch.column(i);
-    if column.data_type() == to {
-        return Ok(column.clone());
-    }
-    let options = CastOptions { safe: false, ..CastOptions::default() };
-    cast_with_options(column, to, &options).map_err(|e| Error::fatal(e.to_string()))
-}
-
 impl sink::Lane for Lane {
     fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         let body = self.body.clone();
@@ -310,9 +285,7 @@ impl sink::Lane for Lane {
             }
         }
         let fields = body.schema.fields();
-        let columns = body.columns.iter().zip(fields);
-        let columns: Vec<_> =
-            columns.map(|(c, f)| fill(c, f.data_type(), batch)).collect::<Result<_>>()?;
+        let columns = filled(&body.columns, &body.schema, batch)?;
         let mut at = 0;
         while at < batch.num_rows() {
             if self.rows == 0 {

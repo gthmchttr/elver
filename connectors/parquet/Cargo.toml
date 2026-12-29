@@ -15,7 +15,7 @@ unsafe_code = "forbid"
 
 [dependencies]
 bytes = "1"
-elver-files = { path = "../../core/files" }
+elver-files = { path = "../../core/files", features = ["typed"] }
 elver-sdk = { path = "../../core/sdk" }
 # The same version as Arrow in the SDK.
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "brotli", "crc", "flate2-zlib-rs", "lz4", "simdutf8", "snap", "zstd"] }

@@ -1,14 +1,13 @@
 //! Parquet files as a source and a sink. See README.md for how files and streams belong together.
 
 mod config;
-mod convert;
 mod geo;
 mod input;
-mod nested;
 mod sink;
 mod source;
 
 use elver_files::settings::{Find, Place, Writing};
+use elver_files::typed::{Files, Nanoseconds};
 use elver_sdk::protocol::Capabilities;
 use elver_sdk::{serve, Config, Connector, Error, Result, Sink, Source};
 use parquet::errors::ParquetError;
@@ -31,7 +30,7 @@ impl Connector for Parquet {
         elver_files::capabilities(config::source_settings(), config::sink_settings())
     }
     fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
-        Ok(Box::new(source::Parquet(Find::each(config, config::nanoseconds)?)))
+        Ok(Box::new(Files::<source::Parquet>::new(Find::each(config, Nanoseconds::read)?)))
     }
     fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
         Writing::sink(config, config::sink)

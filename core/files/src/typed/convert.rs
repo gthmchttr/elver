@@ -1,7 +1,6 @@
 //! From the types a file may have to those of Elver.
 
-use crate::config::Nanoseconds;
-use crate::nested;
+use super::{nested, Nanoseconds};
 use elver_sdk::arrow::array::*;
 use elver_sdk::arrow::compute::{cast_with_options, CastOptions};
 use elver_sdk::arrow::datatypes::*;
@@ -66,17 +65,6 @@ pub fn column_type(field: &Field, nanoseconds: Nanoseconds) -> Result<ColumnType
             return Err(Error::new(ErrorClass::Schema, why));
         }
     })
-}
-
-/// The type both fit into, if there is one.
-pub fn common(a: &ColumnType, b: &ColumnType) -> Option<ColumnType> {
-    if a.holds(b) {
-        Some(a.clone())
-    } else if b.holds(a) {
-        Some(b.clone())
-    } else {
-        None
-    }
 }
 
 /// A converted column. Values that did not fit are null in it.

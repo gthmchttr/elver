@@ -11,6 +11,7 @@
 //! - [`text`]: writing formats made of rows.
 //! - [`sink`]: loads that become visible in one step, and survive a crash at any moment.
 //! - [`value`]: every type from text and to text, exactly.
+//! - `typed` (a feature): sources whose files say their types, and Arrow data both ways.
 //!
 //! [`capabilities`], [`Find::each`](settings::Find::each) and [`Writing`](settings::Writing) with its
 //! `sink` and `errors` are what a [`Connector`](elver_sdk::Connector) returns.
@@ -29,6 +30,8 @@ pub mod source;
 mod store;
 pub mod text;
 mod tree;
+#[cfg(feature = "typed")]
+pub mod typed;
 pub mod value;
 pub mod write;
 

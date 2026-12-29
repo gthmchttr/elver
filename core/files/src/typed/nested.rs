@@ -1,8 +1,8 @@
 //! Lists, structs and maps as JSON text.
 
-use crate::config::Nanoseconds;
-use crate::convert::{column_type, convert, Converted};
-use elver_files::write::{Cells, Target};
+use super::convert::{column_type, convert, Converted};
+use super::Nanoseconds;
+use crate::write::{Cells, Target};
 use elver_sdk::arrow::array::*;
 use elver_sdk::arrow::compute::cast;
 use elver_sdk::arrow::datatypes::*;

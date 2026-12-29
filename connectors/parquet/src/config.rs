@@ -2,7 +2,8 @@
 
 use crate::geo::Geometry;
 use crate::sink::Format;
-use elver_files::settings::{parse, Compress, Find, Place, Writing};
+use elver_files::settings::{parse, Place, Writing};
+use elver_files::typed;
 use elver_sdk::protocol::{Setting, SettingKind};
 use elver_sdk::{Error, Result};
 use parquet::basic::{Compression, GzipLevel, ZstdLevel};
@@ -16,22 +17,8 @@ fn choice(options: &[&str]) -> SettingKind {
 }
 
 pub fn source_settings() -> Vec<Setting> {
-    let nanoseconds = Setting::optional(
-        "nanoseconds",
-        choice(&["error", "cut", "text"]),
-        "times finer than a microsecond: error refuses the row, cut drops the last digits, text \
-         loads all times of such columns as text",
-    )
-    .default("error");
-    let key = Find::typing(false).into_iter().filter(|s| s.name == "key");
-    let which = Find::which("data/orders-*.parquet").into_iter().map(|s| match s.name.as_str() {
-        "path" => {
-            let help = "a file, a folder, or a pattern like data/orders-*.parquet";
-            Setting::required("path", SettingKind::Text, help)
-        }
-        _ => s,
-    });
-    which.chain(key).chain([nanoseconds]).collect()
+    let path = "a file, a folder, or a pattern like data/orders-*.parquet";
+    typed::source_settings("data/orders-*.parquet", Some(path))
 }
 
 pub fn sink_settings() -> Vec<Setting> {
@@ -58,23 +45,6 @@ pub fn sink_settings() -> Vec<Setting> {
         ),
     ];
     [own, Place::layout()].concat()
-}
-
-/// What to do with a time that microseconds cannot hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Nanoseconds {
-    Error,
-    Cut,
-    Text,
-}
-
-pub fn nanoseconds(config: &Value) -> Result<Nanoseconds> {
-    #[derive(Deserialize)]
-    struct Raw {
-        nanoseconds: Nanoseconds,
-    }
-    Ok(parse::<Raw>(config)?.nanoseconds)
 }
 
 #[derive(Deserialize)]
@@ -145,16 +115,6 @@ pub fn sink(config: &Value) -> Result<Writing<Format>> {
         },
         row_group_rows: raw.row_group_rows,
     };
-    // Files are never compressed as a whole.
-    let mut config = config.clone();
-    if let Some(all) = config.as_object_mut() {
-        all.remove("compression");
-    }
-    let place = Place::new(&config, &ENDINGS)?;
-    if place.compression != Compress::None {
-        return Err(Error::config(
-            "path cannot end in .gz or .zst: Parquet compresses inside the file, see compression",
-        ));
-    }
+    let place = typed::place(config, &ENDINGS, "Parquet")?;
     Ok(Writing { place, format })
 }

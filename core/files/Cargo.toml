@@ -11,6 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# For formats whose files say the types of their columns, see `typed`.
+typed = []
+
 [dependencies]
 bytes = "1"
 elver-cloud = { path = "../cloud", version = "0.0.1" }
