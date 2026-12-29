@@ -292,6 +292,9 @@ fn the_first_copy_is_made_of_changes() {
     let e = driver::plan(&source, 0, ReadSpec { columns: Some(vec!["v".into()]), ..spec(1) });
     let e = e.unwrap_err();
     assert!(e.class == ErrorClass::Config && e.message.contains("\"id\""), "{e}");
+    let window = Window { cursor: "id".into(), lower: None, upper: None, include_nulls: false };
+    let e = driver::plan(&source, 0, ReadSpec { window: Some(window), ..spec(1) }).unwrap_err();
+    assert!(e.class == ErrorClass::Config && e.message.contains("window"), "{e}");
 }
 
 /// For the server, these are the same key.

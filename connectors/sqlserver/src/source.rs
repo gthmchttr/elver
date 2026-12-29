@@ -635,6 +635,9 @@ impl Snapshot for View {
         let (index, stream) = (stream, self.stream(stream)?);
         let key = stream.relation.primary_key.clone();
         let schema = stream.schema(&spec.columns)?;
+        if self.changes.is_some() && spec.window.is_some() {
+            return Err(Error::config("changes cannot be narrowed to a window of a cursor"));
+        }
         let is_missing = |k: &&String| schema.fields.iter().all(|f| f.name != **k);
         if let Some(k) = key.iter().find(is_missing).filter(|_| self.changes.is_some()) {
             return Err(Error::config(format!(

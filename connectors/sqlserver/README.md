@@ -100,6 +100,8 @@ GRANT VIEW CHANGE TRACKING ON dbo.orders TO loader;
 
 - **Each table needs a primary key.** Views and tables in memory cannot be tracked.
 - **The server only remembers which rows changed,** not every value they had. Several changes of a row between two loads arrive as one, with the row as it is now. For the same reason, a history (`write: append`) lacks what was in between.
+- **A history begins with the first copy.** Each row has `_elver_deleted` and `_elver_seq`, and the one with the highest `_elver_seq` is the newest of its key. A deleted row has only its key. So the target must be a new table, or one that was a history from the start.
+- If `columns` are chosen, the primary key must be among them.
 - **Load more often than the server forgets.** After `CHANGE_RETENTION`, the position is lost and everything must be read again.
 - `where` is refused here, as a row that an update moves out of it would stay in the destination.
 - Use `together: true` for tables that belong together. Then each commit holds whole transactions.
