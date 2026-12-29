@@ -13,6 +13,7 @@ use elver_sdk::protocol::{
     SEQUENCE,
 };
 use elver_sdk::reject::json_object;
+use elver_sdk::rows::Column as Builder;
 use elver_sdk::sql::{condition, cuts, quote, Cursor, Table, Where};
 use elver_sdk::{
     ByStream, Cancel, Error, ErrorClass, LaneWriter, Raw, Reject, Result, Snapshot, Source,
@@ -567,9 +568,12 @@ impl View {
         stream: &Stream,
         sql: &str,
         schema: &SchemaRef,
+        copied: Option<i64>,
         out: &mut LaneWriter,
     ) -> Result<()> {
         let fields = schema.fields();
+        // What says that a row is a change does not come from the server then.
+        let sent = fields.len() - if copied.is_some() { 2 } else { 0 };
         let mut is_text = vec![];
         let mut readers = vec![];
         for field in fields {
@@ -589,7 +593,7 @@ impl View {
         db.rows(sql, &[], |row| {
             values.clear();
             values.extend(row);
-            if values.len() != fields.len() {
+            if values.len() != sent {
                 return Err(garbled());
             }
             let mut bad = None;
@@ -602,6 +606,12 @@ impl View {
                         break;
                     }
                 }
+            }
+            if let (Some(number), [.., Builder::Bool(deleted), Builder::Int64(numbers)]) =
+                (copied, rows.columns())
+            {
+                deleted.append_value(false);
+                numbers.append_value(number);
             }
             let missing = || rows.missing().map(|i| Reject::missing(fields[i].name()));
             let Some(mut reject) = bad.or_else(missing) else { return rows.end_row() };
@@ -623,6 +633,15 @@ impl Snapshot for View {
 
     fn plan(&self, stream: usize, spec: &ReadSpec) -> Result<StreamPlan> {
         let (index, stream) = (stream, self.stream(stream)?);
+        let key = stream.relation.primary_key.clone();
+        let schema = stream.schema(&spec.columns)?;
+        let is_missing = |k: &&String| schema.fields.iter().all(|f| f.name != **k);
+        if let Some(k) = key.iter().find(is_missing).filter(|_| self.changes.is_some()) {
+            return Err(Error::config(format!(
+                "{} is read as changes, so key column {k:?} is needed",
+                stream.relation.table.label()
+            )));
+        }
         let statements = match self.changes.as_ref().and_then(|c| c.since(index)) {
             Some(since) => since.statements(stream, &spec.columns)?,
             None => self.partitions(stream, spec)?,
@@ -632,9 +651,9 @@ impl Snapshot for View {
             descriptor: json!({ "sql": sql }),
         };
         Ok(StreamPlan {
-            schema: stream.schema(&spec.columns)?,
-            changes: self.changes.as_ref().is_some_and(|c| c.since(index).is_some()),
-            key: stream.relation.primary_key.clone(),
+            schema,
+            changes: self.changes.is_some(),
+            key,
             partitions: statements.into_iter().enumerate().map(partition).collect(),
         })
     }
@@ -650,7 +669,8 @@ impl Snapshot for View {
         let sql = partition.descriptor.get("sql").and_then(Value::as_str);
         let sql = sql.ok_or_else(|| Error::fatal("unreadable partition"))?;
         let stream = self.stream(stream)?;
-        self.pool.with(cancel, |db| self.copy(db, stream, sql, &schema, out))
+        let copied = self.changes.as_ref().and_then(|c| c.copied());
+        self.pool.with(cancel, |db| self.copy(db, stream, sql, &schema, copied, out))
     }
 
     /// The runner may still take long to commit. Do not keep the server from cleaning up until then.

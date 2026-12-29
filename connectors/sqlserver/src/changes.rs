@@ -18,6 +18,7 @@ use elver_sdk::sql::{quote, Table};
 use elver_sdk::{Error, ErrorClass, Result, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 pub const NOT_NARROWED: &str = "changes cannot be narrowed by `where`, because a row that an \
                                 update moves out of it would stay in the destination; read with a \
@@ -31,6 +32,8 @@ const OTHER: &str =
 struct Position {
     /// Everything up to this count was read.
     version: i64,
+    /// The number of a change is twice its count, and this much more.
+    offset: i64,
     /// Changes when a backup of the database is restored.
     fork: String,
     /// Each as text. The position is stored for every stream, and held in memory as JSON values,
@@ -188,6 +191,8 @@ impl Tracking {
 pub struct Changes {
     /// For each stream, unless this is the first read, which takes all rows.
     since: Vec<Since>,
+    /// The number of all rows of a first read. Every later change has a higher one.
+    copied: i64,
     end: ReadEnd,
 }
 
@@ -198,7 +203,9 @@ pub struct Since {
     after: i64,
     upto: i64,
     /// Whether there are more after that.
-    more: bool,
+    is_cut: bool,
+    /// As in the position.
+    offset: i64,
 }
 
 fn number(db: &mut Connection, sql: &str) -> Result<Option<i64>> {
@@ -276,6 +283,12 @@ fn find(
         }
     }
 
+    // With the time as its number, a copy after a lost position is newer than all that was read
+    // before, even if the server counts from the start again.
+    let copied = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let copied = copied.map_or(0, |t| t.as_micros() as i64);
+    let offset = known.map_or(copied - now * 2 - 1, |p| p.offset);
+
     let mut since = vec![];
     let mut upto = now;
     if let Some((position, past)) = past {
@@ -306,7 +319,8 @@ fn find(
             id: s.relation.id,
             after: position.version,
             upto,
-            more: upto < now,
+            is_cut: upto < now,
+            offset,
         };
         since = streams.iter().map(one).collect();
     }
@@ -320,10 +334,10 @@ fn find(
         serde_json::to_string(&Past { schema, name, log, since, modified, columns })
             .map_err(|e| Error::fatal(format!("cannot write the position: {e}")))
     });
-    let position = Position { version: upto, fork, tables: tables.collect::<Result<_>>()? };
+    let position = Position { version: upto, offset, fork, tables: tables.collect::<Result<_>>()? };
     let position = serde_json::to_value(position)
         .map_err(|e| Error::fatal(format!("cannot write the position: {e}")))?;
-    Ok(Changes { since, end: ReadEnd { position: Some(position), more: upto < now } })
+    Ok(Changes { since, copied, end: ReadEnd { position: Some(position), more: upto < now } })
 }
 
 /// Fails if a table has changes since `version` that its log does not show.
@@ -399,6 +413,11 @@ impl Changes {
         self.since.get(stream)
     }
 
+    /// The number of every row, if the streams are read as a whole.
+    pub fn copied(&self) -> Option<i64> {
+        self.since.is_empty().then_some(self.copied)
+    }
+
     pub fn end(&self, db: &mut Connection) -> Result<ReadEnd> {
         for since in &self.since {
             if oldest(db, since.id)? > since.after {
@@ -421,9 +440,9 @@ impl Changes {
 impl Since {
     /// Statements that together read the changes.
     ///
-    /// The number of a change is its count twice, plus one. For the database `a`, `A` and `a ` are
-    /// the same key, but not where the row goes. So where a key is written in another way now, which
-    /// the log shows, the row is also deleted under its old name, right before.
+    /// The number of a change comes from its count twice, plus one. For the database `a`, `A` and
+    /// `a ` are the same key, but not where the row goes. So where a key is written in another way
+    /// now, which the log shows, the row is also deleted under its old name, right before.
     /// The log only shows the first way since a count. So if there are more changes than are read
     /// now, a row that has some on both sides is deleted if it is written in another way by then.
     pub fn statements(&self, stream: &Stream, names: &Option<Vec<String>>) -> Result<Vec<String>> {
@@ -451,8 +470,9 @@ impl Since {
         });
         let mut statements = vec![format!(
             "SELECT {}, CAST(CASE WHEN t.{first} IS NULL THEN 1 ELSE 0 END AS bit), \
-             c.SYS_CHANGE_VERSION * 2 + 1 {}",
+             c.SYS_CHANGE_VERSION * 2 + CAST({} AS bigint) {}",
             now.collect::<Vec<_>>().join(", "),
+            self.offset + 1,
             from("LEFT")
         )];
         let bytes = |alias: &str, c: &Column| format!("CAST({} AS varbinary(max))", of(alias, c));
@@ -475,19 +495,22 @@ impl Since {
             });
             let before = before.collect::<Vec<_>>().join(", ");
             statements.push(format!(
-                "SELECT {before}, CAST(1 AS bit), c.SYS_CHANGE_VERSION * 2 {} AND ({differs})",
+                "SELECT {before}, CAST(1 AS bit), c.SYS_CHANGE_VERSION * 2 + CAST({} AS bigint) \
+                 {} AND ({differs})",
+                self.offset,
                 from("INNER")
             ));
-            if self.more {
+            if self.is_cut {
                 statements.push(format!(
-                    "SELECT {before}, CAST(1 AS bit), CAST({1} AS bigint) * 2 \
+                    "SELECT {before}, CAST(1 AS bit), CAST({4} AS bigint) \
                      FROM CHANGETABLE(CHANGES {table}, {0}) AS c \
                      JOIN CHANGETABLE(CHANGES {table}, {1}) AS t ON {same} \
                      WHERE {2} AND {3} AND ({differs})",
                     self.after,
                     self.upto,
                     first_way("c"),
-                    first_way("t")
+                    first_way("t"),
+                    self.upto * 2 + self.offset
                 ));
             }
         }
@@ -527,7 +550,7 @@ mod tests {
         for odd in [serde_json::json!({"lsn": "0/0"}), serde_json::json!(5)] {
             assert_eq!(read_position(&odd).unwrap_err().class, ErrorClass::PositionLost);
         }
-        let odd = serde_json::json!({"version": 1, "fork": "", "tables": ["{}"]});
+        let odd = serde_json::json!({"version": 1, "offset": 0, "fork": "", "tables": ["{}"]});
         assert_eq!(read_position(&odd).unwrap_err().class, ErrorClass::PositionLost);
     }
 }

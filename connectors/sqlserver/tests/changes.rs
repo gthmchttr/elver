@@ -5,6 +5,7 @@ mod support;
 use elver_sdk::protocol::*;
 use elver_testkit::data::{Cell, Row};
 use elver_testkit::driver::{self, discover};
+use elver_testkit::Load;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -34,7 +35,7 @@ fn resume(db: &Database, position: &Option<Value>, max_rows: Option<u64>) -> Res
 
 fn start(db: &Database) -> Option<Value> {
     let first = resume(db, &None, None).unwrap();
-    assert!(!first.changes && !first.end.more);
+    assert!(first.changes && !first.end.more);
     first.end.position
 }
 
@@ -124,25 +125,26 @@ fn deleted(key: Cell, others: usize, sequence: i64) -> Row {
 fn each_row_arrives_once_as_it_is_now() {
     let db = tracked("id int PRIMARY KEY, v nvarchar(9), big nvarchar(max)");
     db.run("INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', NULL), (3, 'c', NULL)");
-    let position = start(&db);
+    let first = resume(&db, &None, None).unwrap();
+    let Cell::Int(copied) = first.rows[0][4] else { panic!() };
     db.run(
         "UPDATE t SET v = 'b1' WHERE id = 2;\nUPDATE t SET v = 'b2' WHERE id = 2;\n\
          DELETE FROM t WHERE id = 3;\nINSERT INTO t VALUES (4, 'd', 'y');\n\
          INSERT INTO t VALUES (5, 'e', NULL);\nDELETE FROM t WHERE id = 5",
     );
-    let got = resume(&db, &position, None).unwrap();
+    let got = resume(&db, &first.end.position, None).unwrap();
     assert!(got.changes && !got.end.more);
     let mut rows = got.rows;
     rows.sort_by_key(|r| format!("{:?}", r[0]));
     let live = |id, v: &str, big: Cell, sequence| {
         vec![Cell::Int(id), Cell::text(v), big, Cell::Bool(false), Cell::Int(sequence)]
     };
-    // The first transaction was the insert, and tracking counts from there.
+    // Two for each transaction since the copy.
     let expected = [
-        live(2, "b2", Cell::Null, 7),
-        deleted(Cell::Int(3), 2, 9),
-        live(4, "d", Cell::text("y"), 11),
-        deleted(Cell::Int(5), 2, 15),
+        live(2, "b2", Cell::Null, copied + 4),
+        deleted(Cell::Int(3), 2, copied + 6),
+        live(4, "d", Cell::text("y"), copied + 8),
+        deleted(Cell::Int(5), 2, copied + 12),
     ];
     assert_eq!(rows, expected);
     let next = got.end.position;
@@ -170,6 +172,126 @@ fn a_limit_ends_between_two_transactions() {
         (position, more) = (got.end.position, got.end.more);
     }
     assert_eq!(sizes, [6, 6, 3]);
+}
+
+/// Loads the changes of `t` into `copy`, in another database, as a run of Elver does.
+fn load(from: &Database, to: &Database, mode: WriteMode, run: &str) -> Result<u64> {
+    let lanes = Lanes::new();
+    let load = Load {
+        source: &connector(Role::Source, &from.settings()),
+        sink: &connector(Role::Sink, &to.settings()),
+        streams: &[stream("t")],
+        run_id: run,
+        mode,
+        resume: Some(None),
+        partitions: 4,
+        max_rejected: 0,
+        lanes: lanes.path(),
+    };
+    load.run().map(|loaded| loaded.receipts[0].rows)
+}
+
+#[test]
+fn a_history_goes_on_after_the_first_copy() {
+    let (db, to) = (tracked("id int PRIMARY KEY, v nvarchar(9) NOT NULL"), Database::new());
+    db.run("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    let history = "SELECT id, v, _elver_deleted FROM t ORDER BY id, _elver_seq";
+    let newest = "SELECT id, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY id \
+                  ORDER BY _elver_seq DESC) AS n FROM t) AS t WHERE n = 1 AND _elver_deleted = 0 \
+                  ORDER BY id";
+    assert_eq!(load(&db, &to, WriteMode::Append, "1").unwrap(), 3);
+    db.run(
+        "INSERT INTO t VALUES (4, 'd');\nUPDATE t SET v = 'b2' WHERE id = 2;\n\
+         DELETE FROM t WHERE id = 3",
+    );
+    assert_eq!(load(&db, &to, WriteMode::Append, "2").unwrap(), 3);
+    assert_eq!(load(&db, &to, WriteMode::Append, "3").unwrap(), 0);
+    let row = |id: &str, v: Option<&str>, deleted: &str| {
+        vec![Some(id.to_string()), v.map(String::from), Some(deleted.to_string())]
+    };
+    let mut expected = vec![
+        row("1", Some("a"), "0"),
+        row("2", Some("b"), "0"),
+        row("2", Some("b2"), "0"),
+        row("3", Some("c"), "0"),
+        row("3", None, "1"),
+        row("4", Some("d"), "0"),
+    ];
+    assert_eq!(to.rows(history), expected);
+    assert_eq!(to.rows(newest), db.rows("SELECT id, v FROM t ORDER BY id"));
+
+    // The position is lost, and the count begins again, below what the history has.
+    db.run(&format!(
+        "ALTER TABLE t DISABLE CHANGE_TRACKING;\n\
+         ALTER DATABASE {0} SET CHANGE_TRACKING = OFF;\n\
+         ALTER DATABASE {0} SET CHANGE_TRACKING = ON;\nALTER TABLE t ENABLE CHANGE_TRACKING;\n\
+         UPDATE t SET v = 'a2' WHERE id = 1",
+        db.name
+    ));
+    let e = load(&db, &to, WriteMode::Append, "4").unwrap_err();
+    assert_eq!(e.class, ErrorClass::PositionLost, "{e}");
+    to.run("DELETE FROM _etl_commits");
+    assert_eq!(load(&db, &to, WriteMode::Append, "5").unwrap(), 3);
+    db.run("UPDATE t SET v = 'a3' WHERE id = 1");
+    assert_eq!(load(&db, &to, WriteMode::Append, "6").unwrap(), 1);
+    expected.insert(1, row("1", Some("a2"), "0"));
+    expected.insert(2, row("1", Some("a3"), "0"));
+    assert_eq!(to.rows(&format!("{history} OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY")), expected[..3]);
+    assert_eq!(to.rows(newest), db.rows("SELECT id, v FROM t ORDER BY id"));
+}
+
+#[test]
+fn a_merge_goes_on_after_the_first_copy() {
+    for exists in [false, true] {
+        let columns = "id int PRIMARY KEY, v nvarchar(9)";
+        let (db, to) = (tracked(columns), Database::new());
+        db.run("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+        if exists {
+            to.run(&format!("CREATE TABLE t ({columns});\nINSERT INTO t VALUES (2, 'old')"));
+        }
+        for (run, change) in [
+            ("1", ""),
+            ("2", "INSERT INTO t VALUES (4, 'd')"),
+            ("3", "UPDATE t SET v = 'b2' WHERE id = 2;\nDELETE FROM t WHERE id = 3"),
+            ("4", ""),
+        ] {
+            db.run(change);
+            load(&db, &to, WriteMode::Merge, run).unwrap();
+            let rows = "SELECT * FROM t ORDER BY id";
+            assert_eq!(to.rows(rows), db.rows(rows), "run {run}, exists: {exists}");
+        }
+    }
+}
+
+#[test]
+fn the_first_copy_is_made_of_changes() {
+    let db = tracked("id int PRIMARY KEY, v nvarchar(9), w int");
+    db.run(
+        "INSERT INTO t SELECT n, N'x', n FROM (SELECT TOP (150000) ROW_NUMBER() OVER \
+         (ORDER BY (SELECT 1)) AS n FROM sys.all_columns AS a, sys.all_columns AS b) AS n;\n\
+         UPDATE t SET v = CAST(0x00D8 AS nvarchar(9)) WHERE id = 7",
+    );
+    let source = connector(Role::Source, &db.settings());
+    let first = ReadMode::Resume { position: None, max_rows: None };
+    open(&source, &["t"], None, first.clone()).unwrap();
+    let columns = Some(vec!["v".to_string(), "id".into()]);
+    let wanted = ReadSpec { columns, max_rejected: 1, ..spec(4) };
+    let plan = plan(&source, 0, wanted).unwrap();
+    assert!(plan.changes && plan.partitions.len() > 1);
+    let (rows, rejected) = read(&source, 0, &plan).unwrap();
+    assert_eq!((rows.len(), rejected.count), (149_999, 1));
+    let number = rows[0][3].clone();
+    let mut ids = BTreeSet::new();
+    for row in &rows {
+        assert_eq!(row[2..], [Cell::Bool(false), number.clone()]);
+        ids.insert(format!("{:?}", row[1]));
+    }
+    assert_eq!(ids.len(), rows.len());
+
+    open(&source, &["t"], None, first).unwrap();
+    let e = driver::plan(&source, 0, ReadSpec { columns: Some(vec!["v".into()]), ..spec(1) });
+    let e = e.unwrap_err();
+    assert!(e.class == ErrorClass::Config && e.message.contains("\"id\""), "{e}");
 }
 
 /// For the server, these are the same key.
