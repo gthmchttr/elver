@@ -79,12 +79,16 @@ key: { orders: id, items: [order_id, line] }
 
 ### The table in a sheet
 
-The table is the sheet's used range: from its first row and column with something in them to
-its last, including the blank rows and columns the sheet declares at the end. So a table that
-starts at `C3` is found there, blank rows inside it are rows of nulls, and trailing blank
-rows are rows too. Formatting left far beyond the table makes the used range that large;
-clear it, or copy the table to a new sheet. `skip_rows` counts from the top of the used
-range, above the header, for titles and the like.
+The table goes from the first row and column of the sheet with something in them to the last.
+So a table that starts at `C3` is found there, and blank rows inside it are rows of nulls.
+Blank rows and columns after the last value are not part of it, whatever formatting or size
+the sheet declares there. `skip_rows` counts from the top of the table, above the header, for
+titles and the like.
+
+A sheet cannot say by its cells that a table ends in blank rows. When Elver writes rows or,
+without a header, columns that are all null at an edge, it records the area of its table in a
+hidden name, `_elver_table`, and reads it back from there. If the table is edited in another
+program, the name is only ever used to add blank rows and columns, never to leave values out.
 
 - The header row names the columns. An empty header cell is `column1`, `column2`, and so on.
   A number, date or true/false header cell is its plain text, so a year is a column called
@@ -99,9 +103,9 @@ range, above the header, for titles and the like.
 - Merged cells hold their value in the top-left cell only; the rest are null. Nothing is
   filled in, because the file does not say the value belongs to those rows.
 - Hidden rows and columns are read like any others.
+- Text like `_x0041_` in `.xlsx` is the character with that code, as Excel reads it.
 - A password-protected workbook is refused with a message saying so. Remove the password
-  and load that. There is no password setting: a secret in a pipeline file would be one more
-  thing to leak, and Excel's protection is not encryption worth the name in older formats.
+  and load that.
 
 ### Formulas and errors
 
@@ -125,9 +129,18 @@ shows as `####`, is a bad row too.
 
 What a cell is comes from its format and value: a whole serial is a `date`, a serial below 1
 is a `time`, anything else a `timestamp` without a zone, because Excel has no zones. A
-duration format like `[h]:mm:ss` is a `time` if it is a day or less; longer is a bad row,
-unless the column is declared `text`, when it loads as `25:30:00`. In `.ods` files dates,
-times and durations are read from the values OpenDocument stores.
+duration format like `[h]:mm:ss` is a `time` from 00:00 to 24:00. A column with a longer or
+negative duration is `text`, like `49:30:00`. A number with no date or time format is a
+number, even if it is meant as a time. In `.ods` files dates, times and durations are read
+from the values OpenDocument stores.
+
+A serial is a double, which is good to about a microsecond for dates of today. A whole
+millisecond that is as near as that, or as near as the digits the file was written with, is
+read as that millisecond. LibreOffice writes only 15 digits, of numbers too: `1/3` saved by
+it is `0.333333333333333`.
+
+In `.xls` and `.xlsb` files of the 1904 system, a cell with serial 0 is read as the time
+`00:00:00`: the reader cannot tell it from 1904-01-01.
 
 ### Types
 
@@ -163,13 +176,23 @@ there are more than `max_rejected` such rows, 0 by default. Then set the type, o
 `sample_rows: 0`. With `errors: true`, bad rows are saved as a JSON object of their cells,
 and `saved` reads them back.
 
-### Speed
+### Size and speed
 
-A workbook is parsed whole into memory, twice: once to find the columns and guess the types,
-and once to read the rows. It is one piece of work however many lanes there are, so several
-smaller workbooks are faster than one large one, and a very large sheet needs memory for
-every cell in its used range. This is the price of the format: a sheet is a zip of XML with
-shared strings, and its rows cannot be cut at a point that is certainly a row.
+A workbook is one piece of work however many lanes there are, so several smaller workbooks
+are faster than one large one. Its bytes are held in memory, with the texts that its cells
+share; the sheet is read row by row, twice: once to find the table and guess types, and once
+for the rows. So memory does not grow with the number of rows of an `.xlsx` or `.ods` file.
+
+These limits keep a small file from filling memory. A file that passes one is refused:
+
+- a workbook of more than 1 GB, after `.gz` or `.zst` is unpacked
+- shared texts, styles and the like that unpack to more than 2 GB
+- a text of more than 16 MB, or a row with more than 64 MB of text
+- an `.xls` with more than 32 million cells, as that format is read all at once
+- a table of more than 100 million cells of which less than 1 in 100 holds something: a value
+  far from the rest
+
+With `formulas: text`, the formulas of an `.xlsx` or `.xlsb` sheet are held in memory too.
 
 ### What changed since the last run
 
@@ -241,7 +264,8 @@ characters in a cell, in either format: OpenDocument itself allows more, but Exc
 LibreOffice both stop there. A folder target begins a new workbook at the row limit by itself, as
 with `max_file_rows`. A single file that would pass it, a stream wider than a sheet, or a
 value longer than a cell is refused with the reason, never cut. `max_file_size` is about
-right, as a workbook is measured from its cells before it is compressed.
+right, as a workbook is measured from its cells before it is compressed. Lanes write one
+after another, so rows need not be in the order of the source.
 
 - `write: append` adds a file, and needs a folder. With the settings below, it can be several.
 - `write: replace` replaces the file, or everything in the stream's folder. It refuses if someone
@@ -299,8 +323,9 @@ What a load needs to know about the last one is in `.elver` beside the target, s
 `out/.elver/orders`. Do not delete it while a load runs. To start over, delete both that and the
 data. If the target itself is deleted, the next load starts over on its own.
 
-Rows are held in memory until the workbook is complete, because a sheet is written in one
-piece. A load divided over several workbooks holds one workbook at a time.
+Rows are compressed as they come, and the compressed workbook is held in memory until it is
+complete. A load divided over several workbooks holds one workbook at a time. The files are
+about a sixth larger than Excel would make them, which saves more than half of the time.
 
 ### What files cannot do
 
@@ -327,7 +352,8 @@ storage:
 
 Keys, servers and what is different there are described under
 [`storage`](../../docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web). Mainly: the files of
-a load do not appear in one step for other programs if there are several.
+a load do not appear in one step for other programs if there are several. In a folder, a workbook that
+replaces the only one there gets a new name, as a load there may fill more than one.
 
 ## Development
 
@@ -336,7 +362,9 @@ cargo test --locked
 python3 ../../tools/cloud_service.py start rustfs   # prints what to set, for tests/cloud.rs
 ```
 
-Reading uses [calamine](https://github.com/tafia/calamine) (MIT). Writing is done here, in
-`src/sink.rs` and `src/ods.rs`, because the writing libraries drop empty text cells, and
-empty text is not null; the tests write with `rust_xlsxwriter` and read with calamine, so
-the connector never grades itself.
+`.xlsx` and `.ods` are read by the connector itself, so that memory depends neither on how
+far apart cells are nor on what a zip unpacks to; `.xls`, `.xlsb` and the formulas of
+`.xlsx` are read with [calamine](https://github.com/tafia/calamine) (MIT). Writing is done
+here, because the writing libraries drop empty text cells, and empty text is not null. The
+tests write with `rust_xlsxwriter` and read with calamine, so the connector never grades
+itself. There is no writer for `.xlsb` among them, so reading it is not tested with a file.

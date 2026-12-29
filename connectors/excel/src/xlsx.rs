@@ -169,7 +169,7 @@ fn styles(package: &mut Package, part: &str) -> Result<Vec<Shown>> {
     let mut codes = HashMap::new();
     let mut styles = vec![];
     let mut cells = false;
-    package.each_tag(part, |event, _| {
+    let found = package.each_tag(part, |event, _| {
         match event {
             Event::Start(tag) => match tag.local() {
                 "numFmt" => {
@@ -189,6 +189,10 @@ fn styles(package: &mut Package, part: &str) -> Result<Vec<Shown>> {
         }
         Ok(())
     })?;
+    // Without them dates would be numbers.
+    if !found {
+        return Err(damaged("its styles are missing"));
+    }
     Ok(styles)
 }
 
@@ -383,12 +387,15 @@ fn cells(mut xml: Xml<impl Read>, shared: &Shared, walk: &mut Walk) -> Result<()
                 walk.row.clear();
                 next_row += 1;
             }
-            Event::End(name) if inside && xml::local(name) == "sheetData" => return Ok(()),
+            // The rest is read as well: only at its end is a part known to be undamaged.
+            Event::End(name) if inside && xml::local(name) == "sheetData" => break,
             Event::Eof if inside => return Err(damaged("the sheet ends in the middle")),
             Event::Eof => return Err(damaged("the sheet has no cells part")),
             _ => {}
         }
     }
+    while !matches!(xml.next()?, Event::Eof) {}
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]

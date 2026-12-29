@@ -284,6 +284,9 @@ impl Format for Excel {
     fn sink_settings(&self) -> serde_json::Value {
         serde_json::json!({ "max_file_rows": self.file_rows })
     }
+    fn keeps_name(&self) -> bool {
+        false
+    }
     fn needs_types(&self) -> bool {
         true
     }

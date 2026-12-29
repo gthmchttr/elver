@@ -118,6 +118,11 @@ pub trait Format: Sync {
     fn needs_types(&self) -> bool {
         false
     }
+    /// Whether the only file of a folder keeps its name when it is replaced in an object store.
+    /// It cannot if the format itself begins another file when one is full.
+    fn keeps_name(&self) -> bool {
+        true
+    }
     /// Whether a changed file keeps its name. Otherwise it is removed and a new one is made.
     fn changes_in_place(&self) -> bool {
         false

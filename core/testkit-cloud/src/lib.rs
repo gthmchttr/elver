@@ -286,8 +286,9 @@ impl Setup<'_> {
         assert_eq!(read(), [pair(3, "c")]);
         // One for one is one step, as the name stays.
         load("e", WriteMode::Replace, &[pair(4, "d")]);
-        assert_eq!(self.visible("out/"), std::slice::from_ref(first));
-        assert_eq!(self.content(std::slice::from_ref(first), &table), [pair(4, "d")]);
+        let [second] = &self.visible("out/")[..] else { panic!("not one file") };
+        assert_eq!(second == first, self.format.keeps_name());
+        assert_eq!(self.content(std::slice::from_ref(second), &table), [pair(4, "d")]);
         load("f", WriteMode::Append, &[pair(5, "e")]);
         assert_eq!(read(), [pair(4, "d"), pair(5, "e")]);
 

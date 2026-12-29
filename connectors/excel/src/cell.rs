@@ -248,44 +248,48 @@ pub fn number(text: &str, shown: Shown, is_1904: bool) -> Stored {
     }
     let digits = text.split(['e', 'E']).next().unwrap_or_default().bytes();
     let digits = digits.filter(u8::is_ascii_digit).skip_while(|d| *d == b'0').count();
-    moment(v, is_1904, shown, digits <= 15).map_or_else(Stored::Bad, Stored::Moment)
+    moment(v, is_1904, shown, digits).map_or_else(Stored::Bad, Stored::Moment)
 }
 
-/// The microseconds of a number of days. A double near today is only good to about a
-/// microsecond, and a program that writes 15 digits, as LibreOffice does, to several. A whole
-/// millisecond that is as near as that is what was meant.
-fn micros_of(days: f64, short: bool) -> f64 {
-    let exact = days * DAY as f64;
-    let micros = exact.round();
-    let whole = (micros / 1000.0).round() * 1000.0;
-    if whole == micros || days == 0.0 {
-        return micros;
+/// Days and microseconds of a number of days. A double near today is only good to about a
+/// microsecond, and programs write 15 or 16 digits of it, which is several more. A whole
+/// millisecond that is as near as that is what was meant. `digits`: how many were written.
+fn micros_of(days: f64, digits: usize) -> (i64, i64) {
+    // Apart, as their product has only half a microsecond.
+    let whole = days.floor();
+    let exact = (days - whole) * DAY as f64;
+    let mut micros = exact.round();
+    let millis = (exact / 1000.0).round() * 1000.0;
+    if micros != millis && days != 0.0 {
+        // The distance to the next double, and half of the last digit.
+        let mut near = days.abs().next_up() - days.abs();
+        if digits <= 16 {
+            near += 0.5 * 10f64.powi(days.abs().log10().floor() as i32 + 1 - digits as i32);
+        }
+        if (exact - millis).abs() <= near * DAY as f64 {
+            micros = millis;
+        }
     }
-    // The distance to the next double, and half of the last of 15 digits.
-    let mut near = (days.abs().next_up() - days.abs()) * DAY as f64;
-    if short {
-        near = near.max(0.5 * 10f64.powi(days.abs().log10().floor() as i32 - 14) * DAY as f64);
-    }
-    if (exact - whole).abs() <= near {
-        whole
-    } else {
-        micros
-    }
+    let carry = micros as i64 / DAY;
+    (whole as i64 + carry, micros as i64 - carry * DAY)
 }
+
+/// The digits to take a double to have that another program worked out, in a binary format.
+pub const COMPUTED: usize = 16;
 
 /// A serial number as a date or time. The 1900 system counts a 29 February 1900 that never was:
-/// serial 59 is 28 February, 60 is that day, and 61 is 1 March. `short`: it was written with 15
-/// digits or fewer.
-pub fn moment(serial: f64, is_1904: bool, shown: Shown, short: bool) -> Result<Moment, Bad> {
+/// serial 59 is 28 February, 60 is that day, and 61 is 1 March. `digits`: how many of its digits
+/// were written.
+pub fn moment(serial: f64, is_1904: bool, shown: Shown, digits: usize) -> Result<Moment, Bad> {
     if !serial.is_finite() {
         return Err("a date or time that is not a number");
     }
     if shown == Shown::Duration {
-        let micros = micros_of(serial, short);
-        if micros.abs() >= i64::MAX as f64 {
+        if serial.abs() >= (i64::MAX / DAY) as f64 {
             return Err("a duration too long to hold");
         }
-        return Ok(Moment { micros: micros as i64, kind: Kind::Duration, serial });
+        let (days, micros) = micros_of(serial, digits);
+        return Ok(Moment { micros: days * DAY + micros, kind: Kind::Duration, serial });
     }
     let max = if is_1904 { MAX_SERIAL_1904 } else { MAX_SERIAL_1900 };
     if serial < 0.0 {
@@ -294,8 +298,7 @@ pub fn moment(serial: f64, is_1904: bool, shown: Shown, short: bool) -> Result<M
     if serial >= max + 1.0 {
         return Err("a date after 9999-12-31, which Excel cannot hold");
     }
-    let total = micros_of(serial, short) as i64;
-    let (days, micros) = (total / DAY, total % DAY);
+    let (days, micros) = micros_of(serial, digits);
     if !is_1904 && days == 60 {
         return Err("29 February 1900, a day that never was but Excel counts");
     }
@@ -332,17 +335,21 @@ pub fn date_serial(days: i64) -> Option<f64> {
     Some(serial as f64)
 }
 
-/// The serial number of a timestamp, if reading it back gives the same microsecond. A double
-/// holds fewer digits the further from 1900 it is, so some times cannot be held exactly.
-pub fn timestamp_serial(micros: i64) -> Option<f64> {
+/// The serial number of a timestamp as it is to be written, if reading it gives the same
+/// microsecond. A double holds fewer digits the further from 1900 it is, so some times cannot be
+/// held exactly.
+pub fn timestamp_text(micros: i64) -> Option<String> {
     let days = micros.div_euclid(DAY);
     let serial = date_serial(days)? + micros.rem_euclid(DAY) as f64 / DAY as f64;
-    // As the reader will see it, which depends on how many digits it takes to write.
-    let text = ryu::Buffer::new().format_finite(serial).to_string();
-    match number(&text, Shown::Date, false) {
-        Stored::Moment(back) if back.micros == micros => Some(serial),
-        _ => None,
+    let reads = |text: &str| matches!(number(text, Shown::Date, false), Stored::Moment(back) if back.micros == micros);
+    // The shortest digits that give the double, or all of them, which are read more closely.
+    let short = ryu::Buffer::new().format_finite(serial).to_string();
+    let short = short.strip_suffix(".0").map(str::to_string).unwrap_or(short);
+    if reads(&short) {
+        return Some(short);
     }
+    let long = format!("{serial:.16e}");
+    reads(&long).then_some(long)
 }
 
 /// A date or time as an ODS file spells it, like `2024-01-02T03:04:05` or `2024-01-02`.
@@ -658,10 +665,10 @@ fn as_int(cell: &Cell<'_>, reader: &Reader) -> Result<i64, Bad> {
             Kind::Time | Kind::Duration => Err("a time, not a date"),
         },
         (T::Date, Cell::Int(v)) if !strict => {
-            Ok(moment(*v as f64, false, Shown::DateTime, false)?.micros.div_euclid(DAY))
+            Ok(moment(*v as f64, false, Shown::DateTime, COMPUTED)?.micros.div_euclid(DAY))
         }
         (T::Date, Cell::Number(v)) if !strict => {
-            let m = moment(*v, false, Shown::DateTime, false)?;
+            let m = moment(*v, false, Shown::DateTime, COMPUTED)?;
             if m.micros.rem_euclid(DAY) == 0 && m.kind != Kind::Time {
                 Ok(m.micros.div_euclid(DAY))
             } else {
@@ -676,20 +683,20 @@ fn as_int(cell: &Cell<'_>, reader: &Reader) -> Result<i64, Bad> {
             Kind::Date | Kind::Timestamp => Err(kind_of(cell)),
         },
         (T::Time, Cell::Int(v)) if !strict => {
-            Ok(moment(*v as f64, false, Shown::DateTime, false)?.micros.rem_euclid(DAY))
+            Ok(moment(*v as f64, false, Shown::DateTime, COMPUTED)?.micros.rem_euclid(DAY))
         }
         (T::Time, Cell::Number(v)) if !strict => {
-            Ok(moment(*v, false, Shown::DateTime, false)?.micros.rem_euclid(DAY))
+            Ok(moment(*v, false, Shown::DateTime, COMPUTED)?.micros.rem_euclid(DAY))
         }
         (T::Timestamp { .. }, Cell::Moment(m)) => match m.kind {
             Kind::Date | Kind::Timestamp => Ok(m.micros),
             Kind::Time | Kind::Duration => Err("a time with no date, not a timestamp"),
         },
         (T::Timestamp { .. }, Cell::Int(v)) if !strict => {
-            Ok(moment(*v as f64, false, Shown::DateTime, false)?.micros)
+            Ok(moment(*v as f64, false, Shown::DateTime, COMPUTED)?.micros)
         }
         (T::Timestamp { .. }, Cell::Number(v)) if !strict => {
-            Ok(moment(*v, false, Shown::DateTime, false)?.micros)
+            Ok(moment(*v, false, Shown::DateTime, COMPUTED)?.micros)
         }
         _ => Err(kind_of(cell)),
     }
@@ -963,15 +970,15 @@ mod tests {
     #[test]
     fn serials() {
         let day = |serial, is_1904| {
-            moment(serial, is_1904, Shown::DateTime, false).unwrap().micros.div_euclid(DAY)
+            moment(serial, is_1904, Shown::DateTime, COMPUTED).unwrap().micros.div_euclid(DAY)
         };
         assert_eq!(shown_date(day(1.0, false)), "1900-01-01");
         assert_eq!(shown_date(day(59.0, false)), "1900-02-28");
-        assert!(moment(60.0, false, Shown::DateTime, false).is_err());
+        assert!(moment(60.0, false, Shown::DateTime, COMPUTED).is_err());
         assert_eq!(shown_date(day(61.0, false)), "1900-03-01");
         assert_eq!(shown_date(day(1.0, true)), "1904-01-02");
         assert_eq!(shown_date(day(43831.0, true)), "2024-01-02");
-        assert_eq!(moment(0.5, false, Shown::DateTime, false).unwrap().kind, Kind::Time);
+        assert_eq!(moment(0.5, false, Shown::DateTime, COMPUTED).unwrap().kind, Kind::Time);
         assert_eq!(date_serial(day(45351.0, false)), Some(45351.0));
         assert_eq!(shown_date(day(45351.0, false)), "2024-02-29");
     }
@@ -1032,16 +1039,16 @@ mod tests {
 
     #[test]
     fn moment_edges() {
-        assert!(moment(f64::NAN, false, Shown::DateTime, false).is_err());
-        assert!(moment(-1.0, false, Shown::DateTime, false).is_err());
-        assert!(moment(3_000_000.0, false, Shown::DateTime, false).is_err());
-        assert_eq!(moment(1.5, false, Shown::Duration, false).unwrap().micros, 129_600_000_000);
-        assert!(moment(1e300, false, Shown::Duration, false).is_err());
+        assert!(moment(f64::NAN, false, Shown::DateTime, COMPUTED).is_err());
+        assert!(moment(-1.0, false, Shown::DateTime, COMPUTED).is_err());
+        assert!(moment(3_000_000.0, false, Shown::DateTime, COMPUTED).is_err());
+        assert_eq!(moment(1.5, false, Shown::Duration, COMPUTED).unwrap().micros, 129_600_000_000);
+        assert!(moment(1e300, false, Shown::Duration, COMPUTED).is_err());
         // A fraction that rounds up to a whole day carries into the next one.
-        let m = moment(0.9999999999999999, false, Shown::DateTime, false).unwrap();
+        let m = moment(0.9999999999999999, false, Shown::DateTime, COMPUTED).unwrap();
         assert_eq!(shown_moment(&m, false), "1900-01-01");
         assert_eq!(date_serial(-25_568), None);
-        assert!(timestamp_serial(253_402_300_799_999_999).is_none());
+        assert!(timestamp_text(253_402_300_799_999_999).is_none());
     }
 
     #[test]
@@ -1176,8 +1183,9 @@ mod tests {
         assert_eq!(micros("45356.4375115741"), 37_801_000_000);
         assert_eq!(micros("45356.43751157407"), 37_801_000_000);
         assert_eq!(micros("45356.437511574084"), 37_801_000_001);
-        // As other programs write 00:01:01, with all the digits of the nearest double.
+        // As other programs write 00:01:01 and 23:59:59.999, with 16 digits.
         assert_eq!(micros("43831.00070601852"), 61_000_000);
+        assert_eq!(micros("45473.99999998842"), 86_399_999_000);
         assert!(!loads(&Cell::Int(i64::MAX), T::Float64, true));
     }
 

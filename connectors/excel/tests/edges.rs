@@ -39,7 +39,8 @@ fn zip_of(parts: &[(&str, &str)]) -> Vec<u8> {
 }
 
 const RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
-const BOOK_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#;
+const BOOK_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#;
+const STYLED_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#;
 const BOOK: &str = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
 
 /// A workbook whose sheet has this in it.
@@ -242,7 +243,7 @@ fn a_time_saved_with_15_digits_is_the_time_it_was() {
     let book = zip_of(&[
         ("_rels/.rels", RELS),
         ("xl/workbook.xml", BOOK),
-        ("xl/_rels/workbook.xml.rels", BOOK_RELS),
+        ("xl/_rels/workbook.xml.rels", STYLED_RELS),
         ("xl/styles.xml", styles),
         ("xl/worksheets/sheet1.xml", &sheet),
     ]);
@@ -263,7 +264,7 @@ fn a_day_of_the_1904_system_that_is_serial_60() {
     let bytes = zip_of(&[
         ("_rels/.rels", RELS),
         ("xl/workbook.xml", &book),
-        ("xl/_rels/workbook.xml.rels", BOOK_RELS),
+        ("xl/_rels/workbook.xml.rels", STYLED_RELS),
         ("xl/styles.xml", styles),
         ("xl/worksheets/sheet1.xml", &sheet),
     ]);
@@ -301,4 +302,46 @@ fn a_row_of_errors_read_as_null_is_still_a_row() {
     let mut config = file(dir.path(), "t.xlsx", &xlsx("A1", &rows));
     config["error_cells"] = "null".into();
     assert_eq!(read(config).unwrap().rows, [[Cell::Int(1)], [Cell::Null]]);
+}
+
+/// A part is checked against its checksum, which is after the last of it.
+#[test]
+fn a_damaged_sheet_is_refused() {
+    let dir = tempdir().unwrap();
+    let rows = format!(
+        r#"<row r="1">{}</row><row r="2"><c r="A2"><v>1234567</v></c></row>"#,
+        text("A1", "id")
+    );
+    let sheet = format!("<worksheet><sheetData>{rows}</sheetData><extLst/></worksheet>");
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, content) in [
+        ("_rels/.rels", RELS),
+        ("xl/workbook.xml", BOOK),
+        ("xl/_rels/workbook.xml.rels", BOOK_RELS),
+        ("xl/worksheets/sheet1.xml", &sheet),
+    ] {
+        out.start_file(name, stored).unwrap();
+        out.write_all(content.as_bytes()).unwrap();
+    }
+    let mut bytes = out.finish().unwrap().into_inner();
+    let at = bytes.windows(7).position(|w| w == b"1234567").unwrap();
+    bytes[at] = b'9';
+    let e = read(file(dir.path(), "t.xlsx", &bytes)).unwrap_err();
+    assert!(e.message.contains("damaged"), "{e}");
+}
+
+/// Without its styles, dates would be read as numbers.
+#[test]
+fn styles_that_are_named_and_missing_are_damage() {
+    let dir = tempdir().unwrap();
+    let bytes = zip_of(&[
+        ("_rels/.rels", RELS),
+        ("xl/workbook.xml", BOOK),
+        ("xl/_rels/workbook.xml.rels", STYLED_RELS),
+        ("xl/worksheets/sheet1.xml", "<worksheet><sheetData/></worksheet>"),
+    ]);
+    let e = read(file(dir.path(), "t.xlsx", &bytes)).unwrap_err();
+    assert!(e.message.contains("styles are missing"), "{e}");
 }

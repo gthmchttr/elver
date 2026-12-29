@@ -64,7 +64,7 @@ fn convert(data: &DataRef<'_>, is_1904: bool, walk: &mut Walk) -> Result<Stored>
         DataRef::SharedString(v) => text(walk, v)?,
         DataRef::DateTime(v) => {
             let shown = if v.is_duration() { Shown::Duration } else { Shown::DateTime };
-            moment(cell::moment(v.as_f64(), is_1904, shown, false))
+            moment(cell::moment(v.as_f64(), is_1904, shown, cell::COMPUTED))
         }
         DataRef::DateTimeIso(v) => moment(cell::iso_moment(v)),
         DataRef::DurationIso(v) => moment(cell::iso_duration(v)),

@@ -844,3 +844,26 @@ fn ods_dates_outside_its_years_are_text() {
     let got = read_with(set, "out", 0).unwrap();
     assert_eq!(got.rows, rows);
 }
+
+/// No library here writes the old format, so this one was saved by LibreOffice.
+#[test]
+fn old_excel_files_are_read() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/old.xls");
+    let read = |extra: Value| {
+        read_with(with(json!({ "path": path, "stream": "t" }), extra), "t", 0).unwrap()
+    };
+    let got = read(json!({ "error_cells": "null" }));
+    assert_eq!(names(&got.schema), ["id", "name", "day", "at", "flag", "double", "broken"]);
+    assert_eq!(types(&got.schema)[..6], [T::Int64, T::Text, T::Date, T::Time, T::Bool, T::Int64]);
+    assert_eq!(
+        got.rows,
+        [
+            [int(1), t("a"), int(19_724), int(37_800_000_000), Cell::Bool(true), int(2), Null],
+            [int(2), t("b"), int(10_956), int(86_399_000_000), Cell::Bool(false), int(4), Null],
+        ]
+    );
+    let got = read(json!({ "formulas": "text", "error_cells": "text" }));
+    assert_eq!(got.rows[0][5..], [t("=A2*2"), t("#DIV/0!")]);
+    let got = read(json!({ "sheet": "More" }));
+    assert_eq!((names(&got.schema), got.rows.len()), (vec!["x"], 0));
+}

@@ -53,6 +53,8 @@ pub enum Value<'a> {
     Time(i64),
     /// Microseconds since 1970-01-01, without a zone.
     Timestamp(i64),
+    /// The same as Excel holds it, already written out.
+    Serial(String),
     Text(Cow<'a, str>),
 }
 
@@ -578,15 +580,14 @@ fn value<'a>(cells: &Cells<'a>, row: usize, field: &Field, format: Book) -> Resu
         }
         Cells::Timestamp(a, _) => {
             let micros = a.value(row);
-            // A serial cannot always hold the microsecond.
-            let held = match format {
-                Book::Xlsx => cell::timestamp_serial(micros).is_some(),
-                Book::Ods => ods::holds_date(micros.div_euclid(DAY)),
-            };
-            if held {
-                Value::Timestamp(micros)
-            } else {
-                shown()?
+            match format {
+                // A serial cannot always hold the microsecond.
+                Book::Xlsx => match cell::timestamp_text(micros) {
+                    Some(serial) => Value::Serial(serial),
+                    None => shown()?,
+                },
+                Book::Ods if ods::holds_date(micros.div_euclid(DAY)) => Value::Timestamp(micros),
+                Book::Ods => shown()?,
             }
         }
     })
@@ -623,7 +624,7 @@ fn xlsx_cell(out: &mut Vec<u8>, column: &str, row: u64, value: &Value<'_>) {
         Value::Date(_) => Some(DATE),
         Value::Time(v) if *v == DAY => Some(END_OF_DAY),
         Value::Time(_) => Some(TIME),
-        Value::Timestamp(_) => Some(TIMESTAMP),
+        Value::Serial(_) => Some(TIMESTAMP),
         _ => None,
     };
     if let Some(style) = style {
@@ -651,10 +652,8 @@ fn xlsx_cell(out: &mut Vec<u8>, column: &str, row: u64, value: &Value<'_>) {
                 // `value` has checked that there is one.
                 Value::Date(days) => number(out, cell::date_serial(*days).unwrap_or_default()),
                 Value::Time(micros) => number(out, *micros as f64 / DAY as f64),
-                Value::Timestamp(micros) => {
-                    number(out, cell::timestamp_serial(*micros).unwrap_or_default());
-                }
-                Value::Empty | Value::Bool(_) | Value::Text(_) => {}
+                Value::Serial(serial) => out.extend_from_slice(serial.as_bytes()),
+                Value::Empty | Value::Bool(_) | Value::Timestamp(_) | Value::Text(_) => {}
             }
         }
     }

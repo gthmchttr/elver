@@ -503,6 +503,8 @@ pub fn write_cell(out: &mut Vec<u8>, value: &Value<'_>) {
             let shown = cell::shown_date(*days);
             typed(out, r#" table:style-name="date""#, "date", "date-value", &shown, &shown);
         }
+        // Only for `.xlsx`.
+        Value::Serial(_) => {}
         Value::Timestamp(micros) => {
             let day = cell::shown_date(micros.div_euclid(DAY));
             let time = cell::shown_time(micros.rem_euclid(DAY));
