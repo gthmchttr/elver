@@ -1,6 +1,6 @@
 //! Statements that make and change tables, and what values go through on their way into one.
 
-use crate::catalog::{self, named, Column, Relation, MARK};
+use crate::catalog::{self, named, Column, Index, Relation, MARK};
 use crate::connection::Connection;
 use crate::types::{self, CLUSTERED, EXACT};
 use elver_sdk::protocol::{ColumnType as T, Field, Schema, SchemaChange};
@@ -151,15 +151,15 @@ pub fn alterations(relation: &Relation, changes: &[SchemaChange]) -> Result<Vec<
     steps.extend(altered.iter().map(|(c, ty, nullable)| {
         format!("ALTER TABLE {table} ALTER COLUMN {} {ty} {}", quote(&c.name), null(*nullable))
     }));
-    steps.extend(index.map(|i| {
-        let order = if i.is_clustered { "CLUSTERED" } else { "NONCLUSTERED" };
-        format!(
-            "ALTER TABLE {table} ADD CONSTRAINT {} PRIMARY KEY {order} ({})",
-            quote(&i.name),
-            list(&i.columns)
-        )
-    }));
+    steps.extend(index.map(|i| add_key(&relation.table, i)));
     Ok(steps)
+}
+
+/// Makes this primary key once more.
+pub fn add_key(table: &Table, key: &Index) -> String {
+    let order = if key.is_clustered { "CLUSTERED" } else { "NONCLUSTERED" };
+    let (table, name, columns) = (table.sql(), quote(&key.name), list(&key.columns));
+    format!("ALTER TABLE {table} ADD CONSTRAINT {name} PRIMARY KEY {order} ({columns})")
 }
 
 /// Writes on a column what it holds.

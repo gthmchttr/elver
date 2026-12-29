@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 /// How long to wait for a load of the same table to end. A process that was killed is noticed
 /// within a second or two; for one that is alive, waiting is up to the runner.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// From how many rows on an append takes the table for itself, if that keeps no reader waiting.
+const LARGE: u64 = 100_000;
 /// The longest name of a table, schema or column, in units of UTF-16.
 const NAME: usize = 128;
 
@@ -168,12 +170,11 @@ impl Db {
         }
         let cases = checks.iter().enumerate();
         let cases: Vec<_> = cases.map(|(i, (_, when))| format!("WHEN {when} THEN {i}")).collect();
-        let any: Vec<_> = checks.iter().map(|(_, when)| format!("({when})")).collect();
+        // Asked for the first row only, the server would not use all its processors.
         let sql = format!(
-            "SELECT TOP (1) CASE {} END FROM {} AS _elver_s WHERE {}",
+            "SELECT min(CASE {} END) FROM {} AS _elver_s",
             cases.join(" "),
-            load.staged.sql(),
-            any.join(" OR ")
+            load.staged.sql()
         );
         let Some(found) = self.connection.value(&sql, &[])? else { return Ok((load, relation)) };
         let column = found.parse().ok().and_then(|i: usize| checks.get(i)).ok_or_else(garbled)?.0;
@@ -490,8 +491,13 @@ impl Dialect for Db {
 
     fn append(&mut self, load: &Apply) -> Result<()> {
         let (load, relation) = self.guard(load)?;
-        // Nobody else is kept waiting that would not be anyway.
-        let alone = relation.rows == Some(0) || load.target.name.starts_with("_elver_");
+        // Nobody else is kept waiting that would not be anyway. For many rows, the server locks the
+        // whole table sooner or later.
+        let is_large = self.tally(&load.staged)?.is_some_and(|rows| rows >= LARGE);
+        let is_heap = !relation.indexes.iter().any(|i| i.is_clustered);
+        let alone = relation.rows == Some(0)
+            || load.target.name.starts_with("_elver_")
+            || (is_large && is_heap && self.has_versions);
         let moved = self.insert(&load, &relation, &insert(&load, alone))?;
         match self.tally(&load.staged)? {
             Some(staged) if staged != moved => {
@@ -534,7 +540,13 @@ impl Dialect for Db {
         };
         if load.fresh {
             self.check_keys(&load, &keys)?;
-            return self.change(&(insert(&load, true) + &kept("WHERE"))).map(drop);
+            // Sorting the rows afterwards takes far less time than keeping them in order.
+            let key = relation.indexes.iter().find(|i| i.is_primary).ok_or_else(garbled)?;
+            let table = load.target.sql();
+            let name = quote(&key.name);
+            self.connection.batch(&format!("ALTER TABLE {table} DROP CONSTRAINT {name}"))?;
+            self.change(&(insert(&load, true) + &kept("WHERE")))?;
+            return self.connection.batch(&table::add_key(&load.target, key));
         }
 
         // Each staged row is looked up in the target, and the server must know that it finds one at
