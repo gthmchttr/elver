@@ -851,3 +851,18 @@ fn run_end_encoded_columns_are_their_values() {
     assert_eq!(got.schema.fields[0].ty, T::Text);
     assert_eq!(got.rows, [vec![t("a")], vec![t("a")], vec![Cell::Null]]);
 }
+
+#[test]
+fn files_of_a_largest_size() {
+    let dir = tempdir().unwrap();
+    let table = table(&[("n", T::Int64)]);
+    let rows: Vec<Row> = (0..5000).map(|n| vec![int(n)]).collect();
+    let config = json!({"path": dir.path(), "max_file_size": "8KB", "batch_rows": 100});
+    driver::load(start(Role::Sink, config).unwrap(), "a", WriteMode::Append, &table, &rows)
+        .unwrap();
+    assert!(visible(&dir.path().join("t")).unwrap().len() > 2);
+    let mut got =
+        read_with(json!({"path": dir.path().join("t"), "stream": "t"}), "t", 2, 0).unwrap().rows;
+    got.sort_by(|a, b| a[0].order(&b[0]));
+    assert_eq!(got, rows);
+}

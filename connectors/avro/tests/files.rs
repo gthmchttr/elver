@@ -953,3 +953,202 @@ fn json_that_is_deep_or_has_large_numbers() {
     load(&json!({"path": path}), "run", WriteMode::Replace, &table, &rows).unwrap();
     assert_eq!(read_with(json!({"path": path}), "t", 1, 0).unwrap().rows, rows);
 }
+
+#[test]
+fn keys_folders_and_file_sizes() {
+    let dir = tempdir().unwrap();
+    let table = table(&[("place", T::Text), ("n", T::Int64)]);
+    let rows: Vec<Row> = (0..3000).map(|n| vec![t(["a", "b c"][n % 2]), int(n as i64)]).collect();
+    let config = json!({
+        "path": dir.path(), "partition_by": "place", "max_file_size": "1KB", "block_rows": 100,
+        "compression": "none",
+    });
+    load(&config, "a", WriteMode::Append, &table, &rows).unwrap();
+    let path = dir.path().join("t");
+    assert!(visible(&path.join("place=a")).unwrap().len() > 2);
+
+    let got = read_with(json!({"path": path, "stream": "t"}), "t", 4, 0).unwrap();
+    let mut back: Vec<Row> = got.rows.iter().map(|r| vec![r[1].clone(), r[0].clone()]).collect();
+    back.sort_by(|a, b| a[1].order(&b[1]));
+    assert_eq!(back, rows);
+    // Without partitions, folders are only folders.
+    let config = json!({"path": path, "stream": "t", "partitions": false});
+    let got = read_with(config, "t", 2, 0).unwrap();
+    assert_eq!(got.schema.fields.len(), 1);
+
+    let discover = |key: Value| -> Result<Vec<StreamInfo>> {
+        let config = json!({"path": path, "stream": "t", "key": key});
+        match start(Role::Source, config)?.call(Request::Discover)? {
+            Response::Streams { streams } => Ok(streams),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(discover(json!("n")).unwrap()[0].primary_key, ["n"]);
+    let refused = discover(json!("missing")).err().unwrap();
+    assert_eq!(refused.class, ErrorClass::Config, "{refused}");
+}
+
+/// A file of one block with these bytes, which may be anything.
+fn raw_file(schema: &str, rows: u8, data: &[u8]) -> Vec<u8> {
+    let mut file = written(schema, &[]);
+    let sync = file[file.len() - 16..].to_vec();
+    let zigzag = |n: usize, out: &mut Vec<u8>| {
+        let mut n = n << 1;
+        while n >= 0x80 {
+            out.push(n as u8 | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+    };
+    zigzag(usize::from(rows), &mut file);
+    zigzag(data.len(), &mut file);
+    file.extend_from_slice(data);
+    file.extend(sync);
+    file
+}
+
+/// Columns that are not asked for are stepped over, whatever their type.
+#[test]
+fn every_type_read_and_stepped_over() {
+    let schema = r#"{"type":"record","name":"r","fields":[
+        {"name":"nothing","type":"null"},
+        {"name":"yes","type":"boolean"},
+        {"name":"small","type":"float"},
+        {"name":"fixed","type":{"type":"fixed","name":"f","size":2}},
+        {"name":"pick","type":{"type":"enum","name":"e","symbols":["A","B"]}},
+        {"name":"uid","type":{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}},
+        {"name":"raw_uid","type":{"type":"bytes","logicalType":"uuid"}},
+        {"name":"money","type":{"type":"fixed","name":"m","size":4,"logicalType":"decimal",
+            "precision":8,"scale":2}},
+        {"name":"any","type":{"type":"bytes","logicalType":"big-decimal"}},
+        {"name":"span","type":{"type":"fixed","name":"d","size":12,"logicalType":"duration"}},
+        {"name":"map","type":{"type":"map","values":"long"}},
+        {"name":"list","type":{"type":"array","items":"u"}},
+        {"name":"inner","type":{"type":"record","name":"i","fields":[
+            {"name":"a","type":["null","f"]},{"name":"b","type":"d"}]}},
+        {"name":"end","type":"long"}]}"#;
+    let big: apache_avro::BigDecimal = "-12.50".parse().unwrap();
+    let span = apache_avro::Duration::new(
+        apache_avro::Months::new(0),
+        apache_avro::Days::new(0),
+        apache_avro::Millis::new(0),
+    );
+    let uid = apache_avro::Uuid::from_bytes([7; 16]);
+    let row = record(vec![
+        ("nothing", V::Null),
+        ("yes", V::Boolean(true)),
+        ("small", V::Float(0.5)),
+        ("fixed", V::Fixed(2, vec![1, 2])),
+        ("pick", V::Enum(1, "B".into())),
+        ("uid", V::Uuid(uid)),
+        ("raw_uid", V::Uuid(uid)),
+        ("money", V::Decimal(apache_avro::Decimal::new([0, 0, 0x30, 0x39]).unwrap())),
+        ("any", V::BigDecimal(big)),
+        ("span", V::Duration(span)),
+        ("map", V::Map([("k".to_string(), V::Long(1))].into())),
+        ("list", V::Array(vec![V::Uuid(uid), V::Uuid(uid)])),
+        (
+            "inner",
+            record(vec![
+                ("a", V::Union(1, Box::new(V::Fixed(2, vec![3, 4])))),
+                ("b", V::Duration(span)),
+            ]),
+        ),
+        ("end", V::Long(9)),
+    ]);
+    let content = written(schema, &[row]);
+    let got = read_bytes(&content, json!({}), 0).unwrap();
+    let uid = Cell::Bytes(vec![7; 16]);
+    let text = "07070707-0707-0707-0707-070707070707";
+    assert_eq!(
+        got.rows[0][..12],
+        [
+            Cell::Null,
+            Cell::Bool(true),
+            Cell::float(0.5),
+            Cell::Bytes(vec![1, 2]),
+            t("B"),
+            uid.clone(),
+            uid,
+            Cell::decimal(12345),
+            t("-12.50"),
+            t("PT0S"),
+            t("{\"k\":1}"),
+            t(&format!("[\"{text}\",\"{text}\"]")),
+        ]
+    );
+    assert_eq!(got.rows[0][12], t("{\"a\":\"AwQ=\",\"b\":\"PT0S\"}"));
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.avro");
+    put(&path, &content).unwrap();
+    let source = start(Role::Source, json!({"path": path})).unwrap();
+    driver::open(&source, &[driver::stream("t")], None, ReadMode::Table).unwrap();
+    let spec = ReadSpec { columns: Some(vec!["end".into()]), ..driver::spec(1) };
+    let plan = driver::plan(&source, 0, spec).unwrap();
+    assert_eq!(driver::read_to_end(&source, plan).unwrap().rows, [vec![int(9)]]);
+}
+
+/// Data that is not what the schema says.
+#[test]
+fn corrupt_values_fail_the_load() {
+    let fails = |ty: &str, data: &[u8], why: &str| {
+        let schema =
+            format!(r#"{{"type":"record","name":"r","fields":[{{"name":"v","type":{ty}}}]}}"#);
+        let refused = read_bytes(&raw_file(&schema, 1, data), json!({}), 10).err().unwrap();
+        assert_eq!(refused.class, ErrorClass::BadData, "{ty}: {refused}");
+        assert!(refused.message.contains(why), "{ty}: {refused}");
+    };
+    fails(r#""boolean""#, &[2], "neither true nor false");
+    fails(r#""long""#, &[0x80], "cut off");
+    fails(r#""long""#, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], "too long");
+    fails(r#""long""#, &[2, 2], "bytes left over");
+    fails(r#""int""#, &[0x80, 0x80, 0x80, 0x80, 0x80, 0x01], "too large");
+    fails(r#""double""#, &[0; 7], "ends before");
+    fails(r#""string""#, &[2, 0xff], "not valid UTF-8");
+    fails(r#""string""#, &[1], "negative length");
+    fails(r#""string""#, &[20, b'a'], "ends before");
+    fails(r#"["null","long"]"#, &[4], "a choice its schema lacks");
+    fails(r#"{"type":"string","logicalType":"uuid"}"#, &[2, b'x'], "uuid is not one");
+    // Four milliard nulls in a few bytes.
+    let nulls = r#"{"type":"array","items":"null"}"#;
+    fails(nulls, &[0x80, 0x80, 0x80, 0x80, 0x20, 0], "more items than it holds");
+    // A list in a list, however deep, is refused and not a crash.
+    let list = r#"{"type":"record","name":"n","fields":[{"name":"n","type":["null","n"]}]}"#;
+    let mut deep = vec![2; 10_000];
+    deep.push(0);
+    fails(list, &deep, "nested too deeply");
+    // One that can still be stepped over refuses only its row.
+    let schema =
+        format!(r#"{{"type":"record","name":"r","fields":[{{"name":"v","type":{list}}}]}}"#);
+    let mut deep = vec![2; 1_000];
+    deep.push(0);
+    let got = read_bytes(&raw_file(&schema, 1, &deep), json!({}), 1).unwrap();
+    assert_eq!(got.rejected.count, 1);
+    assert!(got.rejected.samples[0].contains("512"), "{:?}", got.rejected);
+}
+
+/// A rejected row is kept as JSON, also what a folder gives it.
+#[test]
+fn rejected_rows_keep_their_content() {
+    let dir = tempdir().unwrap();
+    let schema = r#"{"type":"record","name":"r","fields":[
+        {"name":"id","type":"long"},
+        {"name":"at","type":{"type":"long","logicalType":"timestamp-nanos"}},
+        {"name":"x","type":"double"}]}"#;
+    let row =
+        record(vec![("id", V::Long(7)), ("at", V::TimestampNanos(1)), ("x", V::Double(f64::NAN))]);
+    put(&dir.path().join("t/day=2026-01-31/1.avro"), &written(schema, &[row])).unwrap();
+    let source = start(Role::Source, json!({"path": dir.path()})).unwrap();
+    let (good, bad) = driver::bad_rows(&source, "t", None, &[]).unwrap();
+    assert_eq!(good, 0);
+    let content = &bad[0].3;
+    for part in [
+        "\"id\":7",
+        "1970-01-01T00:00:00.000000001Z",
+        "a value JSON cannot hold",
+        "\"day\":\"2026-01-31\"",
+    ] {
+        assert!(content.contains(part), "{content}");
+    }
+}
