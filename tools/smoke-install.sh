@@ -55,15 +55,23 @@ for one in elver $(printf '%s\n' "$name" csv json sqlite duckdb parquet | sort -
 done
 
 # Port 0 lets the system choose; the server says which it got.
-python3 -u -m http.server 0 --bind 127.0.0.1 --directory "$work/site" >"$work/server.log" 2>&1 &
+# `python3 -m http.server` would first ask for the name of the machine, which can take a Mac longer
+# than a minute.
+python3 -u -c '
+import functools, http.server, socketserver, sys
+files = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])
+with socketserver.ThreadingTCPServer(("127.0.0.1", 0), files) as server:
+    print("port", server.server_address[1])
+    server.serve_forever()
+' "$work/site" >"$work/server.log" 2>&1 &
 server=$!
 port=""
-for _ in $(seq 100); do
-    port="$(sed -n 's/^Serving HTTP on .* port \([0-9]*\).*/\1/p' "$work/server.log")"
+for _ in $(seq 300); do
+    port="$(sed -n 's/^port \([0-9]*\)$/\1/p' "$work/server.log")"
     [ -z "$port" ] || break
     sleep 0.1
 done
-[ -n "$port" ] || { cat "$work/server.log" >&2; exit 1; }
+[ -n "$port" ] || { echo "the server of the test does not start:" >&2; cat "$work/server.log" >&2; exit 1; }
 
 export ELVER_BASE_URL="http://127.0.0.1:$port" NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 # shellcheck disable=SC2086 # one argument for each connector

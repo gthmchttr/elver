@@ -173,6 +173,7 @@ jobs:
   try:
     needs: [gate, build]
     strategy:
+      fail-fast: false
       matrix:
         name: ${{ fromJSON(needs.gate.outputs.names) }}
         machine: ${{ fromJSON(needs.gate.outputs.machines) }}
