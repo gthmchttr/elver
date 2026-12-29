@@ -134,8 +134,8 @@ pub fn carry(value: &str, field: &Field, to: &Column) -> (String, Option<String>
 }
 
 /// `INSERT ... SELECT` conditions that stop at the first value a column cannot hold.
-pub fn checked(checks: impl IntoIterator<Item = (String, String)>) -> String {
-    let check = |(name, same): (String, String)| {
+pub fn checked<N: std::fmt::Debug>(checks: impl IntoIterator<Item = (N, String)>) -> String {
+    let check = |(name, same): (N, String)| {
         let why = format!("column {name:?} of the target cannot hold a value of the load exactly");
         format!("NOT throwIf(NOT ({same}), {})", literal(&why))
     };

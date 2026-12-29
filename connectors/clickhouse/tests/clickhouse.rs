@@ -858,3 +858,25 @@ fn pipelines_that_load_one_table_at_once_take_turns() {
     let ids = shown(&db, "SELECT id FROM t ORDER BY id");
     assert_eq!(ids, ["0", "1", "2", "10", "11", "12", "20", "21", "22"]);
 }
+
+#[test]
+fn a_user_with_the_documented_rights_can_write() {
+    let db = Database::new();
+    let user = format!("{}_writer", db.name);
+    db.run(&format!("CREATE USER {user} IDENTIFIED BY 'x'"));
+    let rights = "SELECT, INSERT, CREATE TABLE, DROP TABLE, ALTER TABLE";
+    db.run(&format!("GRANT {rights} ON {}.* TO {user}", db.name));
+    db.run(&format!("GRANT SELECT ON system.parts TO {user}"));
+    db.run(&format!("GRANT SELECT ON system.processes TO {user}"));
+    let mut config = db.settings();
+    config["user"] = json!(user);
+    config["password"] = json!("x");
+    let table = pairs("t");
+    let modes = [WriteMode::Replace, WriteMode::Append, WriteMode::Merge, WriteMode::Replace];
+    for (run, mode) in modes.into_iter().enumerate() {
+        let sink = start(PROGRAM, Role::Sink, &config, &[]).unwrap();
+        driver::load(sink, &run.to_string(), mode, &table, &[pair(run as i64, "x")]).unwrap();
+    }
+    db.run(&format!("DROP USER {user}"));
+    assert_eq!(shown(&db, "SELECT id FROM t"), ["3"]);
+}

@@ -459,7 +459,9 @@ fn null_keys(ctx: &Ctx) -> CheckResult {
 }
 
 fn deletes(ctx: &Ctx) -> CheckResult {
-    let table = pairs("changed");
+    let mut table = pairs("changed");
+    // Nor may the target get any, though a deleted row has nothing but its key.
+    table.schema.fields[1].nullable = false;
     let put = |lanes| Put::new(&table, WriteMode::Merge, vec![]).changes().lanes(lanes);
     // The later changes arrive first, so only the sequence can give the right answer.
     let first = vec![

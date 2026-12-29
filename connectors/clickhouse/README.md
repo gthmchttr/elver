@@ -53,6 +53,8 @@ A stream is a table or view. Settings of the server or the user, such as limits 
 
 A user who may only read needs `readonly = 2`, because Elver sets its own query settings, which `readonly = 1` forbids. It also needs `GRANT SELECT ON system.parts`.
 
+A user who writes needs `SELECT, INSERT, CREATE TABLE, DROP TABLE, ALTER TABLE` on the database, and `SELECT` on `system.parts` and `system.processes`.
+
 ### Types read
 
 | ClickHouse | Read as |
@@ -95,7 +97,7 @@ If a load dies in between, the next one that locks the target finishes the plan 
 
 The target keeps everything it has: engine, keys, partitions, indexes, projections, codecs, TTL, constraints, settings and comments. New columns, wider types and nulls are added with `ALTER`. To widen a column of a key, the table is built anew.
 
-The lock is a lease in `_elver_locks`, renewed every second. It ends five seconds after its holder died, whose queries are then stopped. The user needs the right to see and stop its own queries, which every user has.
+The lock is a lease in `_elver_locks`, renewed every second. It ends five seconds after its holder died, whose queries are then stopped. For that, the user needs `SELECT` on `system.processes`.
 
 ### What is refused
 

@@ -1035,27 +1035,39 @@ impl Inner {
         let key: Vec<_> = load.key.iter().filter_map(|k| at(k)).map(lane_column).collect();
         // One row for each key, with the names and types of the new table.
         let (mut values, mut checks) = (vec![], vec![]);
+        let (mut key_values, mut key_checks) = (vec![], vec![]);
         for (i, field) in lane.fields.iter().enumerate() {
             let name = quote(&field.name);
-            let value = match load.schema.fields.iter().any(|f| f.name == field.name) {
-                true => {
-                    let (value, check) = carry(&lane_column(i), field, made.column(&field.name)?);
-                    checks.extend(check.map(|c| (field.name.clone(), c)));
-                    value
-                }
-                false => lane_column(i),
-            };
-            values.push(format!("{value} AS {name}"));
+            if !load.schema.fields.iter().any(|f| f.name == field.name) {
+                continue;
+            }
+            let (value, check) = carry(&lane_column(i), field, made.column(&field.name)?);
+            let (value, check) = (format!("{value} AS {name}"), check.map(|c| (&field.name, c)));
+            if load.key.contains(&field.name) {
+                key_values.push(value.clone());
+                key_checks.extend(check.clone());
+            }
+            values.push(value);
+            checks.extend(check);
         }
-        let staged = format!(
-            "(SELECT {} FROM (SELECT * FROM {} ORDER BY {} LIMIT 1 BY {}) WHERE {})",
-            values.join(", "),
+        let newest = format!(
+            "SELECT * FROM {} ORDER BY {} LIMIT 1 BY {}",
             sql(&stage.table),
             order.join(", "),
-            key.join(", "),
-            checked(checks)
+            key.join(", ")
         );
-        let alive = if load.changes { format!("NOT {}", quote(DELETED)) } else { "1".into() };
+        // A deleted row may have nothing but its key, so only that is converted.
+        let staged_keys = format!(
+            "(SELECT {} FROM ({newest}) WHERE {})",
+            key_values.join(", "),
+            checked(key_checks)
+        );
+        let alive = match at(DELETED).filter(|_| load.changes) {
+            Some(i) => format!("SELECT * FROM ({newest}) WHERE NOT {}", lane_column(i)),
+            None => newest,
+        };
+        let staged =
+            format!("(SELECT {} FROM ({alive}) WHERE {})", values.join(", "), checked(checks));
         let names: Vec<&str> = load.schema.fields.iter().map(|f| &*f.name).collect();
         let columns = list(&names);
         let keys = list(&load.key);
@@ -1074,7 +1086,7 @@ impl Inner {
             let on = on.collect::<Vec<_>>().join(" AND ");
             let typed = typed.join(", ");
             let null: Vec<_> = load.key.iter().map(|k| format!("t.{} IS NULL", quote(k))).collect();
-            let touched = format!("({typed}) IN (SELECT {keys} FROM {staged})");
+            let touched = format!("({typed}) IN (SELECT {keys} FROM {staged_keys})");
             self.copy(now, new, &format!("NOT ({touched}) OR {}", null.join(" OR ")))?;
             let own: Vec<&str> = now
                 .columns
@@ -1089,24 +1101,22 @@ impl Inner {
                 let per: Vec<_> = load.key.iter().map(|k| format!("s.{}", quote(k))).collect();
                 self.execute(&format!(
                     "INSERT INTO {} ({columns}, {}) SELECT {}, {} FROM {} AS t \
-                     INNER JOIN {staged} AS s ON {} WHERE {} LIMIT 1 BY {}",
+                     INNER JOIN {staged} AS s ON {on} LIMIT 1 BY {}",
                     sql(new),
                     list(&own),
                     ours.join(", "),
                     theirs.join(", "),
                     sql(&now.table),
-                    on,
-                    alive.replacen("NOT ", "NOT s.", 1),
                     per.join(", ")
                 ))?;
                 missing = format!(
-                    " AND ({keys}) NOT IN (SELECT {typed} FROM {} AS t WHERE {touched})",
+                    " WHERE ({keys}) NOT IN (SELECT {typed} FROM {} AS t WHERE {touched})",
                     sql(&now.table)
                 );
             }
         }
         self.execute(&format!(
-            "INSERT INTO {} ({columns}) SELECT {columns} FROM {staged} WHERE {alive}{missing}",
+            "INSERT INTO {} ({columns}) SELECT {columns} FROM {staged}{missing}",
             sql(new)
         ))?;
         if let (Some(before), Some(now)) = (before, now) {
