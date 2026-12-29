@@ -270,6 +270,9 @@ pub fn same_columns(old: &Relation, new: &Relation) -> bool {
 
 /// Whether something belongs to a table that another would not have in its place.
 pub fn is_special(db: &mut Connection, old: &Relation, new: &Relation) -> Result<bool> {
+    if !sees_dependencies(db)? {
+        return Ok(true);
+    }
     let id = old.id;
     let mut has = vec![
         format!("sys.foreign_keys WHERE parent_object_id = {id} OR referenced_object_id = {id}"),
@@ -318,6 +321,9 @@ pub fn is_special(db: &mut Connection, old: &Relation, new: &Relation) -> Result
 
 /// Whether the server refuses to empty the table at once, or somebody would want to see each row go.
 pub fn keeps_rows(db: &mut Connection, relation: &Relation) -> Result<bool> {
+    if !sees_dependencies(db)? {
+        return Ok(true);
+    }
     let id = relation.id;
     any(
         db,
@@ -344,6 +350,13 @@ pub fn keeps_rows(db: &mut Connection, relation: &Relation) -> Result<bool> {
 /// Whether an index leaves out rows that it has already, instead of an error.
 pub fn drops_rows(db: &mut Connection, relation: &Relation) -> Result<bool> {
     any(db, &[format!("sys.indexes WHERE object_id = {} AND ignore_dup_key = 1", relation.id)])
+}
+
+/// Whether the user may ask which views depend on a table. The right to change the table is not
+/// enough, and a query that names the view of the system fails without it.
+fn sees_dependencies(db: &mut Connection) -> Result<bool> {
+    let view = "HAS_PERMS_BY_NAME('sys.sql_expression_dependencies', 'OBJECT', 'SELECT')";
+    any(db, &[format!("(SELECT 1 AS x) AS o WHERE {view} = 1")])
 }
 
 fn any(db: &mut Connection, sources: &[String]) -> Result<bool> {

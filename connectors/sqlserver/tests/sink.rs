@@ -136,6 +136,33 @@ fn a_replace_swaps_tables_unless_one_thing_would_be_lost() {
     }
 }
 
+/// The rights that the README asks for. Nobody can see with them what depends on a table.
+#[test]
+fn a_user_who_may_only_write() {
+    let db = Database::new();
+    db.run("CREATE TABLE t (id bigint, v nvarchar(max));\nINSERT INTO t VALUES (500, 'old')");
+    let user = format!("{}_w", db.name);
+    connect("master")
+        .run(&format!("CREATE LOGIN {user} WITH PASSWORD = 'Secret!123', CHECK_POLICY = OFF"));
+    db.run(&format!(
+        "CREATE USER {user};\nGRANT CREATE TABLE TO {user};\n\
+         GRANT SELECT, INSERT, UPDATE, DELETE, ALTER ON SCHEMA::dbo TO {user}"
+    ));
+    let config = json!({"url": db.url(), "user": user, "password": "Secret!123"});
+    for name in ["t", "new"] {
+        let (mut table, rows) = numbers(name, 0..100);
+        table.key.clear();
+        for (run, mode) in [("r1", Replace), ("r2", Replace), ("r3", Append)] {
+            let writer = connector(Role::Sink, &config);
+            load(writer, &format!("{name}{run}"), mode, &table, &rows).unwrap();
+        }
+        assert_eq!(count(&db, name), 200);
+    }
+    assert_eq!(leftovers(&db), []);
+    db.run(&format!("DROP USER {user}"));
+    connect("master").run(&format!("DROP LOGIN {user}"));
+}
+
 /// Without versions of rows, emptying a table at once keeps nobody waiting who would not be anyway.
 #[test]
 fn tables_are_emptied_as_quickly_as_what_belongs_to_them_allows() {

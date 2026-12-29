@@ -153,6 +153,15 @@ Append, replace, merge with deletes, schema changes, loads in chunks and several
 - Columns with JSON and exact decimal text get the extended property `elver_type`, so that they are read as that again.
 - An index takes 1700 bytes. So a text in a key may have at most 850 characters, and fewer if the key has several columns. Texts in a key have the collation `Latin1_General_100_BIN2`, which tells all apart but those that differ in spaces at the end.
 
+### Rights
+
+```sql
+GRANT CREATE TABLE TO loader;
+GRANT SELECT, INSERT, UPDATE, DELETE, ALTER ON SCHEMA::dbo TO loader;
+```
+
+These are enough for every way of writing. With `CONTROL` on the table and `GRANT SELECT ON sys.sql_expression_dependencies TO loader` as well, `replace` can put a new table in the place of the old one if nothing else belongs to that, which is faster than exchanging its rows.
+
 ## Not supported
 
 Windows logins (Kerberos, NTLM), TDS 8.0 (`Encrypt=Strict`), and Change Data Capture, which needs a job on the server and more rights than Change Tracking.
