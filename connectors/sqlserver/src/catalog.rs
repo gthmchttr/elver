@@ -233,7 +233,8 @@ fn read(db: &mut Connection, which: &str, params: &[&str]) -> Result<Vec<Relatio
     };
     let sql = format!(
         "SELECT CAST(o.object_id AS bigint), c.name, c.column_id, \
-         CASE c.system_type_id WHEN 240 THEN t.name ELSE TYPE_NAME(c.system_type_id) END, \
+         CASE WHEN c.system_type_id = 240 OR t.name = 'vector' THEN t.name \
+          ELSE TYPE_NAME(c.system_type_id) END, \
          CAST(c.max_length AS int), c.precision, c.scale, c.is_nullable, c.collation_name, \
          CAST(p.value AS nvarchar(100)), \
          CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.check_constraints AS k \

@@ -214,7 +214,7 @@ pub fn fit(c: &Column, value: &str) -> Result<Fit> {
         "time" | "datetime2" | "datetimeoffset" if c.scale < 6 => rounds(value, &ty, &c.kind, 6),
         "datetime" => rounds(value, &ty, "datetime2", 3),
         "smalldatetime" => rounds(value, &ty, "datetime2", 0),
-        "xml" | "json" | "vector" => cast(&ty),
+        "xml" | "json" => cast(&ty),
         "hierarchyid" => Fit { value: format!("hierarchyid::Parse({value})"), changes: None },
         "sql_variant" => Fit {
             value: format!("CAST({value} AS nvarchar(4000))"),

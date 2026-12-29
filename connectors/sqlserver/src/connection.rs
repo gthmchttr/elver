@@ -482,7 +482,8 @@ fn classify(code: u32, severity: u8) -> ErrorClass {
         | 9400..=9500
         | 13_608
         | 13_609
-        | 13_614 => BadData,
+        | 13_614
+        | 42_203..=42_209 => BadData,
         // Raised by triggers and procedures.
         50_000.. => BadData,
         // Columns or tables that are missing, there twice, too many, or that others depend on.

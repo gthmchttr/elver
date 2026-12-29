@@ -178,7 +178,7 @@ fn values_that_do_not_fit_the_users_columns_exactly_are_refused() {
     let year = 1_704_067_200_000_000;
     let dec = |p, s| T::Decimal { precision: p, scale: s };
     let latin = "COLLATE Latin1_General_CI_AS";
-    let cases = vec![
+    let mut cases = vec![
         ("nvarchar(3)".into(), T::Text, Cell::text("abc"), Cell::text("abcd")),
         ("nvarchar(3)".into(), T::Text, Cell::text("ab "), Cell::text("abc ")),
         (
@@ -229,6 +229,10 @@ fn values_that_do_not_fit_the_users_columns_exactly_are_refused() {
         ("sql_variant".into(), T::Text, Cell::text("x"), Cell::text("x".repeat(4001))),
         ("int CHECK (v < 9)".into(), T::Int32, Cell::Int(8), Cell::Int(9)),
     ];
+    if version() >= 17 {
+        cases.push(("json".into(), T::Json, Cell::text("[1]"), Cell::text("[1")));
+        cases.push(("vector(2)".into(), T::Text, Cell::text("[1,2]"), Cell::text("[1]")));
+    }
     let db = Database::new();
     for (column, ty, good, bad) in cases {
         for mode in [Append, Replace, Merge] {
