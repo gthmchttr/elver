@@ -204,6 +204,10 @@ fn erasing_other_columns_is_caught() {
     caught_by("wipe_columns", "merge leaves other columns alone");
 }
 #[test]
+fn a_first_copy_that_is_no_feed_is_caught() {
+    caught_by("plain_copy", "a feed is of one kind from its first read on");
+}
+#[test]
 fn skipping_a_lost_position_is_caught() {
     caught_by("skip_lost", "a lost position is reported");
 }

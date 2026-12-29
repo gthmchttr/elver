@@ -52,6 +52,7 @@ pub(super) const CASES: &[Case] = &[
         needs: &[Resume, Source],
         run: acknowledge,
     },
+    Case { name: "a feed is of one kind from its first read on", needs: &[Resume, Source], run: kind },
     Case { name: "a lost position is reported", needs: &[Resume, Source], run: position_lost },
 ];
 
@@ -121,6 +122,14 @@ fn arrange(table: &TableDef, plan: &StreamPlan, parts: Vec<Vec<Row>>) -> Result<
     }
     let row = |row: Row| order.iter().map(|&i| row[i].clone()).collect();
     Ok(Delivered { changes: plan.changes, rows: parts.into_iter().flatten().map(row).collect() })
+}
+
+impl Delivered {
+    /// The numbers of the changes.
+    fn sequences(&self) -> impl Iterator<Item = i64> + '_ {
+        let last = |row: &Row| if let Some(Cell::Int(n)) = row.last() { Some(*n) } else { None };
+        self.rows.iter().filter(|_| self.changes).filter_map(last)
+    }
 }
 
 /// Applies what was delivered on top of `state`, the way a correct destination would.
@@ -692,6 +701,9 @@ struct Feed {
     state: Vec<Row>,
     position: Option<serde_json::Value>,
     changes: bool,
+    /// The highest number of a change in the first read, and in all.
+    copied: i64,
+    highest: i64,
 }
 
 impl Feed {
@@ -702,12 +714,14 @@ impl Feed {
         drive::open(&source, &[&table], None, mode)?;
         let got = stream(&source, 0, &table, 3)?;
         let changes = got.changes;
+        let copied = got.sequences().max().unwrap_or(i64::MIN);
         let end = drive::finish(&source)?;
         let state = fold(&table, &[], got)?;
         same(&rows, &state, &table.schema, "the first read of the feed")?;
         ensure!(end.position.is_some(), "no position after a resumed read");
         ensure!(!end.more, "more rows announced after an unbounded read");
-        Ok(Self { table, source, rows, state, position: end.position, changes })
+        let position = end.position;
+        Ok(Self { table, source, rows, state, position, changes, copied, highest: copied })
     }
 
     fn change(&mut self, ctx: &Ctx, tag: i64) -> Result<()> {
@@ -721,10 +735,18 @@ impl Feed {
 
     /// Reads on from the saved position and moves it.
     fn read(&mut self, max_rows: Option<u64>) -> Result<bool> {
-        let mode = self.mode(max_rows);
-        let (state, end) = read(&self.source, &self.table, &self.state, mode, 3)?;
+        drive::open(&self.source, &[&self.table], None, self.mode(max_rows))?;
+        let got = stream(&self.source, 0, &self.table, 3)?;
+        let end = drive::finish(&self.source)?;
         ensure!(end.position.is_some(), "no position after a resumed read");
-        (self.state, self.position) = (state, end.position);
+        // The destination makes its table for the first read, and a history keeps every number.
+        let (first, later) = (self.changes, got.changes);
+        ensure!(first == later, "the first read has `changes: {first}`, a later one {later}");
+        let lowest = got.sequences().min().unwrap_or(i64::MAX);
+        let copied = self.copied;
+        ensure!(!later || lowest > copied, "change {lowest} is not above the first read, {copied}");
+        self.highest = self.highest.max(got.sequences().max().unwrap_or(i64::MIN));
+        (self.state, self.position) = (fold(&self.table, &self.state, got)?, end.position);
         Ok(end.more)
     }
 
@@ -823,9 +845,23 @@ fn acknowledge(ctx: &Ctx) -> CheckResult {
     Ok(Done::Checked)
 }
 
+fn kind(ctx: &Ctx) -> CheckResult {
+    let mut feed = Feed::start(ctx, "history")?;
+    // Nothing new, and something, in one read and in several.
+    feed.read(None)?;
+    feed.change(ctx, 1)?;
+    while feed.read(Some(4))? {}
+    feed.change(ctx, 2)?;
+    feed.read(None)?;
+    feed.caught_up("after reads of every kind")?;
+    Ok(Done::Checked)
+}
+
 fn position_lost(ctx: &Ctx) -> CheckResult {
     let mut feed = Feed::start(ctx, "trimmed")?;
     feed.change(ctx, 1)?;
+    feed.read(None)?;
+    feed.change(ctx, 2)?;
     if let Staged::Impossible(why) = ctx.sandbox.lose_position(&feed.table)? {
         return Ok(Done::NotTested(why));
     }
@@ -837,5 +873,16 @@ fn position_lost(ctx: &Ctx) -> CheckResult {
             e.class
         ),
     }
+    // Everything is read again. In a history, that counts as newer than what is there.
+    let source = Conn::source(ctx)?;
+    let mode = ReadMode::Resume { position: None, max_rows: None };
+    drive::open(&source, &[&feed.table], None, mode)?;
+    let again = stream(&source, 0, &feed.table, 3)?;
+    drive::finish(&source)?;
+    let (lowest, highest) = (again.sequences().min().unwrap_or(i64::MAX), feed.highest);
+    ensure!(
+        !again.changes || lowest >= highest,
+        "after a lost position, change {lowest} comes before {highest}, which was read earlier"
+    );
     Ok(Done::Checked)
 }

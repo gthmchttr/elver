@@ -175,6 +175,8 @@ struct View {
     tables: Vec<Vec<Stored>>,
     /// Resumed reads: (sequence, event), per stream.
     changes: Option<Vec<Vec<(i64, Event)>>>,
+    /// Whether they began with the tables as they were.
+    is_copy: bool,
     bounds: Vec<Option<CursorBounds>>,
     end: ReadEnd,
 }
@@ -254,6 +256,7 @@ impl Source for Config {
             config: self.clone(),
             tables: vec![],
             changes: None,
+            is_copy: false,
             bounds: vec![None; streams.len()],
             end: ReadEnd::default(),
             streams,
@@ -291,13 +294,14 @@ impl Source for Config {
                     // Without a position the tables as they were come first.
                     let old = base(name).iter().filter(|_| from.is_none()).map(|s| {
                         let (row, corrupt) = (s.row.clone(), s.corrupt);
-                        (0, Event { stream: name.clone(), row, deleted: false, corrupt })
+                        (log.first as i64, Event { stream: name.clone(), row, deleted: false, corrupt })
                     });
                     let new = (log.first..).zip(&log.events);
                     let new = new.filter(|(o, e)| (start..to).contains(o) && e.stream == *name);
                     old.chain(new.map(|(o, e)| (o as i64 + 1, e.clone()))).collect()
                 });
                 view.changes = Some(changes.collect());
+                view.is_copy = from.is_none();
                 view.end = ReadEnd { position: Some(json!(to)), more: to < last };
             }
         }
@@ -336,7 +340,7 @@ impl Snapshot for View {
             (0..of).map(|index| Partition { index, descriptor: part.clone() }).collect();
         Ok(StreamPlan {
             schema: protocol::Schema { fields },
-            changes: self.changes.is_some(),
+            changes: self.changes.is_some() && !(self.is_copy && self.config.faulty("plain_copy")),
             key: def.key.clone(),
             partitions,
         })
@@ -380,7 +384,9 @@ impl Snapshot for View {
                     continue;
                 }
                 let mut row = project(&event.row);
-                row.extend([Cell::Bool(event.deleted), Cell::Int(*sequence)]);
+                if !(self.is_copy && self.config.faulty("plain_copy")) {
+                    row.extend([Cell::Bool(event.deleted), Cell::Int(*sequence)]);
+                }
                 rows.push(row);
             }
         } else {
