@@ -1067,3 +1067,13 @@ fn dictionaries_of_times_respect_nanoseconds() {
     let got = read_columns(vec![("at", at())], json!({"nanoseconds": "cut"}), 0).unwrap();
     assert_eq!(got.rows, [vec![int(1)], vec![int(1)], vec![Cell::Null]]);
 }
+
+/// Bytes inside a list are written as `\x` and hex, as JSON writes a backslash.
+#[test]
+fn bytes_in_nested_columns() {
+    let names = BinaryArray::from_vec(vec![b"\x00\xff"]);
+    let item = Arc::new(arrow::Field::new("item", arrow::DataType::Binary, true));
+    let lists = ListArray::new(item, OffsetBuffer::from_lengths([1]), Arc::new(names), None);
+    let got = read_columns(vec![("l", Arc::new(lists))], json!({}), 0).unwrap();
+    assert_eq!(got.rows, [vec![t(r#"["\\x00ff"]"#)]]);
+}

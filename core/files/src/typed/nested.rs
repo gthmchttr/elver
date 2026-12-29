@@ -111,6 +111,10 @@ impl Value {
                     | (Decimal { .. } | NumericText | Json, _) => cells.show(i, b'T', out)?,
                     _ => {
                         out.push(b'"');
+                        // Bytes are shown as `\x` and hex, and JSON escapes a backslash.
+                        if matches!(cells, Cells::Binary(_)) {
+                            out.push(b'\\');
+                        }
                         cells.show(i, b'T', out)?;
                         out.push(b'"');
                     }
