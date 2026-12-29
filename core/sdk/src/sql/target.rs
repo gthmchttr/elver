@@ -161,7 +161,7 @@ impl<D: Dialect> Target for SqlTarget<D> {
                 // The runner adds these to a history itself.
                 s.fields.retain(|f| f.name != DELETED && f.name != SEQUENCE);
             }
-            Ok(TargetStatus { schema, last_commit: inner.last_receipt(i)? })
+            Ok(TargetStatus { schema, last_commit: inner.last_receipt(i)?, at_most_once: false })
         };
         (0..streams).map(status).collect()
     }

@@ -198,9 +198,24 @@ fn wrong_count(ctx: &Ctx) -> CheckResult {
     Ok(Done::Checked)
 }
 
+/// A target that keeps no receipts must say so, in every answer.
+fn no_receipts(ctx: &Ctx, table: &TableDef, mode: WriteMode) -> CheckResult {
+    drive::load(ctx, "first", &[Put::new(table, mode, many(0..7, "first"))])?;
+    let sink = Conn::sink(ctx)?;
+    let status = drive::lock(&sink, &[&table.name], "reader")?;
+    ensure!(status[0].at_most_once, "whether a target keeps receipts changed after a commit");
+    // "Not found" would tell the runner that it is safe to commit again.
+    let found = drive::lookup(&sink, "first", 0);
+    ensure!(found.is_err(), "a commit that nobody can look up was looked up: {found:?}");
+    Ok(Done::Checked)
+}
+
 fn receipts(ctx: &Ctx) -> CheckResult {
     let table = pairs("kept");
     let mode = base_mode(ctx)?;
+    if drive::at_most_once(ctx, "kept")? {
+        return no_receipts(ctx, &table, mode);
+    }
     let state = json!({
         "cursor": i64::MAX,
         "text": "quote \" newline \n unicode 中 🎉",
@@ -277,7 +292,12 @@ fn locked(ctx: &Ctx) -> CheckResult {
     let (one, two) = (Conn::sink(ctx)?, Conn::sink(ctx)?);
     drive::lock(&one, &["mine"], "one")?;
     let streams = vec![drive::stream_id("mine")];
-    let request = Request::LockTarget { pipeline: "other".into(), streams, run_id: "two".into() };
+    let request = Request::LockTarget {
+        pipeline: "other".into(),
+        streams,
+        run_id: "two".into(),
+        at_most_once: true,
+    };
     // Refusing and waiting are both exclusive; answering "locked" is not.
     let waiting = two.client.send(request)?;
     match waiting.wait_timeout(Duration::from_millis(500)) {

@@ -45,6 +45,11 @@ fn store(path: &PathBuf, v: &impl Serialize) -> Result<()> {
     Ok(std::fs::rename(&tmp, path)?)
 }
 
+/// Keeps no receipts, and says so unless that is its fault.
+fn forgets() -> bool {
+    std::env::var_os("LEDGER_FORGETS").is_some()
+}
+
 struct Ledger;
 
 impl Connector for Ledger {
@@ -62,11 +67,16 @@ impl Connector for Ledger {
                 .shared(),
             Setting::optional("fault", SettingKind::Text, "How to misbehave").shared(),
         ];
-        Capabilities {
+        let caps = Capabilities {
             source_settings: common.clone(),
             sink_settings: common,
             ..Capabilities::default()
+        };
+        if !forgets() {
+            return caps;
         }
+        let why = "there are no receipts";
+        caps.limit(Feature::Chunks, why).limit(Feature::CommitTogether, why)
     }
     fn source(&self, config: &elver_sdk::Config) -> Result<Box<dyn Source>> {
         Ok(Box::new(parse::<Config>(config.all()?.clone())?))
@@ -645,6 +655,7 @@ impl Target for Locked {
         self.each(|t| TargetStatus {
             schema: t.schema,
             last_commit: t.receipts.into_iter().rfind(|r| self.ours(r)).map(|r| self.stored(r.1)),
+            at_most_once: forgets() && !self.config.faulty("forgets_silently"),
         })
     }
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
@@ -710,7 +721,7 @@ impl Target for Locked {
             std::thread::sleep(Duration::from_millis(40));
         }
         for (i, name) in self.names.iter().enumerate() {
-            if i == 0 || !self.config.faulty("partial_receipts") {
+            if !forgets() && (i == 0 || !self.config.faulty("partial_receipts")) {
                 db.tables
                     .entry(name.clone())
                     .or_default()

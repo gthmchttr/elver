@@ -218,3 +218,19 @@ fn a_connector_that_is_asked_to_exit_does() {
     client.shutdown(LIMIT);
     assert_eq!(process.lock().unwrap().try_wait().unwrap().unwrap().code(), Some(0));
 }
+
+/// Elver 0.1.0 does not know targets without receipts, and would commit to one again and again.
+#[test]
+fn an_older_runner_gets_no_target_without_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = start(Role::Sink, json!({"dir": dir.path(), "forgets": true}));
+    // Word for word what it sends.
+    let request = json!({
+        "op": "lock_target", "pipeline": "p", "run_id": "r",
+        "streams": [{"namespace": null, "name": "numbers"}],
+    });
+    let e = sink.call(serde_json::from_value(request).unwrap()).unwrap_err();
+    assert_eq!(e.class, ErrorClass::Config);
+    assert!(e.message.contains("needs a newer elver"), "{e}");
+    assert!(lock(&sink, &stream(), "r").unwrap()[0].at_most_once);
+}

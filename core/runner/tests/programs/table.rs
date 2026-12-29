@@ -423,7 +423,11 @@ impl Target for Locked {
     fn status(&self) -> Result<Vec<TargetStatus>> {
         self.each(|t| {
             let mut ours = t.receipts.into_iter().filter(|r| r.0 == self.pipeline);
-            TargetStatus { schema: t.schema, last_commit: ours.next_back().map(|r| r.1) }
+            TargetStatus {
+                schema: t.schema,
+                last_commit: ours.next_back().map(|r| r.1),
+                at_most_once: false,
+            }
         })
     }
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {

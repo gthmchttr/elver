@@ -8,7 +8,7 @@ use crate::failure::{advice, Changed, Failure};
 use crate::memory::{self, start, Part, Reached, Saved, Start};
 use crate::plan::{label, load_at_once, Plan, StreamPlan, Unit};
 use crate::process::{Cancel, Connector, Pair, Patience};
-use crate::store::{NewCommit, Store};
+use crate::store::{NewCommit, Outcome, Store};
 use crate::{Event, Runner, Waiting};
 use elver_config::{Limit, Pipeline, Read};
 use elver_protocol::*;
@@ -225,7 +225,7 @@ impl Run<'_> {
         }
         let (mut session, mut targets) = self.lock(unit, tally.part.clone())?;
         tally.asked = true;
-        self.settle_old(unit, tally)?;
+        self.settle_old(unit, tally, targets.iter().any(|t| t.at_most_once))?;
         let part = unfinished(self.pipeline, unit, &session, &targets);
         if part.is_none() && unit.divide_by.is_some() {
             // Commits that are lost again are no progress, so they must not allow retries forever.
@@ -274,7 +274,7 @@ impl Run<'_> {
     /// Runs that died between a commit and writing it down left commits marked as pending. Their
     /// outcome does not matter for this load, but the record should be right, and a group that was
     /// only partly committed must be noticed.
-    fn settle_old(&mut self, unit: &Unit, tally: &mut Tally) -> Result<()> {
+    fn settle_old(&mut self, unit: &Unit, tally: &mut Tally, at_most_once: bool) -> Result<()> {
         let mut ours: Vec<_> = unit.targets().map(label).collect();
         ours.sort();
         let pending = match self.store.pending(&self.plan.pipeline) {
@@ -285,9 +285,16 @@ impl Run<'_> {
             }
         };
         for (session, chunk, _) in pending.into_iter().filter(|p| p.2 == ours) {
+            if at_most_once {
+                // Nobody will ever know, so there is no point in asking again with every run.
+                let settled = self.store.settle(&session, chunk, Outcome::Unknown);
+                self.record(settled);
+                continue;
+            }
             match self.sink(Request::LookupCommit { run_id: session.clone(), chunk }) {
                 Ok(Response::Lookup { receipts }) => {
-                    let settled = self.store.settle(&session, chunk, receipts.is_some());
+                    let settled =
+                        self.store.settle(&session, chunk, Outcome::known(receipts.is_some()));
                     self.record(settled);
                 }
                 Ok(other) => return pair_sink(self.pair.as_ref()).unexpected(&other),
@@ -650,12 +657,15 @@ impl Run<'_> {
         let run_id = format!("{}-e{i}-{}", load.session, load.chunk);
         let pipeline = self.plan.pipeline.clone();
         let streams = vec![target.clone()];
-        let request = Request::LockTarget { pipeline, streams, run_id };
+        let request = Request::LockTarget { pipeline, streams, run_id, at_most_once: true };
         let status = match sink.call(request, &patience)? {
             Response::Locked { mut streams } if streams.len() == 1 => streams.remove(0),
             other => return sink.unexpected(&other),
         };
         errors_ours(target, &status)?;
+        if status.at_most_once {
+            return Err(unsaved());
+        }
         // Without any, there is nothing to make a file for, unless an old one must be emptied.
         if count > 0 || status.schema.is_some() {
             // The planner makes sure that a replace has just one commit.
@@ -795,6 +805,9 @@ impl Run<'_> {
     }
 }
 
+const NO_RECORD: &str =
+    "this destination keeps no record of what was sent, so it is not tried again";
+
 /// One session: from taking the lock until the last commit under it.
 struct Load<'a> {
     unit: &'a Unit,
@@ -871,7 +884,7 @@ impl Run<'_> {
                 ErrorClass::Cancelled => Some("cancelled while committing".into()),
                 // Any other class promises that nothing changed.
                 _ => {
-                    let settled = self.store.settle(session, chunk, false);
+                    let settled = self.store.settle(session, chunk, Outcome::NotCommitted);
                     self.record(settled);
                     // Another run may have cleared what was collected so far.
                     tally.refused =
@@ -881,6 +894,12 @@ impl Run<'_> {
             },
         };
         let direct = doubt.is_none();
+        if let (Some(doubt), true) = (&doubt, load.targets.iter().any(|t| t.at_most_once)) {
+            let settled = self.store.settle(session, chunk, Outcome::Unknown);
+            self.record(settled);
+            tally.unknown = Some(NO_RECORD.into());
+            return Err(Error::new(ErrorClass::CommitUnknown, doubt));
+        }
         if let Some(doubt) = doubt {
             let landed = match self.look_up(load, &expected, &patience) {
                 Ok(landed) => landed,
@@ -893,7 +912,7 @@ impl Run<'_> {
                     return Err(Error::new(ErrorClass::CommitUnknown, doubt));
                 }
             };
-            let settled = self.store.settle(session, chunk, landed);
+            let settled = self.store.settle(session, chunk, Outcome::known(landed));
             self.record(settled);
             if !landed {
                 tally.resolved = Some(
@@ -907,7 +926,7 @@ impl Run<'_> {
             tally.resolved = Some(how.into());
             self.warn(load.unit.label(), format!("{doubt}: {how}, so it counts"));
         } else {
-            let settled = self.store.settle(session, chunk, true);
+            let settled = self.store.settle(session, chunk, Outcome::Committed);
             self.record(settled);
         }
         tally.part = (load.unit.divide_by.is_some() && !last).then(|| load.session.clone());
@@ -1015,7 +1034,12 @@ fn pair_sink(pair: Option<&Pair>) -> &Connector {
 
 pub(crate) fn lock_request(pipeline: &str, unit: &Unit, session: &str) -> Request {
     let streams = unit.targets().cloned().collect();
-    Request::LockTarget { pipeline: pipeline.into(), streams, run_id: session.into() }
+    Request::LockTarget {
+        pipeline: pipeline.into(),
+        streams,
+        run_id: session.into(),
+        at_most_once: true,
+    }
 }
 
 /// For each stream of a unit, another pipeline name under which the same stream was loaded into the
@@ -1128,6 +1152,14 @@ pub(crate) fn required(s: &StreamPlan, target: &TargetStatus) -> Vec<String> {
 
 fn errors_state() -> serde_json::Value {
     serde_json::json!({ "elver": 1, "errors": true })
+}
+
+/// They are committed before the data and again if that is tried again, which takes receipts.
+pub(crate) fn unsaved() -> Error {
+    Error::config(
+        "bad rows cannot be saved here, because this destination keeps no record of what was \
+         loaded; leave out `errors`, and allow some with `max_rejected`",
+    )
 }
 
 /// Never writes bad rows into a table that is something else.
@@ -1265,7 +1297,9 @@ fn failure(unit: &Unit, tally: &Tally, e: Error, cancelled: bool) -> Failure {
     let class = if cancelled { ErrorClass::Cancelled } else { e.class };
     let again = |s: &StreamPlan| s.read == Read::Full && s.write == WriteMode::Append;
     let (changed, next) = if let Some(why) = &tally.unknown {
-        let next = if unit.streams.iter().any(again) {
+        let next = if why == NO_RECORD {
+            "check what arrived before running again, because every run sends all rows"
+        } else if unit.streams.iter().any(again) {
             "check whether the target holds this run's rows before running again, because every \
              run appends the whole table"
         } else {

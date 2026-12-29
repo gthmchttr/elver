@@ -193,7 +193,12 @@ fn raw_sink(ctx: &Ctx) -> CheckResult {
     let mut sink = raw(ctx, Role::Sink, ctx.sandbox.sink_settings())?;
     let streams = vec![drive::stream_id("quiet")];
     let pipeline = "conformance".into();
-    sink.call(Request::LockTarget { pipeline, streams, run_id: "quiet".into() })?;
+    sink.call(Request::LockTarget {
+        pipeline,
+        streams,
+        run_id: "quiet".into(),
+        at_most_once: true,
+    })?;
     sink.abandon()?;
     drive::lock_after_crash(&Conn::sink(ctx)?, &["quiet"], "next")?;
     Ok(Done::Checked)
@@ -270,6 +275,7 @@ fn secrets(ctx: &Ctx, role: Role) -> CheckResult {
                     pipeline: "conformance".into(),
                     streams: vec![drive::stream_id("secret")],
                     run_id: "secret".into(),
+                    at_most_once: true,
                 },
             },
         ];

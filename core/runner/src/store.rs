@@ -44,7 +44,7 @@ CREATE TABLE commits (
     target TEXT NOT NULL,
     pipeline TEXT NOT NULL,
     run_id TEXT NOT NULL,
-    status TEXT NOT NULL,       -- pending, committed, not_committed
+    status TEXT NOT NULL,       -- pending, committed, not_committed, unknown
     rows INTEGER NOT NULL,
     last INTEGER NOT NULL,      -- no more chunks follow
     state TEXT NOT NULL,        -- cursor or position, as stored in the destination
@@ -110,6 +110,25 @@ pub struct CommitRecord {
     /// Cursor or position, as JSON.
     pub state: String,
     pub at: i64,
+}
+
+/// How a commit ended, as far as anyone will ever know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Committed,
+    NotCommitted,
+    /// The target commits [at most once](elver_protocol::TargetStatus::at_most_once).
+    Unknown,
+}
+
+impl Outcome {
+    pub fn known(committed: bool) -> Self {
+        if committed {
+            Self::Committed
+        } else {
+            Self::NotCommitted
+        }
+    }
 }
 
 pub(crate) struct NewCommit<'a> {
@@ -316,8 +335,12 @@ impl Store {
         run().map_err(failed("recording a commit"))
     }
 
-    pub(crate) fn settle(&self, session: &str, chunk: u32, committed: bool) -> Result<()> {
-        let status = if committed { "committed" } else { "not_committed" };
+    pub(crate) fn settle(&self, session: &str, chunk: u32, how: Outcome) -> Result<()> {
+        let status = match how {
+            Outcome::Committed => "committed",
+            Outcome::NotCommitted => "not_committed",
+            Outcome::Unknown => "unknown",
+        };
         let sql = "UPDATE commits SET status = ?, at = ? WHERE session = ? AND chunk = ?";
         let done = self.db.execute(sql, params![status, now(), session, chunk]);
         done.map(drop).map_err(failed("recording a commit"))
@@ -546,7 +569,7 @@ mod tests {
             let c = NewCommit { session: run, chunk: 0, last, pipeline, run_id: run, targets };
             store.begin_commit(&c).unwrap();
             if let Some(done) = done {
-                store.settle(run, 0, done).unwrap();
+                store.settle(run, 0, Outcome::known(done)).unwrap();
             }
         };
         commit("p", "old", "often", true, Some(true));
@@ -600,7 +623,7 @@ mod tests {
                         let (session, pipeline, run_id) = (&*name, &*name, &*name);
                         let c = NewCommit { session, chunk, last: true, pipeline, run_id, targets };
                         store.begin_commit(&c).unwrap();
-                        store.settle(&name, chunk, chunk < 19).unwrap();
+                        store.settle(&name, chunk, Outcome::known(chunk < 19)).unwrap();
                     }
                     assert_eq!(store.latest_commits(&name).unwrap()[0].chunk, 18);
                 });

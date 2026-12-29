@@ -7,14 +7,22 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-struct Ledger(Option<&'static str>);
+struct Ledger {
+    fault: Option<&'static str>,
+    /// Keeps no receipts.
+    forgets: bool,
+}
 
 impl Harness for Ledger {
     fn command(&self) -> Command {
-        Command::new(env!("CARGO_BIN_EXE_elver-connector-ledger"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_elver-connector-ledger"));
+        if self.forgets {
+            command.env("LEDGER_FORGETS", "1");
+        }
+        command
     }
     fn sandbox(&self, dir: &Path) -> Result<Box<dyn Sandbox>> {
-        Ok(Box::new(Files { dir: dir.into(), fault: self.0 }))
+        Ok(Box::new(Files { dir: dir.into(), fault: self.fault }))
     }
 }
 
@@ -133,7 +141,7 @@ impl Sandbox for Files {
 }
 
 fn judge(fault: Option<&'static str>) -> Report {
-    conformance::run(&Ledger(fault), &Options::default())
+    conformance::run(&Ledger { fault, forgets: false }, &Options::default())
 }
 
 #[test]
@@ -144,6 +152,16 @@ fn the_ledger_conforms() {
     let skipped: Vec<_> = skipped.map(|c| c.name).collect();
     let no_sql = ["only the rows that a filter leaves are read"];
     assert_eq!(skipped, no_sql, "everything else applies to the ledger:\n{report}");
+}
+
+#[test]
+fn a_sink_without_receipts_conforms_if_it_says_so() {
+    let options = Options { rounds: 2, ..Options::default() };
+    conformance::run(&Ledger { fault: None, forgets: true }, &options).assert();
+    let broken = Ledger { fault: Some("forgets_silently"), forgets: true };
+    let by = "receipts and state come back with the lock";
+    let report = conformance::run(&broken, &Options { only: vec![by.into()], ..options });
+    assert_eq!(report.failures().len(), 1, "{report}");
 }
 
 /// The broken variant must be failed, and by the check that is there for its mistake.
@@ -186,7 +204,7 @@ fn a_wrong_count_is_caught() {
 /// Faults that would slow or disturb unrelated checks, so only the one that must catch them runs.
 fn caught_by(fault: &'static str, by: &str) {
     let options = Options { only: vec![by.into()], ..Options::default() };
-    let report = conformance::run(&Ledger(Some(fault)), &options);
+    let report = conformance::run(&Ledger { fault: Some(fault), forgets: false }, &options);
     println!("{report}");
     assert_eq!(report.failures().len(), 1, "{fault} got past {by:?}:\n{report}");
 }
@@ -238,7 +256,10 @@ fn leaving_a_process_behind_is_caught() {
 fn suites_side_by_side_do_not_find_each_others_processes() {
     let suite = |rounds| {
         let only = vec!["source killed".to_string()];
-        conformance::run(&Ledger(None), &Options { rounds, seed: 7, only })
+        conformance::run(
+            &Ledger { fault: None, forgets: false },
+            &Options { rounds, seed: 7, only },
+        )
     };
     std::thread::scope(|scope| {
         let long = scope.spawn(|| suite(130));

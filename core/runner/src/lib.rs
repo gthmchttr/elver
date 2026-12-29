@@ -357,6 +357,9 @@ fn look_at_targets(
         }
         Err(e) => return Err(e),
     };
+    if targets.iter().any(|t| t.at_most_once) {
+        once(unit)?;
+    }
     let mut starts = load::starts(store, pipeline, unit, &targets, &former)?;
     let part = load::unfinished(pipeline, unit, &session, &targets);
     let alters = unit.streams.iter().zip(&targets).map(|(s, target)| {
@@ -389,6 +392,29 @@ fn look_at_targets(
         }
         s.alter = Some(alter);
     }
+    Ok(())
+}
+
+/// What a unit must be like if a target commits [at most once](TargetStatus::at_most_once).
+fn once(unit: &mut Unit) -> Result<()> {
+    if unit.streams.iter().any(|s| s.errors.is_some()) {
+        return Err(load::unsaved());
+    }
+    if unit.streams.iter().any(|s| s.read != Read::Full) {
+        return Err(Error::config(
+            "this destination keeps no record of what was loaded, so no run can continue where \
+             the last one stopped; set `read: full`",
+        ));
+    }
+    if unit.large {
+        return Err(Error::config(
+            "this destination takes a load in one commit, because what was sent cannot be taken \
+             back; leave out `profile: large`",
+        ));
+    }
+    let why = "this destination keeps no record of what was sent. If it is not known how the \
+               commit ended, the run says so and does not send the rows again";
+    unit.streams.iter_mut().for_each(|s| s.choices.push(choice("commit", "tried once", why)));
     Ok(())
 }
 

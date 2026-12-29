@@ -121,7 +121,12 @@ pub fn lock_for(
     run_id: &str,
 ) -> Result<Vec<TargetStatus>> {
     let streams = names.iter().map(|n| stream_id(n)).collect();
-    let request = Request::LockTarget { pipeline: pipeline.into(), streams, run_id: run_id.into() };
+    let request = Request::LockTarget {
+        pipeline: pipeline.into(),
+        streams,
+        run_id: run_id.into(),
+        at_most_once: true,
+    };
     match sink.call(request)? {
         Response::Locked { streams } => Ok(streams),
         other => unexpected(other),
@@ -219,6 +224,11 @@ pub fn commit(sink: &Conn, run_id: &str, spec: CommitSpec) -> Result<Vec<CommitR
         }
         other => unexpected(other),
     }
+}
+
+/// Whether this target keeps no receipts.
+pub fn at_most_once(ctx: &Ctx, name: &str) -> Result<bool> {
+    Ok(lock(&Conn::sink(ctx)?, &[name], "look")?[0].at_most_once)
 }
 
 pub fn lookup(sink: &Conn, run_id: &str, chunk: u32) -> Result<Option<Vec<CommitReceipt>>> {

@@ -45,7 +45,12 @@ fn unexpected<T>(r: Response) -> Result<T> {
 
 pub fn lock(sink: &Client, streams: &[StreamId], run_id: &str) -> Result<Vec<TargetStatus>> {
     let (pipeline, streams) = ("testkit".into(), streams.to_vec());
-    match sink.call(Request::LockTarget { pipeline, streams, run_id: run_id.into() })? {
+    match sink.call(Request::LockTarget {
+        pipeline,
+        streams,
+        run_id: run_id.into(),
+        at_most_once: true,
+    })? {
         Response::Locked { streams } => Ok(streams),
         other => unexpected(other),
     }

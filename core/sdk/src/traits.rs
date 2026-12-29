@@ -90,7 +90,8 @@ pub trait Target: Send + Sync {
     /// Read after the lock was taken, never before.
     fn status(&self) -> Result<Vec<TargetStatus>>;
     /// The stored receipt of each target, if it has one for this chunk. All but the newest may have
-    /// lost their state, and very old ones may be gone.
+    /// lost their state, and very old ones may be gone. Never called for a target that commits
+    /// [at most once](TargetStatus::at_most_once).
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>>;
     /// `schemas` are the exact batches each target's writers will receive. Apply
     /// [`StreamLoad::alter`] here only if it cannot be part of the commit.

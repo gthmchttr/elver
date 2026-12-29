@@ -88,6 +88,10 @@ pub enum Request {
         pipeline: String,
         streams: Vec<StreamId>,
         run_id: String,
+        /// The runner keeps to [`TargetStatus::at_most_once`]. One from before that existed does
+        /// not send this, and would commit again: the SDK refuses to lock such a target for it.
+        #[serde(default)]
+        at_most_once: bool,
     },
     /// Sink: one entry per locked target. May be repeated between chunks if a schema changes.
     Prepare {
@@ -498,11 +502,20 @@ pub enum WriteMode {
     Merge,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TargetStatus {
     /// `None` if the target does not exist yet.
     pub schema: Option<Schema>,
     pub last_commit: Option<CommitReceipt>,
+    /// The target cannot keep receipts, such as a pipe or a program that is fed: what a commit sent
+    /// cannot be looked up or taken back. So the runner tries a commit once. If it does not learn
+    /// how that ended it says so and stops, and never sends the rows again by itself. An error that
+    /// promises that nothing was sent may be retried as everywhere. There is no `last_commit`
+    /// either, so every load is a full read in a single commit.
+    ///
+    /// Only a runner that says in [`Request::LockTarget`] that it knows this gets such a target.
+    #[serde(default)]
+    pub at_most_once: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

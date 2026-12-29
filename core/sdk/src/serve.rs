@@ -187,6 +187,7 @@ struct Writing {
     target: Arc<dyn Target>,
     run_id: String,
     streams: usize,
+    at_most_once: bool,
     schemas: Vec<SchemaRef>,
     bound: HashMap<PathBuf, UnixListener>,
     ledger: Arc<Mutex<Ledger>>,
@@ -439,7 +440,7 @@ impl<'a> Session<'a> {
                 Response::Ok
             }
 
-            Request::LockTarget { pipeline, streams, run_id } => {
+            Request::LockTarget { pipeline, streams, run_id, at_most_once: known } => {
                 self.writing = None; // release the old locks first
                 self.capabilities.require(Feature::Sink)?;
                 if streams.len() > 1 {
@@ -452,10 +453,20 @@ impl<'a> Session<'a> {
                 }
                 let target = self.sink()?.lock(&pipeline, &streams, &run_id, &cancel)?;
                 let status = one_each(target.status()?, streams.len())?;
+                let at_most_once = status.iter().any(|s| s.at_most_once);
+                if at_most_once && status.iter().any(|s| s.last_commit.is_some()) {
+                    return Err(Error::fatal("a target that keeps no receipts returned one"));
+                }
+                if at_most_once && !known {
+                    let why = "what is sent there cannot be looked up, and this version of elver \
+                               would send it twice after a failure; it needs a newer elver";
+                    return Err(Error::config(why));
+                }
                 self.writing = Some(Writing {
                     target: target.into(),
                     run_id,
                     streams: streams.len(),
+                    at_most_once,
                     schemas: vec![],
                     bound: HashMap::new(),
                     ledger: Arc::default(),
@@ -536,6 +547,12 @@ impl<'a> Session<'a> {
             }
             Request::LookupCommit { run_id, chunk } => {
                 let w = self.writing()?;
+                if w.at_most_once {
+                    // Finding nothing would mean that it is safe to commit again.
+                    let why =
+                        "this target keeps no receipts, so nobody can tell what was committed";
+                    return Err(Error::fatal(why));
+                }
                 let found = one_each(w.target.lookup(&run_id, chunk)?, w.streams)?;
                 let all: Option<Vec<_>> = found.iter().cloned().collect();
                 if all.is_none() && found.iter().any(Option::is_some) {

@@ -276,7 +276,11 @@ impl<F: Format> Target for Remote<F> {
         // Nobody can forbid nulls in a file, so they are always possible.
         let mut schema = self.known()?.schema;
         schema.iter_mut().flat_map(|s| &mut s.fields).for_each(|f| f.nullable = true);
-        Ok(vec![TargetStatus { schema, last_commit: self.held.last_commit()? }])
+        Ok(vec![TargetStatus {
+            schema,
+            last_commit: self.held.last_commit()?,
+            at_most_once: false,
+        }])
     }
 
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {

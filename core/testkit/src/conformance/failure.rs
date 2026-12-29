@@ -142,6 +142,9 @@ fn sink_killed(ctx: &Ctx) -> CheckResult {
         .map(|&(_, mode, name)| Target { table: pairs(name), mode, rows: vec![], receipt: None })
         .collect();
     ensure!(!targets.is_empty(), "a sink that can neither append, replace nor merge");
+    if drive::at_most_once(ctx, &targets[0].table.name)? {
+        return Ok(Done::NotTested("no receipt says how a commit ended".into()));
+    }
     let mut random = Random(ctx.options.seed);
     let mut times = Times::default();
     // How far the loads got, so a reader can tell whether the kills reached the commit.

@@ -57,6 +57,9 @@ impl Connector for Fake {
             ],
             sink_settings: vec![
                 Setting::required("dir", SettingKind::Text, "Where to keep the totals").shared(),
+                Setting::optional("forgets", SettingKind::Bool, "Keep no receipts")
+                    .default(false)
+                    .shared(),
                 fault(),
             ],
             ..Capabilities::default()
@@ -166,6 +169,8 @@ impl Snapshot for SourceConfig {
 #[derive(Clone, Deserialize)]
 struct SinkConfig {
     dir: PathBuf,
+    /// Without receipts it is like a pipe: what arrived is there, but nobody can tell from which run.
+    forgets: bool,
     fault: Option<Fault>,
 }
 
@@ -225,7 +230,8 @@ impl FakeTarget {
 impl Target for FakeTarget {
     fn status(&self) -> Result<Vec<TargetStatus>> {
         let schema = self.path.exists().then(schema);
-        Ok(vec![TargetStatus { schema, last_commit: self.load()?.receipts.pop() }])
+        let last_commit = self.load()?.receipts.pop();
+        Ok(vec![TargetStatus { schema, last_commit, at_most_once: self.config.forgets }])
     }
     fn lookup(&self, run_id: &str, chunk: u32) -> Result<Vec<Option<CommitReceipt>>> {
         let mut receipts = self.load()?.receipts.into_iter();
@@ -253,7 +259,9 @@ impl Target for FakeTarget {
         table.rows += rows;
         table.sum += staged.values().map(|s| s.1).sum::<i64>();
         let mut receipts = spec.receipts(&self.run_id);
-        table.receipts.extend(receipts.clone());
+        if !self.config.forgets {
+            table.receipts.extend(receipts.clone());
+        }
 
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec(&table).expect("serializable"))?;

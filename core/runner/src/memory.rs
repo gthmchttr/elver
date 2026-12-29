@@ -264,7 +264,11 @@ mod tests {
     fn target(state: Option<Value>) -> TargetStatus {
         let receipt =
             |state| CommitReceipt { run_id: "r".into(), chunk: 0, last: true, rows: 1, state };
-        TargetStatus { schema: Some(Schema::default()), last_commit: state.map(receipt) }
+        TargetStatus {
+            schema: Some(Schema::default()),
+            last_commit: state.map(receipt),
+            at_most_once: false,
+        }
     }
 
     #[test]
