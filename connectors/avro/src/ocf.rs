@@ -43,9 +43,9 @@ pub struct Index {
     pub packed: bool,
 }
 
-/// A block larger than this is not loaded. The library has the same limit for one that is
-/// decompressed.
-const MAX_BLOCK: u64 = 512 << 20;
+/// A block larger than this, compressed or not, is not loaded. Writers make blocks of some
+/// kilobytes to some megabytes, and one of the connector's ends at 16 MB.
+pub const MAX_BLOCK: u64 = 256 << 20;
 /// Rows without a single byte, such as rows of nulls only, that one block may have.
 const MAX_EMPTY_ROWS: u64 = 16 << 20;
 /// What is read at once where the file is on a disk or in a store.
@@ -419,10 +419,13 @@ pub fn compress(codec: Codec, data: &mut Vec<u8>) -> Result<()> {
 /// The rows of a block, decompressed.
 pub fn unblock(codec: Codec, data: Vec<u8>) -> Result<Vec<u8>> {
     let mut data = data;
-    codec
-        .library()
-        .decompress(&mut data)
-        .map_err(|e| bad(format!("a block cannot be decompressed: {e}")))?;
+    codec.library().decompress(&mut data).map_err(|e| {
+        // The library's words for this are about its own settings.
+        match e.to_string().contains("max_allocation_bytes") {
+            true => bad(format!("a block is larger than {} MB, decompressed", MAX_BLOCK >> 20)),
+            false => bad(format!("a block cannot be decompressed: {e}")),
+        }
+    })?;
     Ok(data)
 }
 

@@ -83,7 +83,7 @@ or infinity inside a nested value, which JSON has no numbers for.
   microsecond with `nanoseconds: error`.
 - A corrupt file fails the load and is never partly read: bad magic, a truncated block, a sync
   marker that does not match, a schema that cannot be parsed, a codec that is not known. So does
-  a block of more than 512 MB, compressed or not.
+  a block of more than 256 MB, compressed or not.
 
 Blocks may be compressed with deflate, snappy, zstandard or xz, or not at all. bzip2 is refused.
 

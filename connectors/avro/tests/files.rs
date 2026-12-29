@@ -1152,3 +1152,26 @@ fn rejected_rows_keep_their_content() {
         assert!(content.contains(part), "{content}");
     }
 }
+
+/// A few bytes that would be gigabytes are refused, with little memory.
+#[test]
+fn blocks_that_would_be_huge() {
+    let schema = r#"{"type":"record","name":"r","fields":[{"name":"b","type":"bytes"}]}"#;
+    let parsed = apache_avro::Schema::parse_str(schema).unwrap();
+    let codec = apache_avro::Codec::Deflate(Default::default());
+    let mut writer = apache_avro::Writer::with_codec(&parsed, vec![], codec).unwrap();
+    writer.append_value_ref(&record(vec![("b", V::Bytes(vec![0; 300 << 20]))])).unwrap();
+    let file = writer.into_inner().unwrap();
+    assert!(file.len() < 1 << 20);
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.avro");
+    put(&path, &file).unwrap();
+    let program = limited(dir.path(), 900_000);
+    let config = json!({"path": path});
+    let source = driver::start(&program, Role::Source, &config, &[]).unwrap();
+    driver::open(&source, &[driver::stream("t")], None, ReadMode::Table).unwrap();
+    let plan = driver::plan(&source, 0, driver::spec(1)).unwrap();
+    let refused = driver::read_to_end(&source, plan).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::BadData, "{refused}");
+    assert!(refused.message.contains("larger than 256 MB"), "{refused}");
+}
