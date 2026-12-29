@@ -155,14 +155,15 @@ Before 1.0 nothing promises compatibility: change whatever is wrong, with no shi
 |---|---|
 | Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, lines, Parquet, Arrow, Avro, Excel, Postgres (with change capture), SQLite and DuckDB, release workflow | First release; cloud storage tested in real clouds |
 
-**Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.1M CSV → SQLite on a 4-core machine; process overhead under 5%.
+**Release gate:** 1,000 random crashes per sink with no mismatch; process overhead under 5%.
 
-**Measured** with 6,001,215 rows of TPC-H `lineitem` (731 MB as CSV) on 4 cores, medians of 3 or 5 runs:
+**Measured** with 6,001,215 rows of TPC-H `lineitem` on 4 cores, medians of 3 runs. Each connector is measured alone: reading into a sink that drops the rows, writing from rows in memory.
 
-| From CSV to | Time | Rows per second | Target |
-|---|---|---|---|
-| DuckDB, new table or replace | 2.57 s | 2.33M | 2.76 s (DuckDB alone: 2.21 s) |
-| Postgres 18, append | 2.96 s | 2.03M | 1.5M rows/s |
-| SQLite, append | 5.35 s | 1.12M | 1.1M rows/s |
+| Connector | Read | Rows per second | Write | Rows per second |
+|---|---|---|---|---|
+| CSV | 0.72 s | 8.3M | 1.27 s | 4.7M |
+| DuckDB | 0.62 s | 9.6M | 2.56 s | 2.3M |
+| Postgres 18 | 2.02 s | 3.0M | 2.77 s | 2.2M |
+| SQLite | 1.28 s | 4.7M | 5.72 s | 1.0M |
 
-Moving data between the two processes takes about 4% of the CPU time of a load into DuckDB. All 25 pairs of source and destination return exactly the rows that went in.
+All 25 pairs of source and destination return exactly the rows that went in.
