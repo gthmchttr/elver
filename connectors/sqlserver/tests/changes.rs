@@ -195,7 +195,7 @@ fn a_key_that_is_only_written_differently() {
             .map(|r| (name(&Cell::text(r[0].clone().unwrap())), r[1].clone().unwrap()))
             .collect();
         let have: Vec<_> = rows.iter().map(|(k, v)| (k.clone(), name(v))).collect();
-        let mut now: Vec<_> = now.into_iter().map(|(k, v)| (k, v)).collect();
+        let mut now: Vec<_> = now.into_iter().collect();
         now.sort();
         assert_eq!(have, now);
     };

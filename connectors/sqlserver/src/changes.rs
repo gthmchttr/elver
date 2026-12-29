@@ -378,6 +378,14 @@ impl Changes {
                 return Err(Error::new(ErrorClass::Transient, why));
             }
         }
+        // A database may tell others what is not on the disk yet. If the server died now, it would
+        // forget that and count on from an earlier number, but the position would stay.
+        let sql = "SELECT CASE WHEN delayed_durability <> 0 AND \
+                   DATABASEPROPERTYEX(name, 'Updateability') = 'READ_WRITE' THEN 1 END \
+                   FROM sys.databases WHERE database_id = DB_ID()";
+        if db.value(sql, &[])?.is_some() {
+            db.batch("EXEC sys.sp_flush_log")?;
+        }
         Ok(self.end.clone())
     }
 }

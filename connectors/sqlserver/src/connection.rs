@@ -20,6 +20,8 @@ use tiberius::{AuthMethod, Client, ColumnData, Config, Query, QueryItem, SqlBulk
 const PACKET: u32 = 32_767;
 /// Where the SQL Server Browser listens.
 const BROWSER: u16 = 1434;
+/// The number of the error for a database that cannot be used.
+const CANNOT_OPEN: u32 = 4060;
 /// SQL Server 2017.
 const OLDEST: u32 = 14;
 
@@ -60,10 +62,35 @@ impl Connection {
                     Error::new(ErrorClass::Transient, why)
                 })?;
             }
-            let mut db = Self::login(settings, host, cancel, 0)?;
+            let db = Self::login(settings, host.clone(), cancel, 0);
+            let mut db = match db {
+                Err(e) if code(&e) == CANNOT_OPEN && Self::is_starting(settings, host, cancel) => {
+                    let why =
+                        "the server has just started and does not have the database ready yet";
+                    return Err(Error::new(ErrorClass::Transient, why));
+                }
+                db => db?,
+            };
             db.start()?;
             Ok(db)
         })
+    }
+
+    /// The server gives the same answer for a database that is not there and for one that it still
+    /// repairs after a crash.
+    fn is_starting(settings: &Settings, host: (String, u16), cancel: &Cancel) -> bool {
+        let mut elsewhere = settings.clone();
+        elsewhere.server.database = "master".into();
+        let state = Self::login(&elsewhere, host, cancel, 0).and_then(|mut db| {
+            // One that is being restored or repaired, and one that was not looked at yet.
+            let sql = "SELECT 1 FROM sys.databases \
+                       WHERE name = @P1 AND (state IN (1, 2, 3) OR collation_name IS NULL)";
+            db.value(sql, &[&settings.server.database])
+        });
+        match state {
+            Ok(found) => found.is_some(),
+            Err(e) => e.class == ErrorClass::Transient,
+        }
     }
 
     /// Servers in the cloud may send us to another one.
@@ -383,7 +410,7 @@ fn classify(code: u32, severity: u8) -> ErrorClass {
     use ErrorClass::*;
     match code {
         // Waiting, or doing the same again, may help: locks, deadlocks, rows or tables that changed
-        // since the snapshot, a server that starts, stops, moves or is busy.
+        // since the snapshot, a server that starts, stops, upgrades itself, moves or is busy.
         601
         | 617
         | 921
@@ -423,6 +450,7 @@ fn classify(code: u32, severity: u8) -> ErrorClass {
         | 40_613
         | 41_301..=41_325
         | 49_918..=49_920 => Transient,
+
         // Logins, permissions, and databases that are not there or cannot be used this way.
         229 | 230 | 262 | 297 | 300 | 911 | 916 | 1088 | 3952 | 4060 | 4064 | 18_450..=18_488 => {
             Config
