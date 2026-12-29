@@ -84,3 +84,8 @@ environment = { ACCEPT_EULA = "Y", MSSQL_PID = "Developer", MSSQL_TELEMETRY_ENAB
 name = "arrow"
 path = "connectors/arrow"
 stores = true
+
+[[connector]]
+name = "avro"
+path = "connectors/avro"
+stores = true
