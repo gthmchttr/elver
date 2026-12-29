@@ -118,11 +118,11 @@ If a file changes while it is read, the load fails and nothing is committed.
 | `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. It cannot end in `.gz` or `.zst`: Avro compresses inside the file |
 | `partition_by` | | columns that get folders, see below |
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
-| `compression` | `zstd` | `zstd`, `snappy`, `deflate`, `xz` or `none`, for the blocks inside the file |
+| `compression` | `snappy` | `snappy`, `zstd`, `deflate`, `xz` or `none`, for the blocks inside the file |
 | `block_rows` | `100000` | most rows in one block; one also ends at 16 MB |
 
-Every Avro library reads `deflate` and `none`, and most read `snappy`. DuckDB and Polars do not read
-`zstd`: choose `snappy` for files they will read.
+Every Avro library reads `deflate` and `none`, and most read `snappy`. `zstd` makes smaller files, but
+DuckDB and Polars do not read them. A row larger than 256 MB is refused.
 
 The schema written into a file is a record called `elver.row`, with one field per column. A column
 that may be null is a union of `null` and its type, with `null` as the default; a column that may

@@ -26,10 +26,10 @@ pub fn sink_settings() -> Vec<Setting> {
         Place::path(".avro"),
         Setting::optional(
             "compression",
-            choice(&["zstd", "snappy", "deflate", "xz", "none"]),
+            choice(&["snappy", "zstd", "deflate", "xz", "none"]),
             "of the blocks inside the file",
         )
-        .default("zstd"),
+        .default("snappy"),
         Setting::optional("block_rows", SettingKind::Int, "most rows in one block")
             .default(100_000)
             .at_least(1),

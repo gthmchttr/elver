@@ -1,8 +1,17 @@
+[graph]
+# What Elver is made for. Others bring along packages with licences of their own.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
 [advisories]
 yanked = "deny"
 ignore = [
-    # Not a security problem. Arrow needs chrono, and no version of it does without.
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; it comes with arrow" },
+    # Not a security problem. Arrow and object_store need chrono, and no version of them does without.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; it comes with arrow and object_store" },
 ]
 
 [licenses]

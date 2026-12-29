@@ -154,6 +154,7 @@ impl Lane {
         }
         let size = data.len();
         ocf::compress(self.body.codec, data)?;
+        fits(data)?;
         ocf::block(&mut self.body.file.lock().unwrap().out, &self.body.sync, *rows as u64, data)?;
         data.clear();
         // Compressing may have left a small buffer.
@@ -169,9 +170,17 @@ impl sink::Lane for Lane {
         let cells: Vec<Cells<'_>> =
             body.columns.iter().map(|target| Cells::of(target, batch)).collect();
         for row in 0..batch.num_rows() {
+            let start = self.encoder.data.len();
             for (field, cells) in body.fields.iter().zip(&cells) {
                 let cell = batch_cell(cells, row, field)?;
                 encode(&mut self.encoder.data, &cell, field)?;
+            }
+            if self.encoder.data.len() as u64 > ocf::MAX_BLOCK {
+                // Alone in a block it may fit.
+                let last = self.encoder.data.split_off(start);
+                self.flush()?;
+                fits(&last)?;
+                self.encoder.data = last;
             }
             self.encoder.rows += 1;
             if self.encoder.rows >= body.block_rows || self.encoder.data.len() >= BLOCK_BYTES {
@@ -183,6 +192,14 @@ impl sink::Lane for Lane {
 
     fn finish(&mut self) -> Result<()> {
         self.flush()
+    }
+}
+
+/// Nobody could read a larger block again, this connector included.
+fn fits(block: &[u8]) -> Result<()> {
+    match block.len() as u64 > ocf::MAX_BLOCK {
+        true => Err(ocf::bad(format!("a row is larger than {} MB", ocf::MAX_BLOCK >> 20))),
+        false => Ok(()),
     }
 }
 

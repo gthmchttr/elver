@@ -406,11 +406,24 @@ fn blocks_and_compression() {
         assert_eq!(layout(&path), (codec.map(str::to_string), vec![40, 40, 20]), "{name}");
         assert_eq!(read_files(&pairs(), &[path]).unwrap(), rows);
     }
-    // The default is zstd.
+    // The default is snappy, which most programs read.
     let dir = tempdir().unwrap();
     let path = dir.path().join("t.avro");
     load(&json!({"path": path}), "run", WriteMode::Replace, &pairs(), &[pair(1, "v")]).unwrap();
-    assert_eq!(layout(&path).0.as_deref(), Some("zstandard"));
+    assert_eq!(layout(&path).0.as_deref(), Some("snappy"));
+}
+
+/// Nobody could read them again.
+#[test]
+fn rows_too_large_for_a_block_are_refused() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.avro");
+    let rows = [pair(1, "small"), pair(2, &"x".repeat(257 << 20))];
+    let config = json!({"path": path});
+    let refused = load(&config, "run", WriteMode::Replace, &pairs(), &rows).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::BadData);
+    assert!(refused.message.contains("larger than 256 MB"), "{refused}");
+    assert!(!path.exists());
 }
 
 /// bzip2 is not read, and says so.
