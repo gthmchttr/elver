@@ -17,6 +17,23 @@ pub const UTF8: Bad = "not valid UTF-8";
 pub const REQUIRED: Bad = "null, but this column needs a value";
 pub const NULL_KEY: Bad = "null, but it is part of the key";
 
+/// What stands for null in text.
+#[derive(Debug, Clone, Default)]
+pub struct Nulls {
+    pub texts: Vec<Vec<u8>>,
+    /// Whether they also count inside quotes.
+    pub quoted: bool,
+}
+
+impl Nulls {
+    #[inline]
+    pub fn matches(&self, bytes: &[u8], quoted: bool) -> bool {
+        // Lengths first: this runs for every field, and comparing content is a function call.
+        (!quoted || self.quoted)
+            && self.texts.iter().any(|t| t.len() == bytes.len() && (bytes.is_empty() || t == bytes))
+    }
+}
+
 /// How one column is read.
 #[derive(Debug, Clone)]
 pub struct Reader {
@@ -34,6 +51,16 @@ impl Reader {
         self.read(value.as_bytes(), &mut vec![], &mut one)?;
         let first = UInt32Array::from(vec![0; rows]);
         take(&one.finish(), &first, None).map_err(|_| "a value that cannot be repeated")
+    }
+
+    /// Appends null, if the column may have it.
+    #[inline]
+    pub fn null(&self, out: &mut Column) -> Result<(), Bad> {
+        if !self.nullable {
+            return Err(NULL_KEY);
+        }
+        out.append_null();
+        Ok(())
     }
 
     /// Appends a value written as text, or nothing at all if it does not fit.

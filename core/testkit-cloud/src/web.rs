@@ -66,7 +66,9 @@ impl Setup<'_> {
             .map(|f| (f.name.clone(), json!(type_name(&f.ty))))
             .collect();
         let settings = json!({"allow_http": true, "headers": {"x-key": key}});
-        let mut config = json!({"path": format!("{server}{path}"), "storage": {server: settings}});
+        let mut config = self.format.source_settings();
+        config["path"] = format!("{server}{path}").into();
+        config["storage"] = json!({server: settings});
         if self.format.needs_types() {
             config["types"] = types.into();
         }
@@ -155,7 +157,9 @@ pub fn local_files_need_no_network(program: &str, format: &dyn Format) {
         assert_eq!(driver::read_table(&source, "t", 4, 0).unwrap().rows.len(), 100);
         assert_eq!(threads(&source) > 0, busy);
     }
-    let config = json!({"path": dir.path().join("out"), "storage": {"s3://lake": {}}});
+    let mut config = format.sink_settings();
+    config["path"] = json!(dir.path().join("out"));
+    config["storage"] = json!({"s3://lake": {}});
     let sink = driver::start(program, Role::Sink, &config, &[]).unwrap();
     let (load, status) = driver::Loader::lock(sink, "t", "r").unwrap();
     load.prepare(&setup.table, WriteMode::Append, &status).unwrap();

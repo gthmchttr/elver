@@ -3,7 +3,8 @@
 //! Everything RFC 8259 forbids is refused, also inside nested values, which are only checked here
 //! and otherwise left as they are.
 
-use std::collections::HashMap;
+use elver_files::escape::{escape, special, unescape};
+use elver_files::keys::Keys;
 
 /// Objects and lists inside each other, including the record itself.
 const MAX_DEPTH: u32 = 128;
@@ -43,6 +44,16 @@ pub enum Broken {
 
 type Found<T> = Result<T, Broken>;
 
+/// A key with quotes and a colon right after, unless there is something to escape.
+pub fn usual(name: &str) -> Vec<u8> {
+    let plain = special(name.as_bytes(), 0).is_none();
+    if plain {
+        format!("\"{name}\":").into()
+    } else {
+        vec![]
+    }
+}
+
 /// Why a record that is valid JSON is not a row all the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Issue {
@@ -51,100 +62,10 @@ pub enum Issue {
     Unknown(String),
 }
 
-/// The keys that are known, and which column each belongs to.
-#[derive(Debug, Clone, Default)]
-pub struct Keys {
-    names: Vec<String>,
-    /// The same as nearly every program writes them, with quotes and a colon right after. Empty if
-    /// there is something to escape.
-    usual: Vec<Vec<u8>>,
-    at: HashMap<Vec<u8>, usize>,
-    /// The column of each key of the last object, as most are written in the same order.
-    order: Vec<usize>,
-    /// New keys become new columns.
-    grow: bool,
-}
-
-impl Keys {
-    /// Takes every key it sees.
-    pub fn growing() -> Self {
-        Self { grow: true, ..Self::default() }
-    }
-
-    pub fn add(&mut self, name: &str) -> usize {
-        let next = self.names.len();
-        let at = *self.at.entry(name.into()).or_insert(next);
-        if at == next {
-            self.names.push(name.into());
-            let plain = special(name.as_bytes(), 0).is_none();
-            self.usual.push(if plain { format!("\"{name}\":").into() } else { vec![] });
-            self.order.push(at);
-        }
-        at
-    }
-
-    pub fn names(&self) -> &[String] {
-        &self.names
-    }
-
-    /// The column of a key, if it is known. New keys become columns only while growing.
-    pub fn at(&mut self, name: &str) -> Option<usize> {
-        if self.grow {
-            Some(self.add(name))
-        } else {
-            self.at.get(name.as_bytes()).copied()
-        }
-    }
-
-    /// Is this the key that was the `n`th in the last object? Returns its column, and the length
-    /// up to and including the colon.
-    #[inline]
-    fn expected(&self, n: usize, input: &[u8]) -> Option<(usize, usize)> {
-        let at = *self.order.get(n)?;
-        let usual = &self.usual[at];
-        (!usual.is_empty() && input.starts_with(usual)).then_some((at, usual.len()))
-    }
-
-    /// The column of the `n`th key of an object.
-    fn find(&mut self, n: usize, key: &[u8]) -> Option<usize> {
-        let at = match self.at.get(key) {
-            Some(at) => *at,
-            None if self.grow => self.add(std::str::from_utf8(key).ok()?),
-            None => return None,
-        };
-        if let Some(known) = self.order.get_mut(n) {
-            *known = at;
-        }
-        Some(at)
-    }
-}
-
 /// Reads `buf` from `pos` on.
 pub struct Parser<'a> {
     pub buf: &'a [u8],
     pub pos: usize,
-}
-
-const LOW: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-const ONES: u64 = 0x0101_0101_0101_0101;
-
-/// The first quote, backslash or control character from `at` on, looking at eight bytes at a time.
-#[inline]
-pub fn special(buf: &[u8], mut at: usize) -> Option<usize> {
-    let zero = |y: u64| !(((y & LOW) + LOW) | y | LOW);
-    while let Some(part) = buf.get(at..).and_then(|b| b.first_chunk::<8>()) {
-        let x = u64::from_le_bytes(*part);
-        // The top bit of each byte that is `"`, `\`, or below 0x20.
-        let hit = zero(x ^ (ONES * u64::from(b'"')))
-            | zero(x ^ (ONES * u64::from(b'\\')))
-            | zero(x & (ONES * 0xE0));
-        if hit != 0 {
-            return Some(at + hit.trailing_zeros() as usize / 8);
-        }
-        at += 8;
-    }
-    let rest = buf.get(at..)?;
-    rest.iter().position(|b| matches!(b, b'"' | b'\\' | 0..=0x1f)).map(|i| at + i)
 }
 
 impl<'a> Parser<'a> {
@@ -176,18 +97,8 @@ impl<'a> Parser<'a> {
                 }
                 b'\\' => {
                     escaped = true;
-                    at = match self.buf.get(i + 1) {
-                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => i + 2,
-                        Some(b'u') => {
-                            let digits = &self.buf[i + 2..self.buf.len().min(i + 6)];
-                            if !digits.iter().all(u8::is_ascii_hexdigit) {
-                                return Err(Broken::Wrong("four digits must follow \\u"));
-                            }
-                            i + 2 + digits.len()
-                        }
-                        Some(_) => return Err(Broken::Wrong("an unknown escape after a \\")),
-                        None => return Err(Broken::Unfinished),
-                    }
+                    let length = escape(self.buf, i).ok_or(Broken::Unfinished)?;
+                    at = i + length.map_err(Broken::Wrong)?;
                 }
                 _ => return Err(Broken::Wrong("a line break or control character inside text")),
             }
@@ -340,7 +251,7 @@ impl<'a> Parser<'a> {
     /// A whole record. `values` gets one entry for each known key.
     pub fn record(&mut self, keys: &mut Keys, values: &mut Vec<Value>) -> Found<Option<Issue>> {
         values.clear();
-        values.resize(keys.names.len(), MISSING);
+        values.resize(keys.names().len(), MISSING);
         if self.peek()? != b'{' {
             self.value()?;
             return Ok(Some(Issue::NotAnObject));
@@ -375,7 +286,7 @@ impl<'a> Parser<'a> {
                         values.push(MISSING);
                     }
                     if values[at].kind != Kind::Missing {
-                        issue = Some(Issue::Twice(keys.names[at].clone()));
+                        issue = Some(Issue::Twice(keys.names()[at].clone()));
                     }
                     values[at] = value;
                 }
@@ -413,46 +324,6 @@ pub fn valid(text: &str) -> bool {
     let value = p.value();
     p.space();
     value.is_ok() && p.pos == text.len()
-}
-
-/// Replaces the escapes in a string that the parser has accepted. It fails for half of a pair,
-/// which stands for no character.
-pub fn unescape(raw: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
-    const HALF: &str = "a \\u escape that is only half a character";
-    out.clear();
-    let mut rest = raw;
-    let hex = |b: &[u8]| {
-        let digits = std::str::from_utf8(b.get(..4)?).ok()?;
-        u32::from_str_radix(digits, 16).ok()
-    };
-    while let Some(at) = memchr::memchr(b'\\', rest) {
-        out.extend_from_slice(&rest[..at]);
-        let (escape, after) = (rest[at + 1], &rest[at + 2..]);
-        rest = after;
-        out.push(match escape {
-            b'b' => 8,
-            b'f' => 12,
-            b'n' => b'\n',
-            b'r' => b'\r',
-            b't' => b'\t',
-            b'u' => {
-                let mut code = hex(after).ok_or(HALF)?;
-                rest = &after[4..];
-                if (0xD800..0xDC00).contains(&code) {
-                    let low = rest.strip_prefix(b"\\u").and_then(hex).ok_or(HALF)?;
-                    let low = low.checked_sub(0xDC00).filter(|l| *l < 0x400).ok_or(HALF)?;
-                    code = 0x10000 + ((code - 0xD800) << 10) + low;
-                    rest = &rest[6..];
-                }
-                let c = char::from_u32(code).ok_or(HALF)?;
-                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
-                continue;
-            }
-            other => other,
-        });
-    }
-    out.extend_from_slice(rest);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -583,7 +454,7 @@ mod tests {
     fn agrees_with_another_parser_on_valid_and_damaged_records() {
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
         let (mut good, mut bad) = (0, 0);
-        let mut keys = Keys::growing();
+        let mut keys = Keys::growing(usual);
         for _ in 0..60_000 {
             let mut text = String::new();
             object(&mut random, 0, &mut text);
@@ -618,25 +489,10 @@ mod tests {
             object(&mut random, 0, &mut text);
             for cut in 0..text.len() {
                 let mut p = Parser { buf: &text.as_bytes()[..cut], pos: 0 };
-                let mut keys = Keys::growing();
+                let mut keys = Keys::growing(usual);
                 let got = p.record(&mut keys, &mut vec![]);
                 assert_eq!(got, Err(Broken::Unfinished), "{:?}", &text[..cut]);
             }
-        }
-    }
-
-    #[test]
-    fn escapes_read_as_another_parser_reads_them() {
-        let mut random = Random(5);
-        let parts =
-            ["a", "\\u0041", "\\ud83c\\udf89", "\\ud83c", "\\udf89", "\\n", "\\/", "\\\\", "é"];
-        for _ in 0..20_000 {
-            let raw: String =
-                (0..random.below(6)).map(|_| parts[random.below(parts.len())]).collect();
-            let theirs: Option<String> = serde_json::from_str(&format!("\"{raw}\"")).ok();
-            let mut out = vec![];
-            let ours = unescape(raw.as_bytes(), &mut out).ok();
-            assert_eq!(ours.map(|()| String::from_utf8(out).unwrap()), theirs, "{raw:?}");
         }
     }
 

@@ -169,7 +169,10 @@ impl Setup<'_> {
 
     /// Everything the connector itself reads there.
     fn read(&self, path: &str, more: Value, table: &TableDef) -> Result<Vec<Row>> {
-        let mut config = self.config(path, more);
+        let mut config = self.config(path, self.format.source_settings());
+        for (name, value) in more.as_object().into_iter().flatten() {
+            config[name] = value.clone();
+        }
         if self.format.needs_types() {
             let fields = table.schema.fields.iter();
             let name = |f: &Field| json!(elver_testkit::files::type_name(&f.ty));
@@ -238,7 +241,7 @@ impl Setup<'_> {
         for role in [Role::Source, Role::Sink] {
             let config = match role {
                 Role::Sink => self.sink("new", json!({})),
-                _ => self.config("new", json!({})),
+                _ => self.config("new", self.format.source_settings()),
             };
             let client = self.start(role, &config).unwrap();
             let checked = client.call(Request::Check);
@@ -340,7 +343,8 @@ impl Setup<'_> {
         assert!(e.message.contains("notes.txt") && e.class == ErrorClass::Config, "{e}");
         assert_eq!(self.visible("mine/").len(), 2);
 
-        let web = json!({"path": "https://127.0.0.1/x"});
+        let mut web = self.format.sink_settings();
+        web["path"] = "https://127.0.0.1/x".into();
         let e = self.start(Role::Sink, &web).err().unwrap();
         assert!(e.message.contains("can only be read"), "{e}");
     }

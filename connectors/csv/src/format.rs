@@ -79,9 +79,9 @@ impl text::Format for Format {
         ".csv"
     }
 
-    fn start(&self, names: &[String], out: &mut Vec<u8>) {
+    fn start(&self, names: &[String], _: &[Target], out: &mut Vec<u8>) -> Result<()> {
         if !self.header {
-            return;
+            return Ok(());
         }
         for (i, name) in names.iter().enumerate() {
             if i > 0 {
@@ -90,6 +90,7 @@ impl text::Format for Format {
             self.text(name.as_bytes(), out);
         }
         out.push(b'\n');
+        Ok(())
     }
 
     fn rows(

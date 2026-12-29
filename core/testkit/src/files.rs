@@ -110,6 +110,10 @@ pub trait Format: Sync {
     fn read(&self, table: &TableDef, files: &[PathBuf]) -> Result<Vec<Row>>;
     /// A file with one row that the source cannot represent.
     fn corrupt(&self, table: &TableDef) -> Result<Vec<u8>>;
+    /// Settings of the source besides its path, types and key.
+    fn source_settings(&self) -> Value {
+        json!({})
+    }
     /// Settings of the sink besides its path.
     fn sink_settings(&self) -> Value {
         json!({})
@@ -295,7 +299,8 @@ impl<F: Format> Folders<F> {
 impl<F: Format> Sandbox for Folders<F> {
     fn source_settings(&self) -> Value {
         let seeded = self.seeded.lock().unwrap();
-        let mut settings = json!({"key": seeded.keys});
+        let mut settings = self.format.source_settings();
+        settings["key"] = seeded.keys.clone().into();
         self.place(&self.source, &mut settings);
         if self.format.needs_types() {
             settings["types"] = seeded.types.clone().into();

@@ -8,9 +8,9 @@ use crate::value;
 use elver_files::cursor::Key;
 use elver_files::input::{preamble, Head, Part};
 use elver_files::list::Entry;
-use elver_files::source::{self, At, Format, Guess, Looked, Opened};
-use elver_files::value::{Bad, Reader, TextGuess, NULL_KEY};
-use elver_sdk::protocol::{ColumnType, Field};
+use elver_files::source::{self, At, Format, Looked, Opened};
+use elver_files::value::{Bad, Reader, TextGuess};
+use elver_sdk::protocol::Field;
 use elver_sdk::rows::Column;
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
 use std::ops::ControlFlow::{Break, Continue};
@@ -19,18 +19,6 @@ use std::ops::Range;
 #[derive(Clone)]
 pub struct Csv {
     pub config: Read,
-}
-
-#[derive(Default)]
-pub struct Text(TextGuess);
-
-impl Guess for Text {
-    fn join(&mut self, other: &Self) {
-        self.0.join(&other.0);
-    }
-    fn ty(&self) -> ColumnType {
-        self.0.ty()
-    }
 }
 
 pub struct CsvRow<'a> {
@@ -83,13 +71,7 @@ impl source::Row for CsvRow<'_> {
         scratch: &mut Vec<u8>,
         out: &mut Column,
     ) -> Result<(), Bad> {
-        let Some(field) = self.row.fields.get(column) else {
-            if !reader.nullable {
-                return Err(NULL_KEY);
-            }
-            out.append_null();
-            return Ok(());
-        };
+        let Some(field) = self.row.fields.get(column) else { return reader.null(out) };
         value::read(reader, self.row, field, &self.config.nulls, scratch, out)
     }
 
@@ -119,10 +101,10 @@ impl Format for Csv {
     const ENDINGS: &'static [&'static str] = &ENDINGS;
     const HEADER: bool = true;
     const RAW: &'static str = "csv";
-    type Guess = Text;
+    type Guess = TextGuess;
     type Row<'a> = CsvRow<'a>;
 
-    fn look(&self, file: &Opened, sample: u64, cancel: &Cancel) -> Result<Looked<Text>> {
+    fn look(&self, file: &Opened, sample: u64, cancel: &Cancel) -> Result<Looked<TextGuess>> {
         let (config, entry) = (&self.config, &file.entry);
         let skipped = preamble(&file.after(Head::default()), config.skip_rows)
             .map_err(|e| e.context(&entry.name))?;
@@ -145,7 +127,7 @@ impl Format for Csv {
             let width = row.fields.len();
             let names =
                 names.get_or_insert_with(|| (1..=width).map(|i| format!("column{i}")).collect());
-            guesses.resize_with(names.len(), Text::default);
+            guesses.resize_with(names.len(), TextGuess::default);
             if count >= sample {
                 counted = false;
                 return Ok(Break(()));
@@ -156,14 +138,14 @@ impl Format for Csv {
                 for (field, guess) in row.fields.iter().zip(&mut guesses) {
                     if !config.nulls.matches(row.bytes(field), field.quoted) {
                         value::unescape(row, field, &mut scratch);
-                        guess.0.add(&scratch);
+                        guess.add(&scratch);
                     }
                 }
             }
             count += 1;
             Ok(Continue(()))
         })?;
-        guesses.resize_with(names.as_ref().map_or(0, Vec::len), Text::default);
+        guesses.resize_with(names.as_ref().map_or(0, Vec::len), TextGuess::default);
         if !counted {
             count = file.estimate(count, skipped.bytes + last - head.bytes);
         }

@@ -2,27 +2,10 @@
 
 use crate::input::Row;
 use crate::token::Field;
-use elver_files::value::{Bad, Reader, NULL_KEY, UTF8};
+use elver_files::value::{Bad, Nulls, Reader, UTF8};
 use elver_sdk::protocol::ColumnType;
 use elver_sdk::rows::Column;
 use std::fmt::Write;
-
-/// What stands for null.
-#[derive(Debug, Clone, Default)]
-pub struct Nulls {
-    pub texts: Vec<Vec<u8>>,
-    /// Whether they also count inside quotes.
-    pub quoted: bool,
-}
-
-impl Nulls {
-    #[inline]
-    pub fn matches(&self, bytes: &[u8], quoted: bool) -> bool {
-        // Lengths first: this runs for every field, and comparing content is a function call.
-        (!quoted || self.quoted)
-            && self.texts.iter().any(|t| t.len() == bytes.len() && (bytes.is_empty() || t == bytes))
-    }
-}
 
 /// Appends the value to its column, or nothing at all if it does not fit.
 #[inline]
@@ -36,11 +19,7 @@ pub fn read(
 ) -> Result<(), Bad> {
     let bytes = row.bytes(field);
     if nulls.matches(bytes, field.quoted) {
-        if !reader.nullable {
-            return Err(NULL_KEY);
-        }
-        out.append_null();
-        return Ok(());
+        return reader.null(out);
     }
     if let (Column::Text(out), ColumnType::Text) = (&mut *out, &reader.ty) {
         let text = row.text(field).ok_or(UTF8)?;

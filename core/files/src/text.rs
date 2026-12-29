@@ -25,8 +25,8 @@ pub trait Format: Clone + Send + Sync + 'static {
     /// The ending of new files in a folder, one of [`ENDINGS`](Self::ENDINGS).
     fn ending(&self) -> &'static str;
 
-    /// Appends what comes before the first row.
-    fn start(&self, names: &[String], out: &mut Vec<u8>);
+    /// Appends what comes before the first row. Fails if the file cannot hold these columns.
+    fn start(&self, names: &[String], columns: &[Column], out: &mut Vec<u8>) -> Result<()>;
 
     /// What stands between two rows, apart from what every row ends with.
     fn between(&self) -> &'static [u8] {
@@ -102,7 +102,7 @@ impl<F: Format> sink::Format for Text<F> {
         };
         if part.first {
             let mut out = vec![];
-            self.0.start(&body.names, &mut out);
+            self.0.start(&body.names, &body.columns, &mut out)?;
             body.append(&out, false)?;
         }
         Ok(body)

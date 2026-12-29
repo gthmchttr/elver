@@ -6,6 +6,7 @@
 //! - [`layout`]: names in paths, and folders for rows with a value in common.
 //! - [`handle`]: an open file, here or in an object store.
 //! - [`input`]: reading a file or a part of it, whatever it is compressed with.
+//! - [`lines`], [`keys`] and [`escape`]: formats with a row on each line, keys, or quoted text.
 //! - [`open`]: one consistent view of many files, and resuming.
 //! - [`source`]: reading formats made of rows, in lanes, with cursors.
 //! - [`text`]: writing formats made of rows.
@@ -17,9 +18,12 @@
 //! `sink` and `errors` are what a [`Connector`](elver_sdk::Connector) returns.
 
 pub mod cursor;
+pub mod escape;
 pub mod handle;
 pub mod input;
+pub mod keys;
 pub mod layout;
+pub mod lines;
 pub mod list;
 pub mod open;
 pub mod out;

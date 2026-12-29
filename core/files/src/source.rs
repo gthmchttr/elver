@@ -6,7 +6,7 @@ use crate::input::{Compression, Head, Part};
 use crate::list::{given_columns, Entry};
 use crate::open::{self, Looked as _, HELD};
 use crate::settings::Reading;
-use crate::value::{Bad, Reader, NULL_KEY, REQUIRED, UTF8};
+use crate::value::{Bad, Reader, TextGuess, NULL_KEY, REQUIRED, UTF8};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::*;
 use elver_sdk::rows::Column;
@@ -110,6 +110,16 @@ pub trait Guess: Default + Send {
     /// Keeps only what fits the values of both.
     fn join(&mut self, other: &Self);
     fn ty(&self) -> ColumnType;
+}
+
+/// Values that are text say their type by how they are written.
+impl Guess for TextGuess {
+    fn join(&mut self, other: &Self) {
+        self.join(other);
+    }
+    fn ty(&self) -> ColumnType {
+        self.ty()
+    }
 }
 
 /// A file that was just opened.
@@ -596,11 +606,7 @@ impl<F: Format> Snapshot for View<F> {
                     let done = match (file.fields[*column], &file.given[*column]) {
                         (Some(field), _) => row.read(field, reader, &mut scratch, builder),
                         (None, Some(v)) => reader.read(v.as_bytes(), &mut scratch, builder),
-                        (None, None) if !reader.nullable => Err(NULL_KEY),
-                        (None, None) => {
-                            builder.append_null();
-                            Ok(())
-                        }
+                        (None, None) => reader.null(builder),
                     };
                     if let Err(why) = done {
                         bad = Some((*column, why));

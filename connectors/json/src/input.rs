@@ -2,8 +2,11 @@
 //! large document. Only one record at a time has to fit in memory.
 
 use crate::geo;
-use crate::parse::{unescape, Broken, Issue, Keys, Kind, Parser, Value};
-use elver_files::input::{bad, read_full, Compression, Part, BUFFER, MAX_ROW};
+use crate::parse::{Broken, Issue, Kind, Parser, Value};
+use elver_files::escape::unescape;
+use elver_files::input::{bad, read_full, Part, BUFFER, MAX_ROW};
+use elver_files::keys::Keys;
+use elver_files::lines::{valid_text, Lines};
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
 use std::io::Read;
 use std::ops::ControlFlow::{self, Break, Continue};
@@ -51,15 +54,6 @@ impl<'a> Record<'a> {
     }
 }
 
-fn valid_text(data: &[u8]) -> Option<&str> {
-    match std::str::from_utf8(data) {
-        Ok(text) => Some(text),
-        // Cut in the middle of a character, which the next round completes.
-        Err(e) if e.error_len().is_none() => std::str::from_utf8(&data[..e.valid_up_to()]).ok(),
-        Err(_) => None,
-    }
-}
-
 type Flow = Result<ControlFlow<()>>;
 
 /// Calls `each` for every record until it breaks. `path` leads to the list with the records. If
@@ -73,6 +67,19 @@ pub fn records(
     cancel: &Cancel,
     mut each: impl FnMut(&Record, &Keys) -> Flow,
 ) -> Result<bool> {
+    let named = |e: Error| e.context(&part.name);
+    let mut lines = Lines::open(part)?;
+    // A later part is never one of a list, which is not split.
+    let first = part.range.start == part.head.bytes;
+    let list = match list {
+        Some(list) => list,
+        None if !path.is_empty() => true,
+        None => first && lines.first_byte(cancel)? == Some(b'['),
+    };
+    if !list {
+        each_line(lines, keys, cancel, each)?;
+        return Ok(false);
+    }
     // What `each` says is complete. Everything else needs the name of the file.
     let mut failed = None;
     let each = |record: &Record, keys: &Keys| {
@@ -82,25 +89,13 @@ pub fn records(
         })
     };
     let run = || {
-        let mut input = Input::new(part, cancel)?;
-        // A later part is never one of a list, which is not split.
-        let first = part.range.start == part.head.bytes;
-        let list = list.unwrap_or(!path.is_empty() || (first && input.peek()? == Some(b'[')));
-        if list {
-            let mut walk = Walk { input, keys, each, values: vec![], record: 0, geometry: "" };
-            // Each line may be a document of its own.
-            while walk.input.peek()?.is_some() && walk.find(path)?.is_continue() {}
-        } else {
-            // From the start again, as white space before the first record can have lines too.
-            if input.consumed > 0 {
-                input = Input::new(part, cancel)?;
-            }
-            input.pos = 0;
-            lines(input, keys, each)?;
-        }
-        Ok(list)
+        let input = Input::new(part, cancel)?;
+        let mut walk = Walk { input, keys, each, values: vec![], record: 0, geometry: "" };
+        // Each line may be a document of its own.
+        while walk.input.peek()?.is_some() && walk.find(path)?.is_continue() {}
+        Ok(true)
     };
-    let list = run().map_err(|e: Error| e.context(&part.name))?;
+    let list = run().map_err(named)?;
     failed.map_or(Ok(list), Err)
 }
 
@@ -206,52 +201,38 @@ impl Input<'_> {
     }
 }
 
-fn lines(
-    mut input: Input,
+/// A record on each line.
+fn each_line(
+    lines: Lines,
     keys: &mut Keys,
+    cancel: &Cancel,
     mut each: impl FnMut(&Record, &Keys) -> Flow,
 ) -> Result<()> {
-    let (mut line, mut values) = (0, vec![]);
-    loop {
-        let data = &input.buf[..input.filled];
-        let text = valid_text(data);
-        while input.pos < data.len() {
-            let end = match memchr::memchr(b'\n', &data[input.pos..]) {
-                Some(i) => input.pos + i + 1,
-                None if input.last => data.len(),
-                None => break,
-            };
-            let place = Place::Line(line);
-            line += 1;
-            let mut p = Parser { buf: &data[..end], pos: input.pos };
-            input.pos = end;
-            p.space();
-            if p.pos == end {
-                continue;
-            }
-            let raw = data[p.pos..end].trim_ascii_end();
-            let wrong = match p.record(keys, &mut values) {
-                Ok(issue) => {
-                    p.space();
-                    let more = Wrong::Syntax("something follows the value on the same line");
-                    (p.pos < end).then_some(more).or(issue.map(Wrong::Issue))
-                }
-                Err(Broken::Unfinished) => {
-                    Some(Wrong::Syntax("the line ends in the middle of a value"))
-                }
-                Err(Broken::Wrong(why)) => Some(Wrong::Syntax(why)),
-            };
-            let until = input.consumed + end as u64;
-            let record = Record { buf: data, text, values: &values, wrong, place, until, raw };
-            if each(&record, keys)?.is_break() {
-                return Ok(());
-            }
+    let mut values = vec![];
+    lines.each(cancel, |line| {
+        let (data, end) = (line.buf, line.end);
+        let mut p = Parser { buf: &data[..end], pos: line.start };
+        p.space();
+        if p.pos == end {
+            return Ok(Continue(()));
         }
-        if input.last {
-            return Ok(());
-        }
-        input.more()?;
-    }
+        let raw = data[p.pos..end].trim_ascii_end();
+        let wrong = match p.record(keys, &mut values) {
+            Ok(issue) => {
+                p.space();
+                let more = Wrong::Syntax("something follows the value on the same line");
+                (p.pos < end).then_some(more).or(issue.map(Wrong::Issue))
+            }
+            Err(Broken::Unfinished) => {
+                Some(Wrong::Syntax("the line ends in the middle of a value"))
+            }
+            Err(Broken::Wrong(why)) => Some(Wrong::Syntax(why)),
+        };
+        let (place, until) = (Place::Line(line.number), line.until);
+        let text = line.text;
+        let record = Record { buf: data, text, values: &values, wrong, place, until, raw };
+        each(&record, keys)
+    })
 }
 
 /// Goes through a document that need not fit in memory.
@@ -350,7 +331,7 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
             let key = p.key()?;
             let mut name = vec![];
             let raw = &p.buf[key.start as usize..key.end as usize];
-            crate::parse::unescape(raw, &mut name).map_err(Broken::Wrong)?;
+            unescape(raw, &mut name).map_err(Broken::Wrong)?;
             String::from_utf8(name).map_err(|_| Broken::Wrong("a key is not valid UTF-8"))
         })
     }
@@ -758,32 +739,12 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
     }
 }
 
-/// Where the first line after `at` starts, or `end`. A line break inside a value is always
-/// written as an escape, so there is no doubt.
-pub fn next_line(part: &Part, at: u64, cancel: &Cancel) -> Result<u64> {
-    debug_assert!(part.compression == Compression::None);
-    let mut from = elver_files::input::At { file: &part.file, at, end: part.range.end };
-    let mut buf = vec![0; 64 << 10];
-    let mut at = at;
-    loop {
-        cancel.check()?;
-        let n = read_full(&mut from, &mut buf)?;
-        if let Some(i) = memchr::memchr(b'\n', &buf[..n]) {
-            return Ok(at + i as u64 + 1);
-        }
-        at += n as u64;
-        if n < buf.len() {
-            return Ok(part.range.end);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Read as Config;
-    use crate::source::Json;
-    use elver_files::input::Head;
+    use crate::parse::usual;
+    use elver_files::input::{Compression, Head};
+    use elver_files::lines::cut;
     use std::io::Write;
     use std::ops::Range;
 
@@ -807,7 +768,7 @@ mod tests {
     /// Every record's place, problem and values.
     fn read(part: &Part, path: &[&str]) -> Result<Vec<String>> {
         let path: Vec<String> = path.iter().map(|p| p.to_string()).collect();
-        let mut keys = Keys::growing();
+        let mut keys = Keys::growing(usual);
         let mut out = vec![];
         records(part, &path, None, &mut keys, &Cancel::default(), |r, keys| {
             let place = match r.place {
@@ -852,14 +813,7 @@ mod tests {
             let whole = part(text.as_bytes(), 0..size);
             let expected = read(&whole, &[]).unwrap();
             let cancel = Cancel::default();
-            let json = Json {
-                config: Config {
-                    records: vec![],
-                    format: Default::default(),
-                    geometry: "geometry".into(),
-                },
-            };
-            let cuts = json.cuts(&whole, 1 + random.below(9) as u64, &cancel).unwrap();
+            let cuts = cut(&whole, 1 + random.below(9) as u64, &cancel).unwrap();
             assert_eq!((cuts[0].start, cuts[cuts.len() - 1].end), (0, size));
             assert!(cuts.windows(2).all(|w| w[0].end == w[1].start && w[0].start < w[0].end));
             split_up += usize::from(cuts.len() > 1);

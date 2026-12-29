@@ -1,13 +1,16 @@
 //! Reading JSON: which columns there are, and values as exactly what they say.
 
 use crate::config::{Read, ENDINGS};
-use crate::input::{geojson_records, next_line, records, Place, Record, Wrong};
-use crate::parse::{unescape, Issue, Keys, Kind};
+use crate::input::{geojson_records, records, Place, Record, Wrong};
+use crate::parse::{usual, Issue, Kind};
 use elver_files::cursor::Key;
+use elver_files::escape::unescape;
 use elver_files::input::{bad, preamble, Head, Part};
+use elver_files::keys::Keys;
+use elver_files::lines;
 use elver_files::source::{self, At, Format, Guess, Looked, Opened};
 use elver_files::value::{
-    decimal, exact_float, integer, special_float, Bad, Reader, TextGuess, NULL_KEY, UTF8,
+    decimal, exact_float, integer, special_float, Bad, Reader, TextGuess, UTF8,
 };
 use elver_sdk::protocol::{ColumnType, Field};
 use elver_sdk::rows::Column;
@@ -167,10 +170,7 @@ impl source::Row for Record<'_> {
                 let Column::Text(out) = out else { unreachable!("json is text") };
                 out.append_value("null");
             }
-            (_, Kind::Missing | Kind::Null) if !reader.nullable => {
-                return Err(NULL_KEY);
-            }
-            (_, Kind::Missing | Kind::Null) => out.append_null(),
+            (_, Kind::Missing | Kind::Null) => reader.null(out)?,
             (ColumnType::Json, kind) => {
                 let Column::Text(out) = out else { unreachable!("json is text") };
                 // With its quotes.
@@ -252,29 +252,11 @@ impl source::Row for Record<'_> {
 
 impl Json {
     fn keys(&self, columns: &[Field]) -> Keys {
-        let mut keys = Keys::default();
+        let mut keys = Keys::new(usual);
         for c in columns {
             keys.add(&c.name);
         }
         keys
-    }
-
-    pub fn cuts(&self, part: &Part, pieces: u64, cancel: &Cancel) -> Result<Vec<Range<u64>>> {
-        let range = &part.range;
-        let step = (range.end - range.start).div_ceil(pieces.max(1)).max(1);
-        let mut cuts = vec![range.start];
-        for i in 1..pieces {
-            // One byte back, as a line may start right there.
-            let cut = next_line(part, (range.start + i * step).min(range.end) - 1, cancel)?;
-            if cut >= range.end {
-                break;
-            }
-            if cut > cuts[cuts.len() - 1] {
-                cuts.push(cut);
-            }
-        }
-        let ends = cuts.iter().skip(1).copied().chain([range.end]);
-        Ok(cuts.iter().copied().zip(ends).map(|(a, b)| a..b).collect())
     }
 }
 
@@ -290,7 +272,7 @@ impl Format for Json {
         let name = &file.entry.name;
         let head = preamble(&file.after(Head::default()), 0).map_err(|e| e.context(name))?;
         let part = file.after(head);
-        let mut keys = Keys::growing();
+        let mut keys = Keys::growing(usual);
         let mut seen: Vec<Seen> = vec![];
         let (mut rows, mut last, mut counted) = (0, 0, true);
         let (mut first_wrong, mut good) = (None, false);
@@ -358,7 +340,7 @@ impl Format for Json {
             // A collection is read from start to end, as a list is.
             return Ok(vec![range]);
         }
-        self.cuts(&file.after(Head { bytes: range.start, lines: 0 }), pieces, cancel)
+        lines::cut(&file.after(Head { bytes: range.start, lines: 0 }), pieces, cancel)
     }
 
     fn rows(

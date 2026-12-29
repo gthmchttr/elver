@@ -2,7 +2,8 @@
 
 use crate::config::{Shape, ENDINGS};
 use crate::geo;
-use crate::parse::{special, valid, Kind, Parser};
+use crate::parse::{valid, Kind, Parser};
+use elver_files::escape::quoted;
 use elver_files::input::bad;
 use elver_files::text;
 use elver_files::write::{Cells, Target};
@@ -15,25 +16,6 @@ pub struct Format {
     pub shape: Shape,
     /// The column a GeoJSON geometry comes from.
     pub geometry: String,
-}
-
-/// Appends text in quotes.
-fn quoted(text: &[u8], out: &mut Vec<u8>) {
-    out.push(b'"');
-    let mut from = 0;
-    while let Some(at) = special(text, from) {
-        out.extend_from_slice(&text[from..at]);
-        match text[at] {
-            c @ (b'"' | b'\\') => out.extend([b'\\', c]),
-            b'\n' => out.extend(b"\\n"),
-            b'\r' => out.extend(b"\\r"),
-            b'\t' => out.extend(b"\\t"),
-            c => out.extend(format!("\\u{c:04x}").as_bytes()),
-        }
-        from = at + 1;
-    }
-    out.extend_from_slice(&text[from..]);
-    out.push(b'"');
 }
 
 fn is_number(text: &str) -> bool {
@@ -230,12 +212,13 @@ impl text::Format for Format {
         }
     }
 
-    fn start(&self, _: &[String], out: &mut Vec<u8>) {
+    fn start(&self, _: &[String], _: &[Target], out: &mut Vec<u8>) -> Result<()> {
         match self.shape {
             Shape::Lines => {}
             Shape::Array => out.extend(b"[\n"),
             Shape::Geojson => out.extend(b"{\"type\":\"FeatureCollection\",\"features\":[\n"),
         }
+        Ok(())
     }
 
     fn between(&self) -> &'static [u8] {
