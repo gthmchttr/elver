@@ -2,7 +2,7 @@
 
 A fast, reliable tool for loading data from A to B. No server, no scheduler, no containers.
 
-**Status:** early, version 0.1.0. It loads CSV, JSON, Parquet, Arrow and Avro files, and DuckDB, MySQL, MariaDB, Postgres, SQL Server and SQLite databases, in any direction. The files may also be in [RustFS or MinIO, or, in beta, in S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web). From MySQL, MariaDB, Postgres and SQL Server it can also follow changes.
+**Status:** early, version 0.1.0. It loads CSV, JSON, Parquet, Arrow, Avro and Excel files, and DuckDB, MySQL, MariaDB, Postgres, SQL Server and SQLite databases, in any direction. The files may also be in [RustFS or MinIO, or, in beta, in S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web). From MySQL, MariaDB, Postgres and SQL Server it can also follow changes.
 
 ```yaml
 # orders.yaml
@@ -30,7 +30,7 @@ For Linux and, [after version 0.1.0](docs/releasing.md#where-it-runs), macOS, on
 ## Build
 ```sh
 (cd core && cargo build --release --locked)
-for c in csv json parquet arrow avro duckdb mysql postgres sqlite sqlserver; do (cd connectors/$c && cargo build --release --locked); done
+for c in csv json parquet arrow avro excel duckdb mysql postgres sqlite sqlserver; do (cd connectors/$c && cargo build --release --locked); done
 ```
 On a Mac this needs the command line tools: `xcode-select --install`.
 
@@ -49,7 +49,7 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/cloud` | RustFS and MinIO; in beta: S3, Google Cloud Storage, Azure and web addresses |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
 | `core/testkit-cloud` | Tests of the file connectors in object stores and on the web |
-| `connectors/` | One independent project per connector: `csv`, `json`, `parquet`, `arrow`, `avro`, `duckdb`, `mysql`, `postgres`, `sqlite`, `sqlserver` |
+| `connectors/` | One independent project per connector: `csv`, `json`, `parquet`, `arrow`, `avro`, `excel`, `duckdb`, `mysql`, `postgres`, `sqlite`, `sqlserver` |
 | `docker/` | The Docker images and their test |
 | `docs/cli.md` | The command, its output and exit codes |
 | `docs/pipeline-file.md` | Everything a pipeline file can say |

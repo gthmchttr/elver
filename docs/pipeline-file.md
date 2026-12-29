@@ -134,7 +134,7 @@ Each saved row has these columns:
 | `run_id`, `rejected_at` | the run that found it, and when |
 | `source`, `line` | the file or table, and the line or row in it, if it has one |
 | `column_name`, `reason` | what is wrong |
-| `raw` | the row as it was: the text of a CSV or JSON file, or a JSON object for databases and Parquet |
+| `raw` | the row as it was: the text of a CSV or JSON file, or a JSON object for databases, Parquet and Excel |
 | `format`, `header` | `csv` or `json`, and what stands above the first row of a CSV file |
 
 To correct and load them:
@@ -177,7 +177,7 @@ that the target was last loaded under the old name; keep `name: <old name>` to c
 stopped. A pipeline that appends refuses to load until you do.
 
 ## `storage`: files in object stores and on the web
-The connectors `csv`, `json`, `parquet`, `arrow` and `avro` read and write these addresses in `path`, and nothing else
+The connectors `csv`, `json`, `parquet`, `arrow`, `avro` and `excel` read and write these addresses in `path`, and nothing else
 in the pipeline changes:
 ```yaml
 from: { csv: { path: "s3://acme-lake/raw/orders/*.csv.gz" } }
@@ -253,7 +253,7 @@ storage:
   while it was read. It compares the size, if the server says it, and the first megabyte, no more.
 - The stream has the name of the file: `https://example.com/data.csv` is `data`. If the address does
   not end in a file name, set `stream`.
-- Parquet needs parts of a file, so without them it can have up to 32 MB.
+- Parquet needs parts of a file, so without them it can have up to 32 MB. An Excel workbook is read whole, so the same limit is the one that matters there.
 
 **A Google Sheet** can be loaded if it is published: in the sheet, choose File, Share, Publish to web,
 one sheet, and CSV. Anybody who has that address can read the sheet.

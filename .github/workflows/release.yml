@@ -16,6 +16,7 @@ on:
           - avro
           - csv
           - duckdb
+          - excel
           - json
           - mysql
           - parquet

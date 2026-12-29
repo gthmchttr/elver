@@ -139,6 +139,24 @@ pub fn every_type(ctx: &Ctx, role: Role, name: &str) -> (TableDef, Vec<Row>, Vec
     (table, (0..rows).map(row).collect(), excluded)
 }
 
+/// Why the harness says this table cannot be held, if it does. A system with a limit on the
+/// size of one value, like a spreadsheet cell, cannot hold a table of several-megabyte values
+/// however the check is written, so those checks ask here first.
+pub fn unholdable(ctx: &Ctx, role: Role, table: &TableDef, rows: &[Row]) -> Option<String> {
+    for row in rows {
+        for (field, value) in table.schema.fields.iter().zip(row) {
+            if let Some(why) = ctx.harness.cannot_hold(role, &field.ty, value) {
+                ctx.note(format!(
+                    "{role:?} cannot hold {value:?} in column {:?}: {why}",
+                    field.name
+                ));
+                return Some(why);
+            }
+        }
+    }
+    None
+}
+
 /// `(id, v)` keyed by `id`, the workhorse of most checks.
 pub fn pairs(name: &str) -> TableDef {
     TableDef::new(name, &[("id", T::Int64), ("v", T::Text)], &["id"])

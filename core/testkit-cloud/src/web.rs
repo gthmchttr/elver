@@ -173,8 +173,14 @@ pub fn large(program: &str, format: &dyn Format, in_one_go: bool) {
         format!("{state:016x}")
     };
     let mut text = || (0..60).map(|_| noise()).collect::<String>();
-    let rows: Vec<Row> = (0..38_000).map(|i| vec![Cell::Int(i), Cell::text(text())]).collect();
-    let body = format.encode(&table, &rows).unwrap();
+    let mut rows: Vec<Row> = (0..38_000).map(|i| vec![Cell::Int(i), Cell::text(text())]).collect();
+    let mut body = format.encode(&table, &rows).unwrap();
+    // A format that compresses needs more rows to be too large to keep.
+    while body.len() <= 33 << 20 && rows.len() < 400_000 {
+        let first = rows.len() as i64;
+        rows.extend((first..first + 38_000).map(|i| vec![Cell::Int(i), Cell::text(text())]));
+        body = format.encode(&table, &rows).unwrap();
+    }
     assert!(body.len() > 33 << 20, "{}", body.len());
     let setup = Setup { program, format, table };
     for sizes in [true, false] {

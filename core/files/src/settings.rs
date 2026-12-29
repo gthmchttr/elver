@@ -4,7 +4,7 @@ use crate::layout::{self, By, Template};
 use crate::sink::{Files, Format};
 use elver_cloud::{web, Address, Stores, Target};
 use elver_sdk::protocol::{ColumnType, Setting, SettingKind, StreamId};
-use elver_sdk::{ByStream, Cancel, Config, Error, Result, Sink};
+use elver_sdk::{ByStream, Cancel, Config, Error, Own, Result, Sink};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
@@ -116,6 +116,17 @@ impl Find {
         config: &Config,
         format: impl Fn(&Value) -> Result<F>,
     ) -> Result<ByStream<Reading<F>>> {
+        Self::each_with(config, format, |_, _| false)
+    }
+
+    /// As [`each`](Self::each), and `own_stream` says whether a stream with settings of its
+    /// own is everything its path finds, as a stream with a path of its own is. A spreadsheet
+    /// stream that names its sheet is: two sheets of one workbook are two streams.
+    pub fn each_with<F>(
+        config: &Config,
+        format: impl Fn(&Value) -> Result<F>,
+        own_stream: impl Fn(Option<Own<'_>>, &Value) -> bool,
+    ) -> Result<ByStream<Reading<F>>> {
         let all = config.each(|c| Ok(c.clone()))?;
         let stores = Arc::new(Stores::new(config.storage().clone()));
         config.each_own(|own, config| {
@@ -123,7 +134,9 @@ impl Find {
             read.find.stores = stores.clone();
             if let Some(own) = own.filter(|o| o.stream.name != "*") {
                 let find = &mut read.find;
-                if all.all().is_none_or(|all| all["path"] != config["path"]) {
+                if all.all().is_none_or(|all| all["path"] != config["path"])
+                    || own_stream(Some(own), config)
+                {
                     find.stream = Some(own.stream.name.clone());
                 }
                 (find.own_types, find.own_key) = (own.sets("types"), own.sets("key"));

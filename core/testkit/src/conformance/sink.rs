@@ -106,6 +106,13 @@ pub(super) fn large_table(name: &str) -> (TableDef, Vec<Row>) {
 
 fn large(ctx: &Ctx) -> CheckResult {
     let (table, rows) = large_table("large");
+    // What the system cannot hold must be refused, never altered, however large it is.
+    if values::unholdable(ctx, Role::Sink, &table, &rows).is_some() {
+        let loaded = drive::load(ctx, "large", &[Put::new(&table, base_mode(ctx)?, rows)]);
+        ensure!(loaded.is_err(), "a value declared unholdable was accepted");
+        target_empty(ctx, &table, "after refusing large values")?;
+        return Ok(Done::Checked);
+    }
     drive::load(ctx, "large", &[Put::new(&table, base_mode(ctx)?, rows.clone())])?;
     target_holds(ctx, &table, &rows, "after loading large values")?;
     Ok(Done::Checked)

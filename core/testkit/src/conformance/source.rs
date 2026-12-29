@@ -231,6 +231,9 @@ fn wide(ctx: &Ctx) -> CheckResult {
 
 fn large(ctx: &Ctx) -> CheckResult {
     let (table, rows) = super::sink::large_table("large");
+    if let Some(why) = values::unholdable(ctx, Role::Source, &table, &rows) {
+        return Ok(Done::NotTested(why));
+    }
     let (table, rows) = seed(ctx, &table, &rows)?;
     expect_read(ctx, &table, &rows, 1)?;
     Ok(Done::Checked)

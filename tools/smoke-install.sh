@@ -34,7 +34,7 @@ case "$(uname -sm)" in
     "Darwin x86_64") target=x86_64-apple-darwin ;;
     *) target="$(uname -m)-unknown-linux-gnu" ;;
 esac
-for one in elver $(printf '%s\n' "$name" csv json sqlite duckdb parquet arrow avro | sort -u | grep -v '^elver$'); do
+for one in elver $(printf '%s\n' "$name" csv json sqlite duckdb parquet arrow avro excel | sort -u | grep -v '^elver$'); do
     found="$(awk -v name="$one" -v target="$target" '$1 == name && index($3, target)' "$work/site/usable")"
     if [ -z "$found" ]; then
         [ "$one" != elver ] || { echo "the newest elver has no archive for $target: release elver first" >&2; exit 1; }
