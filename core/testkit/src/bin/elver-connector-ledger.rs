@@ -294,7 +294,10 @@ impl Source for Config {
                     // Without a position the tables as they were come first.
                     let old = base(name).iter().filter(|_| from.is_none()).map(|s| {
                         let (row, corrupt) = (s.row.clone(), s.corrupt);
-                        (log.first as i64, Event { stream: name.clone(), row, deleted: false, corrupt })
+                        (
+                            log.first as i64,
+                            Event { stream: name.clone(), row, deleted: false, corrupt },
+                        )
                     });
                     let new = (log.first..).zip(&log.events);
                     let new = new.filter(|(o, e)| (start..to).contains(o) && e.stream == *name);

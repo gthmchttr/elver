@@ -52,7 +52,11 @@ pub(super) const CASES: &[Case] = &[
         needs: &[Resume, Source],
         run: acknowledge,
     },
-    Case { name: "a feed is of one kind from its first read on", needs: &[Resume, Source], run: kind },
+    Case {
+        name: "a feed is of one kind from its first read on",
+        needs: &[Resume, Source],
+        run: kind,
+    },
     Case { name: "a lost position is reported", needs: &[Resume, Source], run: position_lost },
 ];
 
