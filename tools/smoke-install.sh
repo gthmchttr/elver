@@ -55,8 +55,8 @@ for one in elver $(printf '%s\n' "$name" csv json sqlite duckdb parquet | sort -
 done
 
 # Port 0 lets the system choose; the server says which it got.
-# `python3 -m http.server` would first ask for the name of the machine, which can take a Mac longer
-# than a minute.
+# `python3 -m http.server` would first ask for the name of the machine, which can take a Mac half a
+# minute.
 python3 -u -c '
 import functools, http.server, socketserver, sys
 files = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])

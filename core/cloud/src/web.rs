@@ -212,6 +212,10 @@ impl Read for Stream {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         while self.current.is_empty() {
             let Some(mut answer) = self.answer.take() else { return Ok(0) };
+            // Also if more has arrived already.
+            if self.cancel.is_set() {
+                return Err(std::io::Error::other(Problem::cancelled(false)));
+            }
             let next = wait(&self.cancel, async move {
                 let chunk = answer.chunk().await;
                 (answer, chunk)
