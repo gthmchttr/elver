@@ -95,6 +95,8 @@ If a file changes while it is read, the load fails and nothing is committed.
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
 | `compression` | `zstd` | `zstd`, `snappy`, `gzip`, `lz4` or `none`, for the columns inside the file |
 | `row_group_rows` | `500000` | most rows in one row group; one also ends at 128 MB |
+| `geometry` | | the binary column that holds WKB geometries, see below |
+| `crs` | | the coordinate system of `geometry`, as PROJJSON |
 
 Types are written as Parquet has them, with `json` and `uuid` marked as such. `numeric` has no fixed
 number of digits, so it is written as text; Elver reads it back as `numeric`.
@@ -106,6 +108,39 @@ number of digits, so it is written as text; Elver reads it back as `numeric`.
 
 A load becomes visible in one step, when it is complete. A program that is reading a folder at the
 moment it is replaced may find the old files gone, and should start again.
+
+### Geometries (GeoParquet)
+
+A `binary` column of WKB geometries can say so, and the files are then
+[GeoParquet](https://geoparquet.org) 1.1, which GeoPandas, DuckDB spatial and others read:
+
+```yaml
+to:
+  parquet:
+    path: places
+    geometry: geometry
+```
+
+- The metadata names the column, the kinds of geometry in the file (`Point`, `Polygon Z`, …)
+  and the box around them. Each file of a load says what is in that file.
+- Every value must be a whole WKB geometry, or the load fails. Nulls are fine, and empty
+  geometries have no place in the box.
+- Without `crs`, coordinates are longitude and latitude (OGC:CRS84), as GeoParquet means by
+  saying nothing. For another system, give it as PROJJSON, the object GeoPandas writes:
+
+  ```yaml
+    crs: { type: ProjectedCRS, name: "OSGB 1936 / British National Grid",
+           id: { authority: EPSG, code: 27700 } }
+  ```
+
+  It is written as given and never worked out from the coordinates. EWKB values that carry a
+  system of their own are read for their shape; the file's `crs` is the one that counts.
+- Reading a GeoParquet file loads the geometry column as `binary`, like any other. What the
+  file claims is checked: metadata that names a column the file has not, or calls a column
+  that is not binary WKB, is refused. Points stored as a struct of `x` and `y` (the other
+  GeoParquet encoding) load as `json`.
+- The claim is not carried through a load by itself. To write GeoParquet again, set `geometry`
+  on the destination too; the box and kinds are then worked out from the rows that arrive.
 
 ### Folders and several files
 

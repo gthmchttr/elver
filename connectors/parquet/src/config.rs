@@ -1,5 +1,6 @@
 //! The settings, as users write them.
 
+use crate::geo::Geometry;
 use crate::sink::Format;
 use elver_files::settings::{parse, Compress, Find, Place, Writing};
 use elver_sdk::protocol::{Setting, SettingKind};
@@ -45,6 +46,16 @@ pub fn sink_settings() -> Vec<Setting> {
         Setting::optional("row_group_rows", SettingKind::Int, "most rows in one row group")
             .default(500_000)
             .at_least(1),
+        Setting::optional(
+            "geometry",
+            SettingKind::Text,
+            "the binary column that holds WKB geometries; files then say so, as GeoParquet",
+        ),
+        Setting::optional(
+            "crs",
+            SettingKind::Json,
+            "the coordinate system of geometry, as PROJJSON; without it, longitude and latitude",
+        ),
     ];
     [own, Place::layout()].concat()
 }
@@ -81,9 +92,30 @@ pub fn sink(config: &Value) -> Result<Writing<Format>> {
     struct Raw {
         compression: Codec,
         row_group_rows: usize,
+        geometry: Option<String>,
+        crs: Option<Value>,
     }
     let raw: Raw = parse(config)?;
+    let geometry = match (raw.geometry, raw.crs) {
+        (None, Some(_)) => {
+            return Err(Error::config("crs says which system geometry is in, so set geometry too"))
+        }
+        (Some(column), crs) => {
+            if column.is_empty() {
+                return Err(Error::config("geometry is the name of a column, and cannot be empty"));
+            }
+            if crs.as_ref().is_some_and(|crs| !crs.is_object()) {
+                return Err(Error::config(
+                    "crs is PROJJSON, an object; leave it out for \
+                                           longitude and latitude",
+                ));
+            }
+            Some(Geometry { column, crs })
+        }
+        (None, None) => None,
+    };
     let format = Format {
+        geometry,
         compression: match raw.compression {
             Codec::Zstd => Compression::ZSTD(ZstdLevel::default()),
             Codec::Snappy => Compression::SNAPPY,
