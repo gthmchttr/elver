@@ -121,7 +121,7 @@ New columns that are empty, dropped columns and indexes are followed. A commit t
 Append, replace, merge with deletes, schema changes, loads in chunks and several tables in one commit are all supported. Rows, state and receipt become visible in one transaction. Receipts are kept in `_etl_commits` in the schema of the target.
 
 - One load at a time writes a target. The lock is one of `sp_getapplock`, so it also holds between machines and ends with the connection.
-- Rows are staged in tables whose names begin with `_elver_stage_`, next to the target. A dead run leaves them there, and the next one removes them. Texts go through `tempdb` first, as the server loads a column without a limit much slower.
+- Rows are staged in tables whose names begin with `_elver_stage_`, next to the target. A dead run leaves them there, and the next one removes them. Texts go through `tempdb` first, as that costs the server less.
 - **A replace puts a new table in the place of the old one** if nothing would be lost: no indexes, keys, triggers, defaults, checks, grants, descriptions, compression or change tracking, and the same columns. Otherwise the table is emptied and filled in the same transaction, which is slower. To swap, the server waits for everybody who reads the table, and keeps new readers waiting for a moment.
 - With `READ_COMMITTED_SNAPSHOT`, others can read the old rows until the commit. Without it, they wait.
 - A replace is refused if a foreign key would delete or change rows of other tables. Use merge.

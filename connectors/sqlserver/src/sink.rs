@@ -684,7 +684,7 @@ impl Dialect for Db {
     }
 }
 
-/// Writes into a staging table. The server takes several times as long to load a column without a
+/// Writes into a staging table. The server takes longer to load a column without a
 /// limit as one with a limit, or to copy the one to the other. So rows with short values take the
 /// way through a temporary table.
 struct Lane {
