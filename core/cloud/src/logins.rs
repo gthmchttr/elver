@@ -160,7 +160,7 @@ fn a_profile_that_does_not_work_says_what_to_do() {
 }
 
 /// Answers like the metadata service of a machine on EC2. Every key lasts as long as `lasts` says,
-/// in seconds.
+/// in seconds. A key is renewed in its last minutes, and asked for twice if it is over already.
 fn ec2(lasts: i64) -> (String, Arc<AtomicU64>) {
     let count = Arc::new(AtomicU64::new(0));
     let given = count.clone();
@@ -183,7 +183,7 @@ fn ec2(lasts: i64) -> (String, Arc<AtomicU64>) {
 #[test]
 fn a_machine_on_aws_has_an_identity_which_is_renewed() {
     let (endpoint, seen) = store();
-    for (lasts, second) in [(3600, "MACHINE0"), (1, "MACHINE1")] {
+    for (lasts, second) in [(3600, "MACHINE0"), (60, "MACHINE1")] {
         let (machine, _) = ec2(lasts);
         let env = [("AWS_EC2_METADATA_SERVICE_ENDPOINT", machine.as_str())];
         let store = open("s3://b", json!({"endpoint": endpoint}), &env).unwrap();
@@ -211,7 +211,7 @@ fn a_machine_without_an_identity_is_told_where_keys_may_be() {
 fn an_identity_that_goes_away_for_a_while_is_no_wrong_setting() {
     let (endpoint, seen) = store();
     let broken = Arc::new(AtomicU64::new(0));
-    let (machine, _) = ec2(1);
+    let (machine, _) = ec2(60);
     let now = broken.clone();
     let host = machine.trim_start_matches("http://").to_owned();
     let front = serve(move |r| match now.load(SeqCst) {
