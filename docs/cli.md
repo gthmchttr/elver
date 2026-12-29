@@ -36,6 +36,15 @@ Ctrl-C and SIGTERM stop a run in good order, within about two seconds. A second 
 No connector is left running, and the next run carries on correctly either way. If `elver` itself is
 killed, its connectors stop by themselves within five seconds.
 
+## Pipes
+`run` can read standard input and write standard output:
+```sh
+cat orders.csv | elver run load.yaml           # from: { csv: { path: "-" } }
+elver run export.yaml | gzip > orders.csv.gz   # to: { csv: { path: "-" } }
+```
+[pipeline-file.md](pipeline-file.md#standard-input-and-output) says how, and what happens if a program in the
+pipe stops early. `plan` needs a file as input, `check` never reads it, and `preview` uses it up.
+
 ## Exit codes
 | Code | Meaning |
 |---|---|
@@ -48,6 +57,10 @@ killed, its connectors stop by themselves within five seconds.
 Results go to stdout; progress, warnings, failures and what connectors log go to stderr. On a
 terminal, progress is one line that is redrawn, and results are tables with lines and color.
 Elsewhere everything is plain text. `NO_COLOR` turns color off, and `TERM=dumb` the lines as well.
+
+If `run` writes the rows themselves to stdout, with
+[`path: "-"`](pipeline-file.md#standard-input-and-output), its result goes to stderr too, also with
+`--json`.
 
 If a system cannot be reached, a warning says why and when Elver tries again.
 

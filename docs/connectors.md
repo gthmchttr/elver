@@ -23,6 +23,7 @@ Look here before writing any of it again. What two connectors need belongs in on
 | A source of files that say their types | `elver_files::typed` (feature `typed`): `typed::Format` is the source, with the setting `nanoseconds`. For Arrow data, `send`, `arrow_schema` and `filled` do the rest, both ways |
 | A sink of files | `sink::Format`: folders for values, splitting, commits and recovery are done. `settings::Writing` builds the sink |
 | Files in a cloud or on the web | Nothing to do with `elver_files`: read through `handle::Handle`, write through `out::Out`. Otherwise `elver_cloud`: `Stores` for the objects at an address, `Target` for commits, `ReadAhead` for reading. Declare it with `Capabilities.storage`, and read the settings with `config.storage()` |
+| Standard input and output | Nothing to do with `elver_files`. Otherwise the feature `stdio` of the SDK and `Capabilities.stdio`: `config.stdio()` is the open file if a setting `path` is `STDIO`. There is none from an older elver, so refuse then |
 | Any connector for files | `elver_files::capabilities` with the limits all of them have |
 | Testing any connector | `elver_testkit::driver`: start it, read and load step by step (`Loader`), `copy`. `data` for rows, `text` to write and read values as systems do |
 | Testing a connector for files | `elver_testkit::files`: implement `Format`, and `FileHarness` is the whole conformance harness and sandbox. Also shared tests, `put`, `visible`, `below`, `content` |
@@ -45,6 +46,7 @@ What stays in the connector: how to talk to its system, its types, and its faste
 - `lock` is exclusive, is freed when the process dies, and clears staging left by dead runs.
 - Nothing staged is visible to readers before `commit`.
 - `commit` applies data, state and receipts of all targets in one atomic step, and counts staged rows inside it.
+- A sink that cannot find out later whether a commit happened, because it writes to a pipe or starts a program, sets `TargetStatus.at_most_once` when it locks the target, and has no `last_commit`. The runner then never repeats a commit. Everything that can fail should fail before the first effect, because an error other than `CommitUnknown` still promises that nothing changed. In the conformance suite, such a sink is asked for exactly that.
 - If the connection drops during `commit`, return `CommitUnknown`. Any other error promises that nothing changed.
 
 - `last_commit` belongs to the pipeline that calls `lock`. Several pipelines may load one target, each with its own position, so store receipts by pipeline and target, and never return another pipeline's.

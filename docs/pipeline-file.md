@@ -284,6 +284,44 @@ from:
 
 `storage` without a connector that uses it is an error.
 
+## Standard input and output
+With the connectors `csv`, `json`, `parquet`, `arrow`, `avro` and `excel`, `path: "-"` means what a shell pipes in or out. The
+quotes are needed.
+```sh
+cat orders.csv | elver run load.yaml           # from: { csv: { path: "-" } }
+elver run export.yaml | gzip > orders.csv.gz   # to: { csv: { path: "-" } }
+```
+A file that is really called `-` is `./-`.
+
+**Reading.** Standard input is one stream, called `stdin`. `stream` gives it another name:
+```yaml
+from: { csv: { path: "-", stream: orders } }
+to: { duckdb: { path: warehouse.db } }
+streams: [orders]
+```
+- What comes in is first copied to a temporary file, which needs room for all of it. `TMPDIR` names
+  another folder for that. So all settings work, it is read in parallel, and a retry reads it again. With
+  `elver run load.yaml < orders.csv`, the file is read directly.
+- **A program that dies looks as if it had finished.** In `export | elver run load.yaml`, Elver only sees
+  that no more is coming, and loads what there was. `set -o pipefail` makes the script fail, but only after
+  the load has been committed. If that matters, write a file first and load it if that worked:
+  `export > orders.csv && elver run load.yaml`. Only input without a single byte is refused.
+- There is no position to continue from, so `read` must be `full`, or a cursor column. `write: append`
+  with `read: full` adds everything that comes in, with every run.
+- `elver plan` does not read from a pipe, as the run after it would find nothing. Give it the file:
+  `elver plan load.yaml < orders.csv`. `elver check` never reads standard input, so it does not look for the
+  streams and columns in it. `elver preview` reads it, and what it read from a pipe is gone.
+
+**Writing.** One stream, with `write: replace`, which is the default.
+- Nothing is written before the load is complete, so a load that fails writes nothing. Until then the rows are in a
+  temporary file.
+- Whatever is there already stays: `>>` adds to a file.
+- Everything Elver has to say goes to stderr, also with `--json`.
+- Nobody can ask standard output what arrived, so Elver writes to it at most once. If the reader stops early, as
+  `head` does, or something dies in the middle, the run fails and says that the outcome is unknown. Check what arrived
+  before you run it again, because every run sends all rows.
+- `errors`, `profile: large`, `partition_by`, `max_file_rows` and `max_file_size` are refused.
+
 ## Variables
 `${PG_URL}` is replaced by the environment variable, and `${PG_HOST:-localhost}` falls back to
 `localhost` if it is unset or empty. Write `$$` for a `$`. A variable that is not set, with no

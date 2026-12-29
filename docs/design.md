@@ -52,6 +52,7 @@ Nothing becomes visible, and no cursor advances, until one atomic commit in the 
 
 - **Crash is not end-of-data.** Each lane ends with an explicit trailer holding the row count.
 - **Unknown commit.** If the sink dies while committing, retake the lock and look up the receipt. Never retry blindly.
+- **At most once.** Some targets keep no receipt, such as standard output, where nobody can ask what arrived. The sink says so when it locks the target (`TargetStatus.at_most_once`), and everything before the commit is as usual, retries included. But the commit is tried once: if its outcome is unknown, no lookup and no second attempt follow, the run ends with `destination_changed: unknown`, and `elver status` keeps the commit as `unknown`. The runner refuses what needs a receipt: resuming, chunks and saving bad rows. It tells the sink that it knows this rule (`at_most_once` in `LockTarget`), and the SDK refuses to lock such a target for an older runner, which would try again.
 - **Orphans.** No connector outlives its runner. The runner kills whatever does not stop when asked. If the runner itself is killed, connectors notice that their input has closed and stop; one that is stuck ends itself after five seconds.
 - **Retries.** Only passing failures and lost connectors are retried, with fresh processes: up to five times in a row, waiting one second at first and twice as long each time. A commit in between starts the count again.
 - **Who is to blame.** A failure on one side breaks the lane for the other, which reports it as `lane_broken`. The runner looks for the error behind it.
@@ -75,8 +76,11 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 | Postgres, DuckDB, SQLite, MySQL, SQL Server | yes | yes | yes |
 | CSV/JSON/Parquet/Arrow/Avro/Excel directory | yes | yes, as new files | refused |
 | CSV/JSON/Parquet/Arrow/Avro/Excel single file | yes | refused | refused |
+| The same to standard output | at most once | refused | refused |
 
 **Files.** What is not about a format is in `core/files`: finding files, folders for values, types, staging, splitting and commits. A connector for a format adds how to read and to write one file. A load that adds one file commits by renaming it. One that adds several stages a folder with links to the old files too, which then swaps places with the target, so readers see all new files or none.
+
+**Standard input and output.** A connector's own are for the protocol. So the runner sends it the open file itself (`Request::Stdio`), over a socket that only it can reach, and only if a `path` is `-`. The runner copies standard input to an unnamed temporary file first, once for all attempts, unless it is a file already. The copy costs disk space and some time, and in return everything about files works as usual. For output, `core/files` stages one file and copies it at the commit. It never seeks, truncates or syncs, because the file may belong to others too. A failure before the first byte changed nothing; after it, the outcome is unknown.
 
 **Known gap:** a row that commits late with an older cursor value can be missed. Merge re-reads a lookback (default 5 minutes). Only a full refresh closes the gap completely.
 

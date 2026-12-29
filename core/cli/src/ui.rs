@@ -165,7 +165,8 @@ impl Ui {
         *live = line;
     }
 
-    /// Writes a result to stdout, unless that is [taken](Self::leave_stdout). A reader that has seen enough is no error. `false` if the result
+    /// Writes a result to stdout, unless that is [taken](Self::leave_stdout). A reader that has
+    /// seen enough is no error. `false` if the result
     /// was lost in another way.
     pub fn print(&self, text: &str) -> bool {
         self.write(text.as_bytes())
