@@ -24,6 +24,11 @@ path = "connectors/json"
 stores = true
 
 [[connector]]
+name = "lines"
+path = "connectors/lines"
+stores = true
+
+[[connector]]
 name = "parquet"
 path = "connectors/parquet"
 stores = true
