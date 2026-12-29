@@ -6,7 +6,7 @@ use elver_sdk::protocol::*;
 use elver_testkit::data::{Cell, Row};
 use elver_testkit::driver::{self, discover};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use support::*;
 
@@ -210,6 +210,35 @@ fn a_key_that_is_only_written_differently() {
     ] {
         db.run(change);
         follow(&mut rows);
+    }
+}
+
+/// A read that ends between two changes of such a key only shows the second one afterwards, which
+/// names the row as it was called then.
+#[test]
+fn a_key_that_is_written_differently_and_changes_again() {
+    for last in ["DELETE FROM t WHERE k = 'a'", "UPDATE t SET v = 3 WHERE k = 'a'"] {
+        let db = tracked("k nvarchar(9) NOT NULL PRIMARY KEY, v int");
+        db.run("INSERT INTO t VALUES ('a', 1), ('b', 1)");
+        let mut position = start(&db);
+        let change = "UPDATE t SET k = 'A' WHERE k = 'a';\nUPDATE t SET v = 2 WHERE k = 'b'";
+        db.run(&format!("{change};\n{last}"));
+        let mut rows = BTreeSet::from(["a".to_string(), "b".into()]);
+        for more in [true, false] {
+            let mut got = resume(&db, &position, Some(1)).unwrap();
+            assert_eq!(got.end.more, more);
+            got.rows.sort_by_key(|r| if let Cell::Int(n) = r[3] { n } else { panic!() });
+            for row in &got.rows {
+                let Cell::Text(key) = &row[0] else { panic!("{row:?}") };
+                match &row[2] {
+                    Cell::Bool(true) => rows.remove(key),
+                    _ => rows.insert(key.clone()),
+                };
+            }
+            position = got.end.position;
+        }
+        let now = db.rows("SELECT k FROM t").into_iter().map(|r| r[0].clone().unwrap());
+        assert_eq!(rows, now.collect());
     }
 }
 

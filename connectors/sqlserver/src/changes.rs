@@ -194,6 +194,8 @@ pub struct Since {
     id: i64,
     after: i64,
     upto: i64,
+    /// Whether there are more after that.
+    more: bool,
 }
 
 fn number(db: &mut Connection, sql: &str) -> Result<Option<i64>> {
@@ -279,7 +281,12 @@ fn find(
             );
             upto = upto.min(number(db, &sql)?.unwrap_or(now));
         }
-        let one = |s: &Stream| Since { id: s.relation.id, after: position.version, upto };
+        let one = |s: &Stream| Since {
+            id: s.relation.id,
+            after: position.version,
+            upto,
+            more: upto < now,
+        };
         since = streams.iter().map(one).collect();
     }
     let tables = streams.iter().map(|s| {
@@ -396,6 +403,8 @@ impl Since {
     /// The number of a change is its count twice, plus one. For the database `a`, `A` and `a ` are
     /// the same key, but not where the row goes. So where a key is written in another way now, which
     /// the log shows, the row is also deleted under its old name, right before.
+    /// The log only shows the first way since a count. So if there are more changes than are read
+    /// now, a row that has some on both sides is deleted if it is written in another way by then.
     pub fn statements(&self, stream: &Stream, names: &Option<Vec<String>>) -> Result<Vec<String>> {
         let relation = &stream.relation;
         let columns = stream.columns(names)?;
@@ -438,11 +447,19 @@ impl Since {
                 true => types::select(c, ty, &of("c", c)),
                 false => "NULL".into(),
             });
+            let before = before.collect::<Vec<_>>().join(", ");
             statements.push(format!(
-                "SELECT {}, CAST(1 AS bit), c.SYS_CHANGE_VERSION * 2 {} AND ({differs})",
-                before.collect::<Vec<_>>().join(", "),
+                "SELECT {before}, CAST(1 AS bit), c.SYS_CHANGE_VERSION * 2 {} AND ({differs})",
                 from("INNER")
             ));
+            if self.more {
+                statements.push(format!(
+                    "SELECT {before}, CAST(1 AS bit), CAST({1} AS bigint) * 2 \
+                     FROM CHANGETABLE(CHANGES {table}, {0}) AS c \
+                     JOIN CHANGETABLE(CHANGES {table}, {1}) AS t ON {same} WHERE {differs}",
+                    self.after, self.upto
+                ));
+            }
         }
         Ok(statements)
     }
