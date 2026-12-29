@@ -119,7 +119,7 @@ impl Stdio {
         if stdin.is_terminal() {
             return Err(Error::config(
                 "standard input is a terminal, so there is nothing to read; send it something, as \
-                 in `cat orders.csv | elver run load.yaml`",
+                 in `cat data.csv | elver run load.yaml`",
             ));
         }
         let m = stdin.metadata()?;
@@ -131,7 +131,7 @@ impl Stdio {
                 Input::Look if !ready => return Err(Error::config(
                     "what comes in on standard input can be read only once, and then a run after \
                      this would find nothing. Give it a file, as in \
-                     `elver plan load.yaml < orders.csv`",
+                     `elver plan load.yaml < data.csv`",
                 )),
                 _ if !ready => spool(stdin, patience)?,
                 Input::Look => stdin,
