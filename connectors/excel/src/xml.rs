@@ -269,6 +269,37 @@ impl<R: Read> Xml<R> {
         })
     }
 
+    /// Passes over everything up to and including this end tag, without looking at it. For
+    /// elements that hold nothing of the same name.
+    pub fn skip_to(&mut self, end: &str) -> Result<()> {
+        if self.closing.take().is_some() {
+            return Ok(());
+        }
+        loop {
+            let rest = &self.buffer.as_bytes()[self.at..];
+            let mut from = 0;
+            while let Some(found) = memchr(b'<', &rest[from..]) {
+                from += found;
+                if rest[from..].starts_with(end.as_bytes()) {
+                    self.at += from + end.len();
+                    return Ok(());
+                }
+                // It may be cut off here.
+                if end.as_bytes().starts_with(&rest[from..]) {
+                    break;
+                }
+                from += 1;
+            }
+            // All before the last `<` that was looked at is done with.
+            let cut =
+                memchr::memrchr(b'<', rest).filter(|i| end.as_bytes().starts_with(&rest[*i..]));
+            self.at += cut.unwrap_or(rest.len());
+            if !self.fill()? {
+                return Err(bad_data("the workbook is damaged: its XML ends in the middle".into()));
+            }
+        }
+    }
+
     /// Passes over the rest of the element that just began.
     pub fn skip(&mut self) -> Result<()> {
         let mut depth = 0usize;
@@ -341,6 +372,21 @@ mod tests {
         let expected =
             ["+x:a b=1>2 c=<AB", "'t&u\nv\nw'", "'<&>'", "+e", "-e", "-x:a"].map(String::from);
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn skipping_to_an_end_tag() {
+        let mut xml = Xml::new(Slow(b"<a><b x='1'>text <c/> </c></b></a><d/>"));
+        for _ in 0..2 {
+            xml.next().unwrap();
+        }
+        xml.skip_to("</b>").unwrap();
+        assert!(matches!(xml.next().unwrap(), Event::End("a")));
+        xml.next().unwrap();
+        // An empty element is over already.
+        xml.skip_to("</d>").unwrap();
+        assert!(matches!(xml.next().unwrap(), Event::Eof));
+        assert!(Xml::new(&b"<a>"[..]).skip_to("</a>").is_err());
     }
 
     #[test]

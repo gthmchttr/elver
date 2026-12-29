@@ -179,12 +179,13 @@ fn repeated(tag: &Tag<'_>, name: &str) -> Result<u32> {
 fn rows<R: Read>(xml: &mut Xml<R>, walk: &mut Walk) -> Result<()> {
     // Rows may be inside groups.
     let (mut depth, mut row) = (0usize, 0u32);
+    let mut parts = Parts::default();
     loop {
         match xml.next()? {
             Event::Start(tag) if tag.name == "table:table-row" => {
                 let times = repeated(&tag, "table:number-rows-repeated")?;
                 walk.row.clear();
-                cells(xml, walk)?;
+                cells(xml, walk, &mut parts)?;
                 if walk.row.cells.is_empty() {
                     row = row.saturating_add(times);
                 } else {
@@ -203,40 +204,102 @@ fn rows<R: Read>(xml: &mut Xml<R>, walk: &mut Walk) -> Result<()> {
     }
 }
 
-/// What the attributes of a cell say it holds.
-#[derive(Default)]
-struct Attributes {
-    kind: String,
-    value: Option<String>,
-    formula: Option<String>,
-    error: bool,
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Kind {
+    #[default]
+    None,
+    Number,
+    Date,
+    Time,
+    Bool,
+    Text,
 }
 
-fn cells<R: Read>(xml: &mut Xml<R>, walk: &mut Walk) -> Result<()> {
+/// What a cell says it holds. Kept from cell to cell, so that its buffers are.
+#[derive(Default)]
+struct Parts {
+    kind: Kind,
+    value: String,
+    valued: bool,
+    formula: String,
+    calculated: bool,
+    error: bool,
+    /// The paragraphs, and how many.
+    text: String,
+    paragraphs: usize,
+}
+
+impl Parts {
+    fn attributes(&mut self, tag: &Tag<'_>) -> Result<u32> {
+        (self.kind, self.valued, self.calculated, self.error) = (Kind::None, false, false, false);
+        self.value.clear();
+        self.formula.clear();
+        self.text.clear();
+        self.paragraphs = 0;
+        let mut times = 1;
+        for (name, value) in tag.attributes() {
+            match name {
+                "office:value-type" => {
+                    self.kind = match value {
+                        "float" | "percentage" | "currency" => Kind::Number,
+                        "date" => Kind::Date,
+                        "time" => Kind::Time,
+                        "boolean" => Kind::Bool,
+                        "string" => Kind::Text,
+                        _ => Kind::None,
+                    }
+                }
+                "office:value"
+                | "office:date-value"
+                | "office:time-value"
+                | "office:boolean-value"
+                | "office:string-value" => {
+                    self.value.push_str(&xml::decode(value)?);
+                    self.valued = true;
+                }
+                "table:formula" => {
+                    self.formula.push_str(&xml::decode(value)?);
+                    self.calculated = true;
+                }
+                "calcext:value-type" => self.error = value == "error",
+                "table:number-columns-repeated" => {
+                    times = value.parse().map_err(|_| damaged("a repeat count"))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(times)
+    }
+
+    /// Whether what is inside the cell matters. `values`: its value is wanted, and not only
+    /// that it has one.
+    fn needs_text(&self, values: bool) -> bool {
+        match self.kind {
+            Kind::None => true,
+            Kind::Text => self.error || (values && !self.valued),
+            _ => self.error,
+        }
+    }
+}
+
+fn cells<R: Read>(xml: &mut Xml<R>, walk: &mut Walk, parts: &mut Parts) -> Result<()> {
     let mut at = 0u32;
     loop {
         match xml.next()? {
             Event::Start(tag) if matches!(tag.local(), "table-cell" | "covered-table-cell") => {
-                let times = repeated(&tag, "table:number-columns-repeated")?;
-                let mut cell = Attributes::default();
-                for (name, value) in tag.attributes() {
-                    let value = || xml::decode(value).map(|v| v.into_owned());
-                    match name {
-                        "office:value-type" => cell.kind = value()?,
-                        "office:value"
-                        | "office:date-value"
-                        | "office:time-value"
-                        | "office:boolean-value"
-                        | "office:string-value" => {
-                            cell.value = Some(value()?);
-                        }
-                        "table:formula" => cell.formula = Some(value()?),
-                        "calcext:value-type" => cell.error = value()? == "error",
-                        _ => {}
-                    }
+                let times = parts.attributes(&tag)?;
+                let covered = tag.local() == "covered-table-cell";
+                if parts.needs_text(walk.values) {
+                    paragraphs(xml, parts)?;
+                } else {
+                    // The attributes say all of it, and the text is only how it looks.
+                    xml.skip_to(if covered {
+                        "</table:covered-table-cell>"
+                    } else {
+                        "</table:table-cell>"
+                    })?;
                 }
-                let (text, paragraphs) = paragraphs(xml)?;
-                if let Some(stored) = stored(cell, text, paragraphs, walk)? {
+                if let Some(stored) = stored(parts, walk)? {
                     // A repeated cell has its text kept once.
                     for _ in 0..times {
                         walk.row.push(at, stored)?;
@@ -254,19 +317,19 @@ fn cells<R: Read>(xml: &mut Xml<R>, walk: &mut Walk) -> Result<()> {
     }
 }
 
-/// The text of a cell, up to its end, and how many paragraphs it has.
-fn paragraphs<R: Read>(xml: &mut Xml<R>) -> Result<(String, usize)> {
-    let mut out = String::new();
-    let (mut depth, mut count) = (0usize, 0);
+/// The text of a cell, up to its end.
+fn paragraphs<R: Read>(xml: &mut Xml<R>, parts: &mut Parts) -> Result<()> {
+    let out = &mut parts.text;
+    let mut depth = 0usize;
     loop {
         match xml.next()? {
             Event::Start(tag) => {
                 match tag.name {
                     "text:p" if depth == 0 => {
-                        if count > 0 {
+                        if parts.paragraphs > 0 {
                             out.push('\n');
                         }
-                        count += 1;
+                        parts.paragraphs += 1;
                     }
                     // Comments and drawings, which are not the value of the cell.
                     _ if depth == 0 => {
@@ -290,7 +353,7 @@ fn paragraphs<R: Read>(xml: &mut Xml<R>) -> Result<(String, usize)> {
                 }
                 depth += 1;
             }
-            Event::End(_) if depth == 0 => return Ok((out, count)),
+            Event::End(_) if depth == 0 => return Ok(()),
             Event::End(_) => depth -= 1,
             Event::Text(text) if depth > 0 => out.push_str(&text),
             Event::Text(_) => {}
@@ -303,35 +366,37 @@ fn paragraphs<R: Read>(xml: &mut Xml<R>) -> Result<(String, usize)> {
 }
 
 /// `None` for a blank cell.
-fn stored(
-    cell: Attributes,
-    text: String,
-    paragraphs: usize,
-    walk: &mut Walk,
-) -> Result<Option<Stored>> {
-    let formula = cell.formula.as_deref();
-    if let Some(formula) = formula.filter(|_| walk.formulas() && !cell.error) {
+fn stored(parts: &Parts, walk: &mut Walk) -> Result<Option<Stored>> {
+    let formula = parts.calculated.then_some(parts.formula.as_str());
+    if let Some(formula) = formula.filter(|_| walk.formulas() && !parts.error) {
         return walk.row.formula(formula).map(Some);
     }
-    if cell.error {
-        return walk.row.error(&text, walk.config).map(Some);
+    if parts.error {
+        return walk.row.error(&parts.text, walk.config).map(Some);
     }
-    let value = cell.value.as_deref().unwrap_or_default();
+    // A formula that gave empty text has an empty paragraph and no type.
+    let untyped = parts.paragraphs > 0 && (formula.is_some() || !parts.text.is_empty());
+    let blank = parts.kind == Kind::None && !untyped && formula.is_none();
+    if blank {
+        return Ok(None);
+    }
+    if !walk.values {
+        return Ok(Some(Stored::Blank));
+    }
+    let value = parts.value.as_str();
     let mut keep = |text: &str| walk.row.keep(text).map(|(start, end)| Stored::Text(start, end));
-    Ok(Some(match cell.kind.as_str() {
-        "float" | "percentage" | "currency" => cell::number(value, Shown::Number, false),
-        "date" => cell::iso_moment(value).map_or_else(Stored::Bad, Stored::Moment),
-        "time" => cell::iso_duration(value).map_or_else(Stored::Bad, Stored::Moment),
-        "boolean" => match value {
+    Ok(Some(match parts.kind {
+        Kind::Number => cell::number(value, Shown::Number, false),
+        Kind::Date => cell::iso_moment(value).map_or_else(Stored::Bad, Stored::Moment),
+        Kind::Time => cell::iso_duration(value).map_or_else(Stored::Bad, Stored::Moment),
+        Kind::Bool => match value {
             "true" => Stored::Bool(true),
             "false" => Stored::Bool(false),
             _ => return Err(damaged("a true or false cell")),
         },
-        "string" => keep(cell.value.as_deref().unwrap_or(&text))?,
-        // A formula that gave empty text has an empty paragraph and no type.
-        _ if paragraphs > 0 && (formula.is_some() || !text.is_empty()) => keep(&text)?,
-        _ if formula.is_some() => Stored::Bad(NO_RESULT),
-        _ => return Ok(None),
+        Kind::Text => keep(if parts.valued { value } else { &parts.text })?,
+        Kind::None if untyped => keep(&parts.text)?,
+        Kind::None => Stored::Bad(NO_RESULT),
     }))
 }
 
