@@ -134,8 +134,8 @@ Each saved row has these columns:
 | `run_id`, `rejected_at` | the run that found it, and when |
 | `source`, `line` | the file or table, and the line or row in it, if it has one |
 | `column_name`, `reason` | what is wrong |
-| `raw` | the row as it was: the text of a CSV or JSON file, or a JSON object for databases, Parquet and Excel |
-| `format`, `header` | `csv` or `json`, and what stands above the first row of a CSV file |
+| `raw` | the row as it was: the text of a CSV, JSON, fixed-width or logfmt file, or a JSON object for databases, Parquet and Excel |
+| `format`, `header` | `csv`, `json`, `fixed` or `logfmt`, and what stands above the first row of a CSV file |
 
 To correct and load them:
 ```sh
@@ -177,7 +177,7 @@ that the target was last loaded under the old name; keep `name: <old name>` to c
 stopped. A pipeline that appends refuses to load until you do.
 
 ## `storage`: files in object stores and on the web
-The connectors `csv`, `json`, `parquet`, `arrow`, `avro` and `excel` read and write these addresses in `path`, and nothing else
+The connectors `csv`, `json`, `lines`, `parquet`, `arrow`, `avro` and `excel` read and write these addresses in `path`, and nothing else
 in the pipeline changes:
 ```yaml
 from: { csv: { path: "s3://acme-lake/raw/orders/*.csv.gz" } }
@@ -285,7 +285,7 @@ from:
 `storage` without a connector that uses it is an error.
 
 ## Standard input and output
-With the connectors `csv`, `json`, `parquet`, `arrow`, `avro` and `excel`, `path: "-"` means what a shell pipes in or out. The
+With the connectors `csv`, `json`, `lines`, `parquet`, `arrow`, `avro` and `excel`, `path: "-"` means what a shell pipes in or out. The
 quotes are needed.
 ```sh
 cat orders.csv | elver run load.yaml           # from: { csv: { path: "-" } }

@@ -14,10 +14,11 @@ WORK="${WORK:-$(mktemp -d)}"
 export WORK
 cd "$WORK"
 printf 'id,total\n1,9.50\n2,20.00\n' >orders.csv
-for to in csv json sqlite duckdb parquet arrow avro excel; do
+for to in csv json lines sqlite duckdb parquet arrow avro excel; do
     [ -x "$bin/elver-connector-$to" ] || continue
     ext="$to"
     [ "$to" = excel ] && ext=xlsx
+    [ "$to" = lines ] && ext=logfmt
     printf 'from: { csv: { path: orders.csv } }\nto: { %s: { path: out.%s } }\nstreams: [orders]\n' "$to" "$ext" >"$to.yaml"
     "$@" run "$to.yaml" >"$to.said"
     grep -q '^Loaded 1 stream\. 2 rows' "$to.said" || { cat "$to.said" >&2; exit 1; }
@@ -32,10 +33,13 @@ printf 'from: { csv: { path: orders.csv } }\nto: { csv: { path: "-" } }\nstreams
 "$@" run pipe-csv.yaml 2>pipe.said >piped.csv || { cat pipe.said >&2; exit 1; }
 # Not the same bytes as orders.csv: 9.50 becomes 9.5.
 [ "$(wc -l <piped.csv)" -eq 3 ] || { cat pipe.said piped.csv >&2; exit 1; }
-for to in json parquet arrow avro excel; do
+for to in json lines parquet arrow avro excel; do
     [ -x "$bin/elver-connector-$to" ] || continue
-    printf 'from: { csv: { path: "-" } }\nto: { %s: { path: "-" } }\nstreams: [stdin]\n' "$to" >"pipe-$to.yaml"
-    printf 'from: { %s: { path: "-" } }\nto: { csv: { path: "-" } }\nstreams: [stdin]\n' "$to" >"$to-pipe.yaml"
+    # Lines do not say their format without a file name.
+    format=""
+    [ "$to" = lines ] && format=", format: logfmt"
+    printf 'from: { csv: { path: "-" } }\nto: { %s: { path: "-"%s } }\nstreams: [stdin]\n' "$to" "$format" >"pipe-$to.yaml"
+    printf 'from: { %s: { path: "-"%s } }\nto: { csv: { path: "-" } }\nstreams: [stdin]\n' "$to" "$format" >"$to-pipe.yaml"
     # shellcheck disable=SC2002 # what is tested is a pipe
     cat orders.csv | "$@" run "pipe-$to.yaml" 2>pipe.said | "$@" run "$to-pipe.yaml" 2>>pipe.said | cmp - piped.csv ||
         { cat pipe.said >&2; exit 1; }

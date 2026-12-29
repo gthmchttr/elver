@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Arrow, Avro, Excel, Postgres, MySQL (also for MariaDB), SQL Server, SQLite and DuckDB each have a connector that is both source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, lines (fixed-width and logfmt), Parquet, Arrow, Avro, Excel, Postgres, MySQL (also for MariaDB), SQL Server, SQLite and DuckDB each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, Windows.
 
@@ -74,8 +74,8 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 | Sink | Replace | Append | Merge |
 |---|---|---|---|
 | Postgres, DuckDB, SQLite, MySQL, SQL Server | yes | yes | yes |
-| CSV/JSON/Parquet/Arrow/Avro/Excel directory | yes | yes, as new files | refused |
-| CSV/JSON/Parquet/Arrow/Avro/Excel single file | yes | refused | refused |
+| CSV/JSON/lines/Parquet/Arrow/Avro/Excel directory | yes | yes, as new files | refused |
+| CSV/JSON/lines/Parquet/Arrow/Avro/Excel single file | yes | refused | refused |
 | The same to standard output | at most once | refused | refused |
 
 **Files.** What is not about a format is in `core/files`: finding files, folders for values, types, staging, splitting and commits. A connector for a format adds how to read and to write one file. A load that adds one file commits by renaming it. One that adds several stages a folder with links to the old files too, which then swaps places with the target, so readers see all new files or none.
@@ -100,6 +100,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 ## Connector notes
 - **CSV:** many files and globs, gzip and zstd. Resume keeps the list of files already loaded.
 - **CSV:** own tokenizer, because `""` and an empty field must differ. Parallel splitting by quote parity, verified at each boundary.
+- **Lines:** fixed-width files and logfmt, a row on each line, so a plain file is split anywhere. Widths are counted in characters. No map or text is made for the keys of a line: the key is looked for where it was in the line before.
 - **Parquet:** a connector of its own, so every source can write it without having it built in, and it can be read as well. Writing in a second process costs at most about 0.2 s for each GB in memory. Each lane encodes whole row groups; joining chunks copies them. Reading skips row groups by their statistics.
 - **Arrow IPC:** both forms, read in parallel batch by batch. Each lane encodes and compresses its batches, and joining chunks copies them.
 - **Avro:** read in parallel block by block; a row format without statistics. Each lane makes whole blocks, and joining parts copies them.
@@ -115,7 +116,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.
 
 ## Object stores
-`core/cloud` has S3, Google Cloud Storage, Azure and web addresses, on `object_store`. The connectors for CSV, JSON, Parquet, Arrow, Avro and Excel use it through `core/files`. A connector that declares `storage` gets the `storage` section of the pipeline file before its own settings, and its secrets never leave the SDK in a message.
+`core/cloud` has S3, Google Cloud Storage, Azure and web addresses, on `object_store`. The connectors for CSV, JSON, lines, Parquet, Arrow, Avro and Excel use it through `core/files`. A connector that declares `storage` gets the `storage` section of the pipeline file before its own settings, and its secrets never leave the SDK in a message.
 
 - **One conditional write decides.** Object stores cannot rename. A load uploads its files completely but does not finish them, so nobody sees them. One write of a small state object, at `.elver/<name>/state` next to the target, only if nobody else has changed it, commits the load with its receipt. Then the uploads are finished. Whoever finds a committed load whose uploads are not finished, finishes them first.
 - **A load of several files is not visible in one step.** A program that lists the folder sees them appear one after another, usually within seconds, or after a crash when the next load runs. Nothing is lost or loaded twice.
@@ -151,7 +152,7 @@ Before 1.0 nothing promises compatibility: change whatever is wrong, with no shi
 ## State of the work
 | Exists | Next |
 |---|---|
-| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, Parquet, Arrow, Avro, Excel, Postgres (with change capture), SQLite and DuckDB, release workflow | First release; cloud storage tested in real clouds |
+| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, lines, Parquet, Arrow, Avro, Excel, Postgres (with change capture), SQLite and DuckDB, release workflow | First release; cloud storage tested in real clouds |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; CSV → DuckDB within 25% of DuckDB's own fastest load on the same machine; at least 1.5M rows/s CSV → Postgres append and 1.1M CSV → SQLite on a 4-core machine; process overhead under 5%.
 
