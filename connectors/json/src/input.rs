@@ -1,7 +1,8 @@
 //! Records of a file, or of a byte range of it: one on each line, or in a list anywhere in one
 //! large document. Only one record at a time has to fit in memory.
 
-use crate::parse::{Broken, Issue, Keys, Parser, Value};
+use crate::geo;
+use crate::parse::{unescape, Broken, Issue, Keys, Kind, Parser, Value};
 use elver_files::input::{bad, read_full, Compression, Part, BUFFER, MAX_ROW};
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
 use std::io::Read;
@@ -26,6 +27,8 @@ pub struct Record<'a> {
 pub enum Wrong {
     Syntax(&'static str),
     Issue(Issue),
+    /// A GeoJSON feature that is not a row: why, in words a user can act on.
+    Geo(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,7 @@ type Flow = Result<ControlFlow<()>>;
 pub fn records(
     part: &Part,
     path: &[String],
+    list: Option<bool>,
     keys: &mut Keys,
     cancel: &Cancel,
     mut each: impl FnMut(&Record, &Keys) -> Flow,
@@ -81,9 +85,9 @@ pub fn records(
         let mut input = Input::new(part, cancel)?;
         // A later part is never one of a list, which is not split.
         let first = part.range.start == part.head.bytes;
-        let list = !path.is_empty() || (first && input.peek()? == Some(b'['));
+        let list = list.unwrap_or(!path.is_empty() || (first && input.peek()? == Some(b'[')));
         if list {
-            let mut walk = Walk { input, keys, each, values: vec![], record: 0 };
+            let mut walk = Walk { input, keys, each, values: vec![], record: 0, geometry: "" };
             // Each line may be a document of its own.
             while walk.input.peek()?.is_some() && walk.find(path)?.is_continue() {}
         } else {
@@ -111,12 +115,27 @@ struct Input<'a> {
     pos: usize,
     consumed: u64,
     last: bool,
+    /// The bytes of one GeoJSON document, kept while it is not known to be a collection whose
+    /// features stream past. `None` once it is, or if it grew past a record.
+    capture: Option<Vec<u8>>,
+    capture_from: u64,
 }
 
 impl<'a> Input<'a> {
     fn new(part: &'a Part, cancel: &'a Cancel) -> Result<Self> {
         let (from, buf) = (part.open()?, vec![0; BUFFER]);
-        Ok(Self { part, cancel, from, buf, filled: 0, pos: 0, consumed: 0, last: false })
+        Ok(Self {
+            part,
+            cancel,
+            from,
+            buf,
+            filled: 0,
+            pos: 0,
+            consumed: 0,
+            last: false,
+            capture: None,
+            capture_from: 0,
+        })
     }
 
     fn data(&self) -> &[u8] {
@@ -126,6 +145,16 @@ impl<'a> Input<'a> {
     /// Makes room and reads on. Afterwards `pos` is 0.
     fn more(&mut self) -> Result<()> {
         self.cancel.check()?;
+        if let Some(capture) = &mut self.capture {
+            let start = self.capture_from.saturating_sub(self.consumed) as usize;
+            if start < self.pos {
+                capture.extend_from_slice(&self.buf[start..self.pos]);
+            }
+            if capture.len() > MAX_ROW {
+                // Too large to be one row. A collection may still stream on without it.
+                self.capture = None;
+            }
+        }
         self.buf.copy_within(self.pos..self.filled, 0);
         self.consumed += self.pos as u64;
         self.filled -= self.pos;
@@ -159,6 +188,21 @@ impl<'a> Input<'a> {
                 None => self.more()?,
             }
         }
+    }
+}
+
+impl Input<'_> {
+    fn start_capture(&mut self) {
+        self.capture = Some(vec![]);
+        self.capture_from = self.consumed + self.pos as u64;
+    }
+
+    /// The captured document, from its first byte to `pos`. `None` if it outgrew a record.
+    fn take_capture(&mut self) -> Option<Vec<u8>> {
+        let mut capture = self.capture.take()?;
+        let start = self.capture_from.saturating_sub(self.consumed) as usize;
+        capture.extend_from_slice(&self.buf[start..self.pos]);
+        (capture.len() <= MAX_ROW).then_some(capture)
     }
 }
 
@@ -217,6 +261,8 @@ struct Walk<'a, F> {
     each: F,
     values: Vec<Value>,
     record: u64,
+    /// The column a GeoJSON geometry goes in.
+    geometry: &'a str,
 }
 
 impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
@@ -383,6 +429,364 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
     }
 }
 
+/// GeoJSON records: the features of a FeatureCollection, streamed one at a time, or a single
+/// Feature or geometry as one row. Several such documents may follow each other, as with
+/// `records`. Only one feature at a time has to fit in memory; a collection never does.
+pub fn geojson_records(
+    part: &Part,
+    geometry: &str,
+    keys: &mut Keys,
+    cancel: &Cancel,
+    mut each: impl FnMut(&Record, &Keys) -> Flow,
+) -> Result<bool> {
+    let mut failed = None;
+    let each = |record: &Record, keys: &Keys| {
+        each(record, keys).or_else(|e| {
+            failed = Some(e);
+            Ok(Break(()))
+        })
+    };
+    let run = || {
+        let input = Input::new(part, cancel)?;
+        let mut walk = Walk { input, keys, each, values: vec![], record: 0, geometry };
+        while let Some(first) = walk.input.peek()? {
+            if first != b'{' {
+                let why = "not a GeoJSON object: a file holds a FeatureCollection, a Feature \
+                           or a geometry";
+                return Err(Error::new(ErrorClass::Schema, why));
+            }
+            if walk.document()?.is_break() {
+                break;
+            }
+        }
+        Ok(true)
+    };
+    let whole = run().map_err(|e: Error| e.context(&part.name))?;
+    failed.map_or(Ok(whole), Err)
+}
+
+const MISSING_VALUE: Value = Value { start: 0, end: 0, kind: Kind::Missing };
+const NULL_VALUE: Value = Value { start: 0, end: 0, kind: Kind::Null };
+
+/// One feature object, from its `{` to its `}`. Its properties are the columns, its geometry
+/// goes in the `geometry` column as the JSON object it is, and its `id`, if it has one, in a
+/// column of that name. Foreign members are left out.
+fn feature(
+    p: &mut Parser,
+    keys: &mut Keys,
+    values: &mut Vec<Value>,
+    geometry: &str,
+) -> Result<Option<Wrong>, Broken> {
+    values.clear();
+    values.resize(keys.names().len(), MISSING_VALUE);
+    let mut wrong: Option<Wrong> = None;
+    let complain = |wrong: &mut Option<Wrong>, why: String| {
+        if wrong.is_none() {
+            *wrong = Some(Wrong::Geo(why));
+        }
+    };
+    let mut seen_type = false;
+    let (mut geom, mut id) = (None, None);
+    let (mut seen_geom, mut seen_id, mut seen_props) = (false, false, false);
+    p.pos += 1; // the {
+    p.space();
+    if p.buf.get(p.pos) == Some(&b'}') {
+        p.pos += 1;
+    } else {
+        loop {
+            let key = p.key()?;
+            let raw = &p.buf[key.start as usize..key.end as usize];
+            let mut name = vec![];
+            unescape(raw, &mut name).map_err(Broken::Wrong)?;
+            let name = String::from_utf8_lossy(&name).into_owned();
+            p.space();
+            match name.as_str() {
+                "type" => {
+                    let value = p.value()?;
+                    if std::mem::replace(&mut seen_type, true) {
+                        complain(&mut wrong, "the key \"type\" is there twice".into());
+                    }
+                    let text = match value.kind {
+                        Kind::Text { .. } => {
+                            let raw = &p.buf[value.start as usize..value.end as usize];
+                            let mut out = vec![];
+                            unescape(raw, &mut out).map_err(Broken::Wrong)?;
+                            String::from_utf8_lossy(&out).into_owned()
+                        }
+                        _ => String::new(),
+                    };
+                    if text != "Feature" {
+                        complain(
+                            &mut wrong,
+                            format!("a feature has \"type\": \"Feature\", not {text:?}"),
+                        );
+                    }
+                }
+                "geometry" => {
+                    let value = p.value()?;
+                    if std::mem::replace(&mut seen_geom, true) {
+                        complain(&mut wrong, "the key \"geometry\" is there twice".into());
+                    }
+                    match value.kind {
+                        Kind::Null => geom = Some(value),
+                        Kind::Nested if p.buf[value.start as usize] == b'{' => {
+                            let raw = &p.buf[value.start as usize..value.end as usize];
+                            if let Err(why) = geo::check(raw) {
+                                complain(&mut wrong, why);
+                            }
+                            geom = Some(value);
+                        }
+                        _ => complain(
+                            &mut wrong,
+                            "the geometry of a feature is an object or null".into(),
+                        ),
+                    }
+                }
+                "properties" => {
+                    if std::mem::replace(&mut seen_props, true) {
+                        complain(&mut wrong, "the key \"properties\" is there twice".into());
+                    }
+                    if p.buf.get(p.pos) == Some(&b'{') {
+                        if let Some(issue) = p.record(keys, values)? {
+                            if wrong.is_none() {
+                                wrong = Some(Wrong::Issue(issue));
+                            }
+                        }
+                    } else {
+                        let value = p.value()?;
+                        if value.kind != Kind::Null {
+                            complain(
+                                &mut wrong,
+                                "the properties of a feature are an object or null".into(),
+                            );
+                        }
+                    }
+                }
+                "id" => {
+                    let value = p.value()?;
+                    if std::mem::replace(&mut seen_id, true) {
+                        complain(&mut wrong, "the key \"id\" is there twice".into());
+                    }
+                    match value.kind {
+                        Kind::Text { .. } | Kind::Number => id = Some(value),
+                        _ => complain(&mut wrong, "the id of a feature is text or a number".into()),
+                    }
+                }
+                // A foreign member: checked as JSON, and left out.
+                _ => {
+                    p.value()?;
+                }
+            }
+            p.space();
+            match p.buf.get(p.pos) {
+                Some(b',') => {
+                    p.pos += 1;
+                    p.space();
+                }
+                Some(b'}') => {
+                    p.pos += 1;
+                    break;
+                }
+                None => return Err(Broken::Unfinished),
+                _ => return Err(Broken::Wrong("a comma or a closing } is expected")),
+            }
+        }
+    }
+    if !seen_type {
+        complain(&mut wrong, "a feature has no \"type\": \"Feature\"".into());
+    }
+    // The geometry column is always there, null where a feature has none. The id column only
+    // where some feature has an id.
+    let mut put =
+        |values: &mut Vec<Value>, keys: &mut Keys, name: &str, value: Value, why: String| {
+            if let Some(at) = keys.at(name) {
+                values.resize(keys.names().len(), MISSING_VALUE);
+                if values[at].kind != Kind::Missing {
+                    complain(&mut wrong, why);
+                } else {
+                    values[at] = value;
+                }
+            }
+        };
+    put(
+        values,
+        keys,
+        geometry,
+        geom.unwrap_or(NULL_VALUE),
+        format!(
+            "a property is also called {geometry:?}, so the geometry has nowhere to go; set \
+             geometry to another column name"
+        ),
+    );
+    if let Some(id) = id {
+        put(
+            values,
+            keys,
+            "id",
+            id,
+            "a property is also called \"id\", so the feature id has nowhere to go".into(),
+        );
+    }
+    values.resize(keys.names().len(), MISSING_VALUE);
+    Ok(wrong)
+}
+
+impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
+    /// One GeoJSON document. A collection streams its features; anything else is one row, held
+    /// whole while it is read, as a record is.
+    fn document(&mut self) -> Flow {
+        self.input.start_capture();
+        let (mut ty, mut features, mut twice) = (None::<String>, false, false);
+        let mut more = self.enter(b'}')?;
+        while more {
+            let name = self.key()?;
+            match name.as_str() {
+                "features" if !features => {
+                    features = true;
+                    self.input.capture = None;
+                    if self.features()?.is_break() {
+                        return Ok(Break(()));
+                    }
+                }
+                "features" => {
+                    twice = true;
+                    self.skip(1)?;
+                }
+                "type" => {
+                    let value = self.step(|p| p.value())?;
+                    let text = match value.kind {
+                        Kind::Text { .. } => {
+                            // The value is in the buffer the step just used.
+                            let raw = &self.input.data()[value.start as usize..value.end as usize];
+                            let mut out = vec![];
+                            unescape(raw, &mut out).map_err(|why| self.broken(why))?;
+                            String::from_utf8_lossy(&out).into_owned()
+                        }
+                        _ => String::new(),
+                    };
+                    if ty.replace(text).is_some() {
+                        twice = true;
+                    }
+                }
+                _ => self.skip(1)?,
+            }
+            more = self.another(b'}')?;
+        }
+        let until = self.input.consumed + self.input.pos as u64;
+        if features {
+            if twice || ty.as_deref() != Some("FeatureCollection") {
+                let why = "a document with \"features\" must have \"type\": \
+                           \"FeatureCollection\", once";
+                return Err(Error::new(ErrorClass::Schema, why));
+            }
+            return Ok(Continue(()));
+        }
+        let Some(buf) = self.input.take_capture() else {
+            return Err(bad("a GeoJSON document is larger than 128 MB"));
+        };
+        self.record += 1;
+        let wrong = match ty.as_deref() {
+            Some("Feature") => {
+                let mut p = Parser { buf: &buf, pos: 0 };
+                p.space();
+                match feature(&mut p, self.keys, &mut self.values, self.geometry) {
+                    Ok(wrong) => wrong,
+                    Err(Broken::Wrong(why)) => Some(Wrong::Syntax(why)),
+                    Err(Broken::Unfinished) => Some(Wrong::Syntax("the feature ends early")),
+                }
+            }
+            Some(name) if geo::is_geometry_type(name) => {
+                self.values.clear();
+                self.values.resize(self.keys.names().len(), MISSING_VALUE);
+                let wrong = geo::check(&buf).err().map(Wrong::Geo);
+                if let Some(at) = self.keys.at(self.geometry) {
+                    self.values.resize(self.keys.names().len(), MISSING_VALUE);
+                    self.values[at] = Value { start: 0, end: buf.len() as u32, kind: Kind::Nested };
+                }
+                wrong
+            }
+            Some("FeatureCollection") => {
+                let why = "a FeatureCollection has no \"features\" list";
+                return Err(Error::new(ErrorClass::Schema, why));
+            }
+            _ => {
+                let why = "not a GeoJSON object: its \"type\" is not \"FeatureCollection\", \
+                           \"Feature\" or a geometry type";
+                return Err(Error::new(ErrorClass::Schema, why));
+            }
+        };
+        self.values.resize(self.keys.names().len(), MISSING_VALUE);
+        let record = Record {
+            buf: &buf,
+            text: valid_text(&buf),
+            values: &self.values,
+            wrong,
+            place: Place::Record(self.record),
+            until,
+            raw: &buf,
+        };
+        (self.each)(&record, self.keys)
+    }
+
+    /// The list of features of a collection, one row each.
+    fn features(&mut self) -> Flow {
+        if self.next()? != b'[' {
+            let why = "the \"features\" of a FeatureCollection are not a list";
+            return Err(Error::new(ErrorClass::Schema, why));
+        }
+        let mut more = self.enter(b']')?;
+        while more {
+            loop {
+                let data = &self.input.buf[..self.input.filled];
+                let text = valid_text(data);
+                let mut p = Parser { buf: data, pos: self.input.pos };
+                p.space();
+                let start = p.pos;
+                let found = if data.get(start) == Some(&b'{') {
+                    feature(&mut p, self.keys, &mut self.values, self.geometry)
+                } else {
+                    match p.value() {
+                        Ok(_) => {
+                            self.values.clear();
+                            self.values.resize(self.keys.names().len(), MISSING_VALUE);
+                            Ok(Some(Wrong::Geo("a feature is not an object".into())))
+                        }
+                        Err(broken) => Err(broken),
+                    }
+                };
+                match found {
+                    Ok(wrong) => {
+                        self.input.pos = p.pos;
+                        self.record += 1;
+                        self.values.resize(self.keys.names().len(), MISSING_VALUE);
+                        let record = Record {
+                            buf: data,
+                            text,
+                            values: &self.values,
+                            wrong,
+                            place: Place::Record(self.record),
+                            until: self.input.consumed + p.pos as u64,
+                            raw: &data[start..p.pos],
+                        };
+                        if (self.each)(&record, self.keys)?.is_break() {
+                            return Ok(Break(()));
+                        }
+                    }
+                    Err(Broken::Unfinished) if self.input.last => return Err(self.cut_short()),
+                    Err(Broken::Unfinished) => {
+                        self.input.more()?;
+                        continue;
+                    }
+                    Err(Broken::Wrong(why)) => return Err(self.broken(why)),
+                }
+                break;
+            }
+            more = self.another(b']')?;
+        }
+        Ok(Continue(()))
+    }
+}
+
 /// Where the first line after `at` starts, or `end`. A line break inside a value is always
 /// written as an escape, so there is no doubt.
 pub fn next_line(part: &Part, at: u64, cancel: &Cancel) -> Result<u64> {
@@ -434,7 +838,7 @@ mod tests {
         let path: Vec<String> = path.iter().map(|p| p.to_string()).collect();
         let mut keys = Keys::growing();
         let mut out = vec![];
-        records(part, &path, &mut keys, &Cancel::default(), |r, keys| {
+        records(part, &path, None, &mut keys, &Cancel::default(), |r, keys| {
             let place = match r.place {
                 Place::Line(line) => part.line(line)?,
                 Place::Record(n) => n,
@@ -477,7 +881,13 @@ mod tests {
             let whole = part(text.as_bytes(), 0..size);
             let expected = read(&whole, &[]).unwrap();
             let cancel = Cancel::default();
-            let json = Json { config: Config { records: vec![] } };
+            let json = Json {
+                config: Config {
+                    records: vec![],
+                    format: Default::default(),
+                    geometry: "geometry".into(),
+                },
+            };
             let cuts = json.cuts(&whole, 1 + random.below(9) as u64, &cancel).unwrap();
             assert_eq!((cuts[0].start, cuts[cuts.len() - 1].end), (0, size));
             assert!(cuts.windows(2).all(|w| w[0].end == w[1].start && w[0].start < w[0].end));

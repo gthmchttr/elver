@@ -1,7 +1,7 @@
 # elver-connector-json
 
-Reads and writes JSON files: an object on each line (NDJSON, JSON Lines) or an array of objects;
-plain, gzip or zstd.
+Reads and writes JSON files: an object on each line (NDJSON, JSON Lines), an array of objects, or
+GeoJSON features; plain, gzip or zstd.
 
 ```yaml
 from: { json: { path: orders.ndjson } }
@@ -21,7 +21,7 @@ streams: [orders]
 
 Set `stream: orders` to load everything `path` finds as one stream of that name.
 
-Folders are searched for `.ndjson`, `.jsonl` and `.json`, also followed by `.gz` or `.zst`. Names
+Folders are searched for `.ndjson`, `.jsonl`, `.json` and `.geojson`, also followed by `.gz` or `.zst`. Names
 starting with a dot are ignored. Two files that would give the same stream name are an error. In the
 pipeline file, a stream name containing a dot needs double quotes: `'"report.2024"'`.
 
@@ -36,7 +36,9 @@ With `read: { cursor: day }` and folders like `day=2026-01-31`, `day` is the cur
 | `path` | required | a file, a folder or a pattern |
 | `stream` | | load everything as one stream with this name |
 | `partitions` | `true` | folders like `country=IN` are a column `country`, see above |
+| `format` | `auto` | `json` records (`lines` or `array` to insist), or `geojson` features; `auto` reads `.geojson` files as GeoJSON |
 | `records` | | the keys that lead to the list of records, like `data.items` |
+| `geometry` | `geometry` | for GeoJSON, the column the geometry goes in |
 | `types` | | column types, see below |
 | `sample_rows` | `10000` | rows of each stream looked at for that; `0` for all |
 | `key` | | the columns that identify a row, needed to merge into a destination |
@@ -96,6 +98,33 @@ and anything is text in a `text` column. A `double` that you set is rounded to t
 A line that is not valid JSON is a rejected row. In a list, it fails the load, as nothing after it can
 be understood. So does a list that is cut short.
 
+### GeoJSON
+
+A `.geojson` file, or `format: geojson` on any file, is read as GeoJSON (RFC 7946). Each feature
+is a row: its `properties` are the columns, as above, its `geometry` goes in a `json` column called
+`geometry` (the `geometry` setting names another), and its `id`, where features have one, in a
+column called `id`. A property called `geometry` or `id` would collide with those, so such a row
+is rejected; rename the geometry column, or the property.
+
+```yaml
+from: { json: { path: places.geojson } }
+# rows: name, geometry
+#       "a",  {"type":"Point","coordinates":[1.5,-2]}
+```
+
+The geometry is the JSON object as written, not WKB: coordinates keep every digit, and foreign
+members of the geometry survive. Its shape is checked — the type, how `coordinates` nest, that a
+position is at least two numbers — but ring closure, winding order and longitude/latitude ranges
+are not, as much real data breaks them. A feature whose geometry is not a geometry, whose
+properties are not an object or null, or whose id is not text or a number is a rejected row, saved
+whole with `errors: true`. Missing `geometry` or `properties` members are null and no properties;
+foreign members of a feature are left out.
+
+A file may also hold one `Feature`, or one bare geometry (one row, only the geometry column), and
+several such documents may follow each other. A FeatureCollection is read feature by feature, so
+it need not fit in memory; one feature must, as a record must. `records` cannot be set with
+GeoJSON, and `format: json` reads a `.geojson` file as plain records.
+
 ### Speed
 
 A large plain file with a record on each line is read in several parts at a time. A list or a
@@ -130,7 +159,8 @@ to: { json: { path: out } }
 | `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}` |
 | `partition_by` | | columns that get folders, see below |
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
-| `format` | `lines` | `lines`: an object on each line; `array`: one array of objects |
+| `format` | `lines` | `lines`: an object on each line; `array`: one array of objects; `geojson`: a FeatureCollection |
+| `geometry` | `geometry` | for GeoJSON, the column the geometry comes from |
 | `compression` | from the file name | `none`, `gzip` or `zstd` |
 
 How values are written:
@@ -147,6 +177,13 @@ How values are written:
 | `json` | the value itself, with line breaks between its parts turned into spaces |
 
 The files can be read back to exactly the same values with the same `types`.
+
+With `format: geojson`, each row is a feature of a FeatureCollection, in `.geojson` files. The
+`geometry` column (the `geometry` setting names another) holds the geometry object as `json` or
+text and is checked before it is written; null, or no such column, is a feature without a
+geometry. A column called `id` becomes the feature id and must be text or a number; every other
+column is a property. Reading such a file back gives the same rows, with a `json` geometry of
+`null` read as no geometry.
 
 - `write: append` adds a file, and needs a folder. With the settings below, it can be several.
 - `write: replace` replaces the file, or everything in the stream's folder. It refuses if someone

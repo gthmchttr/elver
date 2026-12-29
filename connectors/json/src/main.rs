@@ -2,6 +2,7 @@
 
 mod config;
 mod format;
+mod geo;
 mod input;
 mod parse;
 mod source;
@@ -45,6 +46,7 @@ impl Connector for Json {
 }
 
 fn writing(c: &Value) -> Result<Writing<Text<format::Format>>> {
-    let format = Text(format::Format { shape: config::shape(c)? });
+    let (shape, geometry) = config::shape(c)?;
+    let format = Text(format::Format { shape, geometry });
     Ok(Writing { place: Place::new(c, &config::ENDINGS)?, format })
 }

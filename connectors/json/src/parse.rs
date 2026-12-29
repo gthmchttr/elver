@@ -87,6 +87,15 @@ impl Keys {
         &self.names
     }
 
+    /// The column of a key, if it is known. New keys become columns only while growing.
+    pub fn at(&mut self, name: &str) -> Option<usize> {
+        if self.grow {
+            Some(self.add(name))
+        } else {
+            self.at.get(name.as_bytes()).copied()
+        }
+    }
+
     /// Is this the key that was the `n`th in the last object? Returns its column, and the length
     /// up to and including the colon.
     #[inline]
