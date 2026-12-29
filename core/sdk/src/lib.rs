@@ -16,6 +16,7 @@ pub mod server;
 #[cfg(any(feature = "spool", test))]
 pub mod spool;
 pub mod sql;
+mod stdio;
 pub mod traits;
 
 pub use arrow;

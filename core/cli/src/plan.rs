@@ -10,6 +10,7 @@ use crate::{
 };
 use elver_config::{Limit, Pipeline, Read};
 use elver_protocol::{Error, ErrorClass, Request, Response, Role, SchemaChange};
+use elver_runner::stdio::{self, Input};
 use elver_runner::{refusals, Cancel, Choice, Event, Failure, Plan, Runner, StreamPlan, ALL};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -27,11 +28,18 @@ pub fn check(
 ) -> Result<Outcome, Vec<Failure>> {
     let ends = [(Role::Source, &pipeline.source), (Role::Sink, &pipeline.sink)];
     connectors.require(&ends.map(|(_, end)| end.connector.as_str()))?;
+    let refused = stdio::refusals(pipeline, &pipeline.streams);
+    if !refused.is_empty() {
+        return Err(refused);
+    }
+    // Looking at what comes in would take it from the run that follows.
+    let discovers =
+        (pipeline.filters() || pipeline.resumes()) && !stdio::used(pipeline, Role::Source);
     let connect = |i: usize| {
         let role = ends[i].0;
-        let connector = Connector::configured(connectors, pipeline, role, cancel)?;
+        let connector = Connector::configured(connectors, pipeline, role, Input::Leave, cancel)?;
         connector.call(Request::Check)?;
-        if role == Role::Source && (pipeline.filters() || pipeline.resumes()) {
+        if role == Role::Source && discovers {
             check_streams(pipeline, &connector)?;
         }
         Ok::<_, Error>(connector)
@@ -161,6 +169,9 @@ fn check_streams(pipeline: &Pipeline, source: &Connector) -> elver_protocol::Res
 }
 
 pub fn connecting(pipeline: &Pipeline) -> String {
+    if stdio::used(pipeline, Role::Source) {
+        return format!("reading standard input, connecting to {}", pipeline.sink.connector);
+    }
     match (&pipeline.source.connector, &pipeline.sink.connector) {
         (a, b) if a == b => format!("connecting to {a}, both source and destination"),
         (a, b) => format!("connecting to {a} and {b}"),

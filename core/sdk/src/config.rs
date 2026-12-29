@@ -4,6 +4,7 @@ use crate::protocol::settings::{self, Setting};
 use crate::protocol::{Error, Result, Storage, StreamId, StreamSettings};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ pub struct Config {
     /// Also by whoever has changed a copy.
     asked: Arc<AtomicBool>,
     storage: Arc<Storage>,
+    stdio: Option<Arc<File>>,
 }
 
 /// A stream with settings of its own.
@@ -71,13 +73,19 @@ impl Config {
         }
         // Without any that a stream may set, there is nothing to ask for.
         let asked = Arc::new(accepted.iter().all(|s| s.shared).into());
-        Ok(Self { streams: ByStream::new(all, own), given, asked, storage: Arc::default() })
+        Ok(Self {
+            streams: ByStream::new(all, own),
+            given,
+            asked,
+            storage: Arc::default(),
+            stdio: None,
+        })
     }
 
     /// Without any for single streams.
     pub fn from_value(config: Value) -> Self {
         let streams = ByStream::new(Ok(config), vec![]);
-        Self { streams, given: vec![], asked: Arc::default(), storage: Arc::default() }
+        Self { streams, given: vec![], asked: Arc::default(), storage: Arc::default(), stdio: None }
     }
 
     pub fn with_storage(mut self, storage: Storage) -> Self {
@@ -89,6 +97,19 @@ impl Config {
     /// this.
     pub fn storage(&self) -> &Arc<Storage> {
         &self.storage
+    }
+
+    pub(crate) fn with_stdio(mut self, stdio: Option<Arc<File>>) -> Self {
+        self.stdio = stdio;
+        self
+    }
+
+    /// What [`STDIO`](crate::protocol::STDIO) as a path means: standard input for a source, and
+    /// standard output for a sink. Those of the connector itself are for the protocol. `None`
+    /// unless the connector's capabilities say that it uses this and a stream does. An Elver from
+    /// before this existed never hands it over.
+    pub fn stdio(&self) -> Option<&Arc<File>> {
+        self.stdio.as_ref()
     }
 
     /// For settings that are [`shared`](Setting::shared).
@@ -119,8 +140,13 @@ impl Config {
     /// Changes the settings.
     pub fn map(&self, change: impl Fn(&Value) -> Result<Value>) -> Result<Self> {
         let streams = self.streams.map(|_, config| change(config))?;
-        let storage = self.storage.clone();
-        Ok(Self { streams, given: self.given.clone(), asked: self.asked.clone(), storage })
+        Ok(Self {
+            streams,
+            given: self.given.clone(),
+            asked: self.asked.clone(),
+            storage: self.storage.clone(),
+            stdio: self.stdio.clone(),
+        })
     }
 
     /// Whether settings of single streams went unnoticed.

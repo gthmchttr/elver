@@ -1,5 +1,6 @@
 //! Connector processes, and waiting for them without ever getting stuck.
 
+use crate::stdio::Input;
 use crate::Runner;
 use elver_config::{Names, Pipeline};
 use elver_protocol::client::{Client, InFlight};
@@ -199,6 +200,7 @@ impl Connector {
         patience: &Patience,
     ) -> Result<Self> {
         let connector = Self::of(runner, role, pipeline, patience)?;
+        runner.stdio.hand_over(&connector, role, pipeline, Input::Take, patience)?;
         connector.configure(role, pipeline, names, patience)?;
         Ok(connector)
     }

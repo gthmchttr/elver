@@ -697,6 +697,7 @@ dependencies = [
  "arrow",
  "elver-protocol",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

@@ -41,6 +41,13 @@ pub enum Request {
     Storage {
         storage: Storage,
     },
+    /// Standard input of whoever started the runner for a source, standard output for a sink. A
+    /// connector's own are for this protocol. Connect to the socket at `path` and take the one open
+    /// file that is sent with a single byte. Comes before `Configure`, and only to a connector that
+    /// [uses it](Capabilities::stdio), if the pipeline names it.
+    Stdio {
+        path: PathBuf,
+    },
     Configure {
         role: Role,
         config: Value,
@@ -248,6 +255,9 @@ pub struct Limit {
     pub reason: String,
 }
 
+/// The path that means standard input or output. A file of this name is `./-`.
+pub const STDIO: &str = "-";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Capabilities {
     pub source_settings: Vec<Setting>,
@@ -267,6 +277,9 @@ pub struct Capabilities {
     /// Paths may lead to object stores, which `storage` in a pipeline file describes.
     #[serde(default)]
     pub storage: bool,
+    /// [`STDIO`] as the setting `path` means standard input, or standard output for a sink.
+    #[serde(default)]
+    pub stdio: bool,
     pub limits: Vec<Limit>,
 }
 

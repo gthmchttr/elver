@@ -4,6 +4,7 @@
 use elver_protocol::CursorValue;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -116,15 +117,24 @@ fn visible(text: &str) -> usize {
 pub struct Ui {
     /// The line at the bottom, and whether it is on the screen.
     live: Mutex<Option<String>>,
+    /// Stdout belongs to the rows of a load, so results go to stderr as well.
+    taken: AtomicBool,
 }
 
 impl Ui {
     pub fn new() -> Self {
-        Self { live: Mutex::new(None) }
+        Self { live: Mutex::new(None), taken: AtomicBool::new(false) }
     }
     /// Asked for every time, as a terminal can be resized.
     pub fn out(&self) -> Style {
+        if self.taken.load(Relaxed) {
+            return self.err();
+        }
         Style::of(&std::io::stdout())
+    }
+    /// From now on nothing but the rows of a load may go to stdout.
+    pub fn leave_stdout(&self) {
+        self.taken.store(true, Relaxed);
     }
     pub fn err(&self) -> Style {
         Style::of(&std::io::stderr())
@@ -155,7 +165,7 @@ impl Ui {
         *live = line;
     }
 
-    /// Writes a result to stdout. A reader that has seen enough is no error. `false` if the result
+    /// Writes a result to stdout, unless that is [taken](Self::leave_stdout). A reader that has seen enough is no error. `false` if the result
     /// was lost in another way.
     pub fn print(&self, text: &str) -> bool {
         self.write(text.as_bytes())
@@ -163,7 +173,10 @@ impl Ui {
 
     /// The same for something that need not be text.
     pub fn write(&self, bytes: &[u8]) -> bool {
-        let mut out = std::io::stdout().lock();
+        let mut out: Box<dyn Write> = match self.taken.load(Relaxed) {
+            true => Box::new(std::io::stderr().lock()),
+            false => Box::new(std::io::stdout().lock()),
+        };
         match out.write_all(bytes).and_then(|()| out.flush()) {
             Err(e) if e.kind() != ErrorKind::BrokenPipe => {
                 self.say(&format!("cannot write the result: {e}"));

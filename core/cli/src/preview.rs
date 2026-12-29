@@ -11,6 +11,7 @@ use arrow::util::display::{ArrayFormatter, FormatOptions};
 use elver_config::{Limit, Pipeline};
 use elver_protocol::client::InFlight;
 use elver_protocol::*;
+use elver_runner::stdio::Input;
 use elver_runner::{Cancel, Failure, LaneDir, ALL};
 use std::fmt::Write;
 use std::io::{BufReader, ErrorKind};
@@ -54,7 +55,8 @@ pub fn preview(
         vec![failure(connectors.scrub.apply(&e.message), e.class, next)]
     };
     let waiting = ui.waiting(format!("reading from {}", end.connector));
-    let source = Connector::configured(connectors, pipeline, Role::Source, cancel).map_err(fail)?;
+    let source = Connector::configured(connectors, pipeline, Role::Source, Input::Take, cancel)
+        .map_err(fail)?;
     let found = match source.call(Request::Discover).map_err(fail)? {
         Response::Streams { streams } => streams,
         other => return source.unexpected(&other).map_err(fail),

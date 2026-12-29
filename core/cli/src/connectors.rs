@@ -4,6 +4,7 @@ use crate::ui::{clean, Ui};
 use elver_config::{Names, Pipeline};
 use elver_protocol::storage::Address;
 use elver_protocol::*;
+use elver_runner::stdio::{Input, Stdio};
 use elver_runner::{Cancel, Changed, Failure, Patience};
 use std::io::{BufRead, BufReader};
 use std::ops::Deref;
@@ -291,10 +292,13 @@ impl Connector {
         connectors: &Connectors,
         pipeline: &Pipeline,
         role: Role,
+        input: Input,
         cancel: &Cancel,
     ) -> Result<Self> {
         let side = if role == Role::Source { "source" } else { "destination" };
         let connector = Self::start(connectors, side, &pipeline.end(role).connector, cancel)?;
+        let (inner, patience) = (&connector.inner, &connector.patience);
+        Stdio::default().hand_over(inner, role, pipeline, input, patience)?;
         if let Some(storage) = pipeline.storage_for(connector.capabilities()) {
             connector.call(storage)?;
         }

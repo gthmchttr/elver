@@ -11,6 +11,7 @@ mod load;
 mod memory;
 mod plan;
 mod process;
+pub mod stdio;
 mod store;
 
 pub use failure::{Changed, Failure};
@@ -27,6 +28,7 @@ use process::Pair;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use stdio::{Input, Stdio};
 
 /// Finds the program for a connector's short name.
 pub type Find = Box<dyn Fn(&str) -> Result<Command> + Send + Sync>;
@@ -36,6 +38,7 @@ pub struct Runner {
     /// Path of the local database. Created if missing.
     pub state: PathBuf,
     pub tuning: Tuning,
+    stdio: Stdio,
 }
 
 /// Not in the pipeline file, because the defaults should suit everyone.
@@ -154,7 +157,12 @@ impl Runner {
             }
             Ok(Command::new(format!("elver-connector-{name}")))
         };
-        Self { find: Box::new(find), state: state.into(), tuning: Tuning::default() }
+        Self {
+            find: Box::new(find),
+            state: state.into(),
+            tuning: Tuning::default(),
+            stdio: Stdio::default(),
+        }
     }
 
     /// Decides everything a run would do, without moving data. Returns all problems at once.
@@ -165,7 +173,7 @@ impl Runner {
         events: &mut dyn FnMut(Event),
     ) -> Result<Plan, Vec<Failure>> {
         let store = Store::open(&self.state).map_err(whole)?;
-        let (plan, pair) = self.prepare(pipeline, &store, cancel, events)?;
+        let (plan, pair) = self.prepare(pipeline, &store, cancel, events, Input::Look)?;
         pair.close();
         Ok(plan)
     }
@@ -189,9 +197,9 @@ impl Runner {
         if let Err(e) = store.prune(&pipeline.name) {
             events(Event::Warning { stream: pipeline.name.clone(), message: e.message });
         }
-        let ready = LaneDir::new()
-            .map_err(whole)
-            .and_then(|lanes| Ok((lanes, self.prepare(pipeline, &store, cancel, events)?)));
+        let ready = LaneDir::new().map_err(whole).and_then(|lanes| {
+            Ok((lanes, self.prepare(pipeline, &store, cancel, events, Input::Take)?))
+        });
         let (lanes, (plan, pair)) = match ready {
             Ok(ready) => ready,
             Err(problems) => {
@@ -247,10 +255,11 @@ impl Runner {
         store: &Store,
         cancel: &Cancel,
         events: &mut dyn FnMut(Event),
+        input: Input,
     ) -> Result<(Plan, Pair), Vec<Failure>> {
         let mut tries = 0;
         loop {
-            let problems = match self.try_prepare(pipeline, store, cancel) {
+            let problems = match self.try_prepare(pipeline, store, cancel, input) {
                 Ok(ready) => return Ok(ready),
                 Err(problems) => problems,
             };
@@ -274,9 +283,11 @@ impl Runner {
         pipeline: &Pipeline,
         store: &Store,
         cancel: &Cancel,
+        input: Input,
     ) -> Result<(Plan, Pair), Vec<Failure>> {
         let patience = Patience::UntilCancelled(cancel.clone());
         let ready = |connector: Connector, role, names: &Names| {
+            self.stdio.hand_over(&connector, role, pipeline, input, &patience)?;
             connector.configure(role, pipeline, names, &patience)?;
             connector.call(Request::Check, &patience)?;
             Ok(connector)

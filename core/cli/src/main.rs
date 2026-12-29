@@ -15,8 +15,8 @@ use clap::builder::styling::{AnsiColor, Styles};
 use clap::{Args, Parser, Subcommand};
 use connectors::{failure, Connectors, Scrub};
 use elver_config::Pipeline;
-use elver_protocol::{ColumnType, ErrorClass, StreamId};
-use elver_runner::{Cancel, Changed, Failure, Runner};
+use elver_protocol::{ColumnType, ErrorClass, Role, StreamId};
+use elver_runner::{stdio, Cancel, Changed, Failure, Runner};
 use serde_json::{json, Value};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use std::path::{Path, PathBuf};
@@ -187,9 +187,12 @@ files come as JSON, one object on each line. They are saved with `errors: true`.
 \x1b[1;32mExamples:\x1b[0m
   elver run orders.yaml
   elver run orders.yaml --json > result.json
+  cat orders.csv | elver run load.yaml           from: { csv: { path: \"-\" } }
+  elver run export.yaml | gzip > orders.csv.gz   to: { csv: { path: \"-\" } }
 
 Ctrl-C stops in good order; pressing it again quits at once. Either way the next
-run carries on correctly. Progress goes to stderr, the result to stdout.")]
+run carries on correctly. Progress goes to stderr, the result to stdout.
+If the rows go to stdout, the result goes to stderr too.")]
     Run {
         /// The pipeline file
         file: PathBuf,
@@ -357,6 +360,9 @@ fn execute(
         }
         Command::Run { file, state, json } => {
             let pipeline = load(&file)?;
+            if stdio::used(&pipeline, Role::Sink) {
+                ui.leave_stdout();
+            }
             let runner = runner(connectors, &pipeline, state_path(state.state, Some(&file))?)?;
             Ok(run::run(ui, connectors, &runner, &pipeline, json.json, cancel)?)
         }

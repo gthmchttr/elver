@@ -5,6 +5,7 @@ use crate::{convert, lane, Cancel, Connector, LaneWriter, Sink, Snapshot, Source
 use arrow::datatypes::SchemaRef;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixListener;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -198,6 +199,7 @@ struct Session<'a> {
     capabilities: Capabilities,
     cancel: Cancel,
     storage: Storage,
+    stdio: Option<Arc<File>>,
     source: Option<Box<dyn Source>>,
     sink: Option<Box<dyn Sink>>,
     reading: Option<Reading>,
@@ -216,6 +218,7 @@ impl<'a> Session<'a> {
             capabilities: connector.capabilities(),
             cancel,
             storage: Storage::default(),
+            stdio: None,
             source: None,
             sink: None,
             reading: None,
@@ -257,6 +260,10 @@ impl<'a> Session<'a> {
                 self.storage = storage;
                 Response::Ok
             }
+            Request::Stdio { path } => {
+                self.stdio = Some(crate::stdio::receive(&path)?);
+                Response::Ok
+            }
             Request::Configure { role, config, streams } => {
                 let caps = &self.capabilities;
                 let (feature, accepted) = match role {
@@ -267,7 +274,8 @@ impl<'a> Session<'a> {
                 remember_secrets(accepted, &config);
                 streams.iter().for_each(|s| remember_secrets(accepted, &s.settings));
                 let config = Config::new(accepted, config, streams)?;
-                let config = config.with_storage(self.storage.clone());
+                let config =
+                    config.with_storage(self.storage.clone()).with_stdio(self.stdio.clone());
                 let config = match role {
                     Role::Saved => {
                         self.capabilities.require(Feature::Source)?;

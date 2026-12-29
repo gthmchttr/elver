@@ -2,7 +2,7 @@
 //! what both connectors can do and what the source holds.
 
 use crate::failure::Failure;
-use crate::Tuning;
+use crate::{stdio, Tuning};
 use elver_config::{Limit, Names, Pipeline, Profile, Read, Stream};
 use elver_protocol::settings::distance;
 use elver_protocol::storage::{Address, Cloud};
@@ -148,6 +148,8 @@ pub(crate) fn plan(
             problems.push(Failure::early(Some(&label(&s.target)), e).next(next));
         }
     }
+
+    problems.extend(stdio::refusals(pipeline, streams.iter().map(|(s, _)| s)));
 
     for (s, _) in &streams {
         let Some(errors) = s.errors_target() else { continue };
