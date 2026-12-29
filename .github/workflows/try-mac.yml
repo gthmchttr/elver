@@ -1,0 +1,27 @@
+name: Try on Macs
+on: { push: { branches: [wip/try-mac] } }
+permissions: { contents: read, actions: read }
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [elver, csv, duckdb, json, mysql, parquet, postgres, sqlite]
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      NAMES: '["elver","csv","duckdb","json","mysql","parquet","postgres","sqlite"]'
+      NAME: ${{ matrix.name }}
+      ELVER_LIST: list.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: How long the name of the machine takes
+        run: time python3 -c 'import socket; print(len(socket.getfqdn("127.0.0.1")))'
+      - run: python3 tools/connector_list.py update "$ELVER_LIST" "$GITHUB_REPOSITORY"
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: dist--*, path: made, run-id: 52426348726, github-token: "${{ github.token }}" }
+      - run: tools/gather.sh made dist "$NAMES" all
+      - run: tools/smoke-install.sh "$NAME" dist bin
