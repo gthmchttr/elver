@@ -3,7 +3,7 @@
 //! calamine, which knows how formulas that several cells share are written out.
 
 use crate::cell::{self, Shown};
-use crate::package::{attribute, Package};
+use crate::package::{ahead, attribute, Package};
 use crate::sheet::{bad_data, choose, password, Area, Listed, Stored, Walk, COMPOUND, NO_RESULT};
 use crate::xml::{self, Event, Tag, Xml};
 use calamine::{Reader as _, Xlsx};
@@ -330,7 +330,21 @@ pub fn walk(bytes: &[u8], walk: &mut Walk) -> Result<Option<Area>> {
     let area = book.table.as_deref().and_then(|t| area(t, name));
 
     let Some(part) = package.stream(path)? else { return Err(damaged("a sheet is missing")) };
-    let mut xml = Xml::new(part);
+    let shared = Shared { styles, strings, formulas, is_1904: book.is_1904 };
+    ahead(part, |part| cells(Xml::new(part), &shared, walk))?;
+    Ok(area)
+}
+
+/// What the cells of a sheet refer to.
+struct Shared {
+    styles: Vec<Shown>,
+    strings: Strings,
+    formulas: HashMap<(u32, u32), String>,
+    is_1904: bool,
+}
+
+/// The rows of a sheet.
+fn cells(mut xml: Xml<impl Read>, shared: &Shared, walk: &mut Walk) -> Result<()> {
     let mut parts = Parts::default();
     let (mut inside, mut next_row, mut next_column) = (false, 0u32, 0u32);
     loop {
@@ -356,11 +370,11 @@ pub fn walk(bytes: &[u8], walk: &mut Walk) -> Result<Option<Area>> {
                 }
                 next_column = at + 1;
                 read_cell(&mut xml, &mut parts)?;
-                let shown = styles.get::<usize>(style).copied().unwrap_or(Shown::Number);
-                let formula = formulas.get(&(next_row, at)).filter(|_| kind != Kind::Error);
+                let shown = shared.styles.get::<usize>(style).copied().unwrap_or(Shown::Number);
+                let formula = shared.formulas.get(&(next_row, at)).filter(|_| kind != Kind::Error);
                 let cell = match formula {
                     Some(formula) => walk.row.formula(formula)?,
-                    None => value(&parts, kind, shown, book.is_1904, &strings, walk)?,
+                    None => value(&parts, kind, shown, shared, walk)?,
                 };
                 walk.row.push(at, cell)?;
             }
@@ -369,7 +383,7 @@ pub fn walk(bytes: &[u8], walk: &mut Walk) -> Result<Option<Area>> {
                 walk.row.clear();
                 next_row += 1;
             }
-            Event::End(name) if inside && xml::local(name) == "sheetData" => return Ok(area),
+            Event::End(name) if inside && xml::local(name) == "sheetData" => return Ok(()),
             Event::Eof if inside => return Err(damaged("the sheet ends in the middle")),
             Event::Eof => return Err(damaged("the sheet has no cells part")),
             _ => {}
@@ -465,8 +479,7 @@ fn value(
     parts: &Parts,
     kind: Kind,
     shown: Shown,
-    is_1904: bool,
-    strings: &Strings,
+    shared: &Shared,
     walk: &mut Walk,
 ) -> Result<Stored> {
     let text = |walk: &mut Walk, text: &str| {
@@ -483,11 +496,14 @@ fn value(
         let calculated = parts.formula && !walk.formulas();
         return Ok(if calculated { Stored::Bad(NO_RESULT) } else { Stored::Empty });
     }
+    if !walk.values {
+        return Ok(Stored::Blank);
+    }
     let value = parts.value.as_str();
     Ok(match kind {
-        Kind::Number => cell::number(value, shown, is_1904),
+        Kind::Number => cell::number(value, shown, shared.is_1904),
         Kind::Shared => {
-            let index = value.trim().parse().ok().and_then(|i| strings.get(i));
+            let index = value.trim().parse().ok().and_then(|i| shared.strings.get(i));
             text(walk, index.ok_or_else(|| damaged("a text is missing"))?)?
         }
         Kind::Text => {

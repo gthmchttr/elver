@@ -5,6 +5,7 @@ use crate::sheet::bad_data;
 use crate::xml::{Event, Tag, Xml};
 use elver_sdk::Result;
 use std::io::{Cursor, Read};
+use std::sync::mpsc::{sync_channel, Receiver};
 use zip::read::ZipFile;
 use zip::ZipArchive;
 
@@ -127,4 +128,44 @@ pub fn attribute(tag: &Tag<'_>, name: &str) -> Result<String> {
     value.map(|v| v.into_owned()).ok_or_else(|| {
         bad_data(format!("the workbook is damaged: <{}> has no {name}", tag.local()))
     })
+}
+
+/// Calls `then` with what `from` gives, read on a thread of its own: unpacking a sheet takes
+/// about as long as a fifth of reading it, which need not wait.
+pub fn ahead<T>(mut from: impl Read + Send, then: impl FnOnce(Ahead) -> T) -> T {
+    let (send, blocks) = sync_channel(4);
+    std::thread::scope(|threads| {
+        threads.spawn(move || loop {
+            let mut block = vec![0; 128 << 10];
+            let read = from.read(&mut block);
+            let last = !matches!(read, Ok(n) if n > 0);
+            // Nothing is received once the reader has what it wants.
+            if send.send(read.map(|n| (block, n))).is_err() || last {
+                return;
+            }
+        });
+        then(Ahead { blocks, block: vec![], filled: 0, at: 0 })
+    })
+}
+
+pub struct Ahead {
+    blocks: Receiver<std::io::Result<(Vec<u8>, usize)>>,
+    block: Vec<u8>,
+    filled: usize,
+    at: usize,
+}
+
+impl Read for Ahead {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.at == self.filled {
+            // The thread is gone after the last block.
+            let Ok(next) = self.blocks.recv() else { return Ok(0) };
+            (self.block, self.filled) = next?;
+            self.at = 0;
+        }
+        let n = out.len().min(self.filled - self.at);
+        out[..n].copy_from_slice(&self.block[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
 }

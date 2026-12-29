@@ -8,7 +8,7 @@
 
 use crate::cell::{self, Shown};
 use crate::config::{MAX_COLUMNS, MAX_ROWS};
-use crate::package::{attribute, Package};
+use crate::package::{ahead, attribute, Ahead, Package};
 use crate::sheet::{bad_data, choose, password, Area, Listed, Stored, Walk, NO_RESULT};
 use crate::sink::Value;
 use crate::xlsx::{column, TABLE};
@@ -51,28 +51,31 @@ impl Hidden {
     }
 }
 
-fn content<'b, 'a>(package: &'b mut Package<'a>) -> Result<Xml<impl Read + use<'a, 'b>>> {
+/// Calls `then` with the sheets of the workbook.
+fn content<T>(package: &mut Package, then: impl FnOnce(Xml<Ahead>) -> Result<T>) -> Result<T> {
     let part = package.stream("content.xml")?;
-    part.map(Xml::new).ok_or_else(|| {
+    let part = part.ok_or_else(|| {
         bad_data("not a readable OpenDocument workbook: it has no content.xml".into())
-    })
+    })?;
+    ahead(part, |part| then(Xml::new(part)))
 }
 
 /// All sheets, without reading them.
 fn sheets(package: &mut Package) -> Result<Vec<Listed>> {
-    let mut xml = content(package)?;
-    let (mut hidden, mut out) = (Hidden::default(), vec![]);
-    loop {
-        match xml.next()? {
-            Event::Start(tag) if tag.name == "table:table" => {
-                out.push(hidden.sheet(&tag)?);
-                xml.skip()?;
+    content(package, |mut xml| {
+        let (mut hidden, mut out) = (Hidden::default(), vec![]);
+        loop {
+            match xml.next()? {
+                Event::Start(tag) if tag.name == "table:table" => {
+                    out.push(hidden.sheet(&tag)?);
+                    xml.skip()?;
+                }
+                Event::Start(tag) => hidden.see(&tag)?,
+                Event::Eof => return Ok(out),
+                _ => {}
             }
-            Event::Start(tag) => hidden.see(&tag)?,
-            Event::Eof => return Ok(out),
-            _ => {}
         }
-    }
+    })
 }
 
 pub fn walk(bytes: &[u8], walk: &mut Walk) -> Result<Option<Area>> {
@@ -113,34 +116,36 @@ fn sheet(
     wanted: Option<&str>,
     walk: &mut Walk,
 ) -> Result<Option<Option<Area>>> {
-    let mut xml = content(package)?;
-    let mut hidden = Hidden::default();
-    let mut found = None;
-    let mut area = None;
-    loop {
-        match xml.next()? {
-            Event::Start(tag) if tag.name == "table:table" => {
-                let listed = hidden.sheet(&tag)?;
-                let it = found.is_none()
-                    && wanted.map_or(listed.visible, |wanted| wanted == listed.name);
-                if it {
-                    found = Some(listed.name);
-                    rows(&mut xml, walk)?;
-                } else {
-                    xml.skip()?;
+    content(package, |mut xml| {
+        let mut hidden = Hidden::default();
+        let mut found = None;
+        let mut area = None;
+        loop {
+            match xml.next()? {
+                Event::Start(tag) if tag.name == "table:table" => {
+                    let listed = hidden.sheet(&tag)?;
+                    let it = found.is_none()
+                        && wanted.map_or(listed.visible, |wanted| wanted == listed.name);
+                    if it {
+                        found = Some(listed.name);
+                        rows(&mut xml, walk)?;
+                    } else {
+                        xml.skip()?;
+                    }
                 }
-            }
-            Event::Start(tag) if tag.name == "table:named-range" => {
-                if tag.attribute("table:name")?.as_deref() == Some(TABLE) {
-                    let range = tag.attribute("table:cell-range-address")?;
-                    area = range.as_deref().zip(found.as_deref()).and_then(|(r, s)| marked(r, s));
+                Event::Start(tag) if tag.name == "table:named-range" => {
+                    if tag.attribute("table:name")?.as_deref() == Some(TABLE) {
+                        let range = tag.attribute("table:cell-range-address")?;
+                        area =
+                            range.as_deref().zip(found.as_deref()).and_then(|(r, s)| marked(r, s));
+                    }
                 }
+                Event::Start(tag) => hidden.see(&tag)?,
+                Event::Eof => return Ok(found.map(|_| area)),
+                _ => {}
             }
-            Event::Start(tag) => hidden.see(&tag)?,
-            Event::Eof => return Ok(found.map(|_| area)),
-            _ => {}
         }
-    }
+    })
 }
 
 /// The area of an address like `$'Sheet 1'.$A$1:.$C$5`, if it is in this sheet.

@@ -229,7 +229,7 @@ const MAX_SERIAL_1904: f64 = 2_957_003.0;
 
 /// A number as it is written in a workbook.
 pub fn number(text: &str, shown: Shown, is_1904: bool) -> Stored {
-    let text = text.trim();
+    let text = text.trim_ascii();
     if shown == Shown::Number {
         // A whole number is kept as one, so that none of its digits is lost.
         let digits = text.strip_prefix('-').unwrap_or(text);
@@ -251,16 +251,22 @@ pub fn number(text: &str, shown: Shown, is_1904: bool) -> Stored {
     moment(v, is_1904, shown, digits <= 15).map_or_else(Stored::Bad, Stored::Moment)
 }
 
-/// The microseconds of a number of days. A program that writes 15 digits, as LibreOffice does,
-/// is some microseconds off, so a whole millisecond that is that near is what was meant.
+/// The microseconds of a number of days. A double near today is only good to about a
+/// microsecond, and a program that writes 15 digits, as LibreOffice does, to several. A whole
+/// millisecond that is as near as that is what was meant.
 fn micros_of(days: f64, short: bool) -> f64 {
-    let micros = (days * DAY as f64).round();
-    if !short || days == 0.0 {
+    let exact = days * DAY as f64;
+    let micros = exact.round();
+    let whole = (micros / 1000.0).round() * 1000.0;
+    if whole == micros || days == 0.0 {
         return micros;
     }
-    let half_unit = 0.5 * 10f64.powi(days.abs().log10().floor() as i32 - 14) * DAY as f64;
-    let whole = (micros / 1000.0).round() * 1000.0;
-    if (days * DAY as f64 - whole).abs() <= half_unit {
+    // The distance to the next double, and half of the last of 15 digits.
+    let mut near = (days.abs().next_up() - days.abs()) * DAY as f64;
+    if short {
+        near = near.max(0.5 * 10f64.powi(days.abs().log10().floor() as i32 - 14) * DAY as f64);
+    }
+    if (exact - whole).abs() <= near {
         whole
     } else {
         micros
@@ -1170,6 +1176,8 @@ mod tests {
         assert_eq!(micros("45356.4375115741"), 37_801_000_000);
         assert_eq!(micros("45356.43751157407"), 37_801_000_000);
         assert_eq!(micros("45356.437511574084"), 37_801_000_001);
+        // As other programs write 00:01:01, with all the digits of the nearest double.
+        assert_eq!(micros("43831.00070601852"), 61_000_000);
         assert!(!loads(&Cell::Int(i64::MAX), T::Float64, true));
     }
 

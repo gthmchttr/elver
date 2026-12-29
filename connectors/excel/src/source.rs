@@ -82,11 +82,11 @@ impl Excel {
         let mut top = None;
         let (mut left, mut right, mut last) = (u32::MAX, 0, None);
         let mut cells = 0u64;
-        let mut visit = |number: u32, row: &RowBuf| -> Result<()> {
+        let mut visit = |number: u32, row: &RowBuf| -> Result<bool> {
             let above = *top.get_or_insert(number);
             let title = above.saturating_add(skip);
             if number < title {
-                return Ok(());
+                return Ok(true);
             }
             cells += row.cells.len() as u64;
             for (column, _) in &row.cells {
@@ -103,7 +103,7 @@ impl Excel {
                         Some((*column, name.into_owned()))
                     })
                     .collect();
-                return Ok(());
+                return Ok(sample > 0);
             }
             let data = title + u32::from(config.header);
             if u64::from(number - data) < sample {
@@ -115,7 +115,7 @@ impl Excel {
                     guesses[column].add(cell.cell(&row.text));
                 }
             }
-            Ok(())
+            Ok(u64::from(number - data).saturating_add(1) < sample)
         };
         let area = sheet::walk(bytes, file, config, cancel, &mut visit)?;
 
@@ -299,9 +299,9 @@ impl Format for Excel {
             each(&Row { cells, text, names: &table.names, number, extra, raw })
                 .inspect_err(|_| theirs = true)
         };
-        let mut visit = |number: u32, row: &RowBuf| -> Result<()> {
+        let mut visit = |number: u32, row: &RowBuf| -> Result<bool> {
             if number < table.first {
-                return Ok(());
+                return Ok(true);
             }
             if number >= table.end {
                 return Err(bad_data("the workbook changed while it was read".into()));
@@ -325,7 +325,7 @@ impl Format for Excel {
                     *slot = Stored::Empty;
                 }
             }
-            Ok(())
+            Ok(true)
         };
         let walked = if table.first < table.end {
             sheet::walk(&bytes, &part.name, &self.config, cancel, &mut visit).map(drop)

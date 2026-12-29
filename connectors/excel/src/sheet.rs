@@ -36,6 +36,9 @@ pub fn password() -> Error {
 pub enum Stored {
     #[default]
     Empty,
+    /// Reads as empty, but the sheet has something here: an error that is read as null, or a
+    /// value that was not looked at.
+    Blank,
     Bool(bool),
     Int(i64),
     Number(f64),
@@ -49,7 +52,7 @@ impl Stored {
     pub fn cell<'a>(&self, text: &'a str) -> Cell<'a> {
         let part = |start: u32, end: u32| &text[start as usize..end as usize];
         match *self {
-            Self::Empty => Cell::Empty,
+            Self::Empty | Self::Blank => Cell::Empty,
             Self::Bool(v) => Cell::Bool(v),
             Self::Int(v) => Cell::Int(v),
             Self::Number(v) => Cell::Number(v),
@@ -100,7 +103,7 @@ impl RowBuf {
 
     pub fn error(&mut self, shown: &str, config: &Read) -> Result<Stored> {
         Ok(match config.error_cells {
-            ErrorCells::Null => Stored::Empty,
+            ErrorCells::Null => Stored::Blank,
             ErrorCells::Text => {
                 let (start, end) = self.keep(shown)?;
                 Stored::Text(start, end)
@@ -128,8 +131,9 @@ pub struct Area {
     pub columns: (u32, u32),
 }
 
-/// Takes the rows of a sheet, from the top. Rows without cells may be left out.
-pub type Visit<'a> = dyn FnMut(u32, &RowBuf) -> Result<()> + 'a;
+/// Takes the rows of a sheet, from the top. Rows without cells may be left out. Returns whether
+/// the values of the rows that follow are wanted, or only where there are some.
+pub type Visit<'a> = dyn FnMut(u32, &RowBuf) -> Result<bool> + 'a;
 
 /// What reading a sheet needs.
 pub struct Walk<'a, 'v> {
@@ -137,6 +141,7 @@ pub struct Walk<'a, 'v> {
     pub cancel: &'a Cancel,
     pub visit: &'a mut Visit<'v>,
     pub row: RowBuf,
+    pub values: bool,
     /// The row after the last one.
     next: u32,
 }
@@ -155,7 +160,7 @@ impl Walk<'_, '_> {
             self.cancel.check()?;
         }
         if !self.row.cells.is_empty() {
-            (self.visit)(number, &self.row)?;
+            self.values = (self.visit)(number, &self.row)?;
         }
         Ok(())
     }
@@ -176,7 +181,7 @@ pub fn walk(
 ) -> Result<Option<Area>> {
     let plain = uncompressed(file).to_ascii_lowercase();
     let ending = SOURCE_ENDINGS.iter().find(|e| plain.ends_with(*e)).copied();
-    let mut walk = Walk { config, cancel, visit, row: RowBuf::default(), next: 0 };
+    let mut walk = Walk { config, cancel, visit, row: RowBuf::default(), values: true, next: 0 };
     // A file at a web address may have no ending, like a published sheet's export. What it is
     // can be told from what is in it.
     let ending = match ending {

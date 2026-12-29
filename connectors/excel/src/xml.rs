@@ -4,7 +4,7 @@
 
 use crate::sheet::bad_data;
 use elver_sdk::{Error, Result};
-use memchr::{memchr, memchr3};
+use memchr::memchr;
 use std::borrow::Cow;
 use std::io::{ErrorKind, Read};
 
@@ -24,13 +24,14 @@ pub enum Event<'a> {
 #[derive(Clone, Copy)]
 pub struct Tag<'a> {
     pub name: &'a str,
+    local: &'a str,
     attributes: &'a str,
 }
 
 impl<'a> Tag<'a> {
     /// The name without its prefix.
     pub fn local(&self) -> &'a str {
-        local(self.name)
+        self.local
     }
 
     pub fn attributes(&self) -> Attributes<'a> {
@@ -55,13 +56,19 @@ pub struct Attributes<'a>(&'a str);
 impl<'a> Iterator for Attributes<'a> {
     type Item = (&'a str, &'a str);
 
+    // Byte by byte, as a sheet has tens of millions of these and they are short.
     fn next(&mut self) -> Option<Self::Item> {
-        let (name, rest) = self.0.split_once('=')?;
-        let rest = rest.trim_ascii_start();
-        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-        let (value, rest) = rest[1..].split_once(quote)?;
-        self.0 = rest;
-        Some((name.trim_ascii(), value))
+        let bytes = self.0.as_bytes();
+        let start = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
+        let equals = start + bytes[start..].iter().position(|b| *b == b'=')?;
+        let quote =
+            equals + 1 + bytes[equals + 1..].iter().position(|b| !b.is_ascii_whitespace())?;
+        let mark = *bytes.get(quote).filter(|b| matches!(b, b'"' | b'\''))?;
+        let end = quote + 1 + bytes[quote + 1..].iter().position(|b| *b == mark)?;
+        let name = self.0[start..equals].trim_ascii_end();
+        let value = &self.0[quote + 1..end];
+        self.0 = &self.0[end + 1..];
+        Some((name, value))
     }
 }
 
@@ -107,9 +114,12 @@ pub fn decode(text: &str) -> Result<Cow<'_, str>> {
 
 pub struct Xml<R> {
     from: R,
-    buffer: Vec<u8>,
+    /// What is not read yet is from `at` on. Checked to be UTF-8 once, a block at a time.
+    buffer: String,
     at: usize,
-    filled: usize,
+    /// Read, and not yet checked: at the end, the start of a character.
+    block: Vec<u8>,
+    held: usize,
     ended: bool,
     /// The name of an empty element, whose end comes next.
     closing: Option<(usize, usize)>,
@@ -126,8 +136,8 @@ enum Token {
 
 impl<R: Read> Xml<R> {
     pub fn new(from: R) -> Self {
-        let buffer = vec![0; BLOCK];
-        Self { from, buffer, at: 0, filled: 0, ended: false, closing: None }
+        let buffer = String::with_capacity(2 * BLOCK);
+        Self { from, buffer, at: 0, block: vec![0; BLOCK], held: 0, ended: false, closing: None }
     }
 
     /// Reads more, keeping what has not been taken. False at the end.
@@ -135,28 +145,41 @@ impl<R: Read> Xml<R> {
         if self.ended {
             return Ok(false);
         }
-        if self.at > 0 {
-            self.buffer.copy_within(self.at..self.filled, 0);
-            self.filled -= self.at;
-            self.at = 0;
-        }
-        if self.filled == self.buffer.len() {
-            if self.filled >= MAX_TOKEN {
-                return Err(bad_data(
-                    "the workbook is damaged: its XML has a tag or a text of more than 16 MB"
-                        .into(),
-                ));
-            }
-            self.buffer.resize(self.filled * 2, 0);
+        self.buffer.drain(..self.at);
+        self.at = 0;
+        if self.buffer.len() >= MAX_TOKEN {
+            let why = "the workbook is damaged: its XML has a tag or a text of more than 16 MB";
+            return Err(bad_data(why.into()));
         }
         loop {
-            match self.from.read(&mut self.buffer[self.filled..]) {
-                Ok(0) => self.ended = true,
-                Ok(n) => self.filled += n,
+            match self.from.read(&mut self.block[self.held..]) {
+                Ok(0) if self.held > 0 => return Err(not_utf8()),
+                Ok(0) => {
+                    self.ended = true;
+                    return Ok(false);
+                }
+                Ok(n) => self.held += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(broken(e)),
             }
-            return Ok(!self.ended);
+            let whole = match std::str::from_utf8(&self.block[..self.held]) {
+                Ok(all) => {
+                    self.buffer.push_str(all);
+                    all.len()
+                }
+                // A character may be cut at the end of a block.
+                Err(e) if e.error_len().is_none() => {
+                    let valid = &self.block[..e.valid_up_to()];
+                    self.buffer.push_str(std::str::from_utf8(valid).map_err(|_| not_utf8())?);
+                    valid.len()
+                }
+                Err(_) => return Err(not_utf8()),
+            };
+            self.block.copy_within(whole..self.held, 0);
+            self.held -= whole;
+            if whole > 0 {
+                return Ok(true);
+            }
         }
     }
 
@@ -171,30 +194,32 @@ impl<R: Read> Xml<R> {
             b'!' if rest.starts_with(b"<!--") => until(b"-->").map(|n| (Token::Skip, n)),
             b'!' if rest.starts_with(b"<![CDATA[") => until(b"]]>").map(|n| (Token::Data, n)),
             _ => {
-                let mut i = 1;
-                loop {
-                    i += memchr3(b'>', b'"', b'\'', &rest[i..])?;
-                    if rest[i] == b'>' {
-                        return Some((Token::Tag, i + 1));
+                // The end is not in a quoted value. Tags are short: this beats a search.
+                let mut bytes = rest.iter().enumerate().skip(1);
+                while let Some((i, &b)) = bytes.next() {
+                    match b {
+                        b'>' => return Some((Token::Tag, i + 1)),
+                        b'"' | b'\'' => _ = bytes.find(|(_, c)| **c == b)?,
+                        _ => {}
                     }
-                    i += 2 + memchr(rest[i], &rest[i + 1..])?;
                 }
+                None
             }
         }
     }
 
     pub fn next(&mut self) -> Result<Event<'_>> {
         if let Some((start, end)) = self.closing.take() {
-            return Ok(Event::End(utf8(&self.buffer[start..end])?));
+            return Ok(Event::End(&self.buffer[start..end]));
         }
         let (token, length) = loop {
-            let rest = &self.buffer[self.at..self.filled];
+            let rest = &self.buffer.as_bytes()[self.at..];
             match Self::token(rest) {
                 Some((Token::Skip, n)) => self.at += n,
                 Some(found) => break found,
                 None => {
                     if !self.fill()? {
-                        if self.buffer[self.at..self.filled].trim_ascii().is_empty() {
+                        if self.buffer[self.at..].trim_ascii().is_empty() {
                             return Ok(Event::Eof);
                         }
                         return Err(bad_data(
@@ -208,11 +233,11 @@ impl<R: Read> Xml<R> {
         self.at += length;
         let whole = &self.buffer[start..start + length];
         Ok(match token {
-            Token::Text => Event::Text(decode(utf8(whole)?)?),
-            Token::Data => Event::Text(Cow::Borrowed(utf8(&whole[9..length - 3])?)),
+            Token::Text => Event::Text(decode(whole)?),
+            Token::Data => Event::Text(Cow::Borrowed(&whole[9..length - 3])),
             Token::Skip => unreachable!("skipped above"),
             Token::Tag => {
-                let inside = utf8(&whole[1..length - 1])?;
+                let inside = &whole[1..length - 1];
                 if inside.starts_with('!') {
                     return Err(bad_data(
                         "the workbook is damaged: its XML declares a document type".into(),
@@ -225,11 +250,21 @@ impl<R: Read> Xml<R> {
                     Some(inside) => (inside, true),
                     None => (inside, false),
                 };
-                let end = inside.find(|c: char| c.is_ascii_whitespace()).unwrap_or(inside.len());
+                let (mut end, mut colon) = (0, 0);
+                for &b in inside.as_bytes() {
+                    if b.is_ascii_whitespace() {
+                        break;
+                    }
+                    end += 1;
+                    if b == b':' {
+                        colon = end;
+                    }
+                }
                 if empty {
                     self.closing = Some((start + 1, start + 1 + end));
                 }
-                Event::Start(Tag { name: &inside[..end], attributes: &inside[end..] })
+                let (name, local) = (&inside[..end], &inside[colon..end]);
+                Event::Start(Tag { name, local, attributes: &inside[end..] })
             }
         })
     }
@@ -253,9 +288,8 @@ impl<R: Read> Xml<R> {
     }
 }
 
-fn utf8(bytes: &[u8]) -> Result<&str> {
-    std::str::from_utf8(bytes)
-        .map_err(|_| bad_data("the workbook is damaged: its XML is not UTF-8".into()))
+fn not_utf8() -> Error {
+    bad_data("the workbook is damaged: its XML is not UTF-8".into())
 }
 
 /// What the zip library could not unpack.
@@ -300,6 +334,7 @@ mod tests {
 
     #[test]
     fn tags_text_and_entities() {
+        assert_eq!(events("<é a='€'/>").unwrap(), ["+é a=€", "-é"]);
         let xml = "<?xml version=\"1.0\"?><!-- a > b --><x:a b='1>2' c = \"&lt;&#65;&#x42;\">\
                    t&amp;u\r\nv\rw<![CDATA[<&>]]><e/></x:a >\n";
         let got = events(xml).unwrap();
@@ -313,7 +348,10 @@ mod tests {
         for xml in ["<!DOCTYPE a><a/>", "<a>&nbsp;</a>", "<a>&amp</a>", "<a", "<a b=\"1"] {
             assert!(events(xml).is_err(), "{xml}");
         }
-        let long = format!("<a>{}</a>", "x".repeat(MAX_TOKEN + 1));
+        let long = format!("<a>{}</a>", "x".repeat(MAX_TOKEN + BLOCK));
         assert!(Xml::new(long.as_bytes()).skip().is_err());
+        for bytes in [&b"<a>\xff</a>"[..], b"<a/>\xc3"] {
+            assert!(Xml::new(bytes).skip().is_err());
+        }
     }
 }

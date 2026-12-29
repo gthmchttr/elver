@@ -290,3 +290,15 @@ fn a_value_far_from_the_table_is_refused() {
     let e = read(file(dir.path(), "t.ods", &ods(&rows))).unwrap_err();
     assert!(e.message.contains("far from the rest"), "{e}");
 }
+
+#[test]
+fn a_row_of_errors_read_as_null_is_still_a_row() {
+    let dir = tempdir().unwrap();
+    let rows = format!(
+        r#"<row r="1">{}</row><row r="2"><c r="A2"><v>1</v></c></row><row r="3"><c r="A3" t="e"><v>#N/A</v></c></row>"#,
+        text("A1", "id")
+    );
+    let mut config = file(dir.path(), "t.xlsx", &xlsx("A1", &rows));
+    config["error_cells"] = "null".into();
+    assert_eq!(read(config).unwrap().rows, [[Cell::Int(1)], [Cell::Null]]);
+}
