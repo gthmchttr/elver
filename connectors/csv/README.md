@@ -35,7 +35,7 @@ With `read: { cursor: day }` and folders like `day=2026-01-31`, `day` is the cur
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a file, a folder or a pattern |
+| `path` | required | a file, a folder or a pattern, or `-` for [standard input](#standard-input-and-output) |
 | `stream` | | load everything as one stream with this name |
 | `partitions` | `true` | folders like `country=IN` are a column `country`, see above |
 | `delimiter` | `,` (tab for `.tsv`) | one character; `\t` is a tab |
@@ -114,7 +114,7 @@ to: { csv: { path: out } }
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}` |
+| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. Or `-` for [standard output](#standard-input-and-output) |
 | `partition_by` | | columns that get folders, see below |
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
 | `delimiter` | `,` (tab for `.tsv`) | one character; `\t` is a tab |
@@ -189,6 +189,22 @@ data. If the target itself is deleted, the next load starts over on its own.
 
 When a load adds a column, older files do not have it. Read by name, it is null for their rows. With
 `header: false` the new column comes last.
+
+## Standard input and output
+
+`path: "-"` reads what comes in on standard input, or writes to standard output:
+
+```sh
+cat orders.csv | elver run load.yaml   # from: { csv: { path: "-" } }, streams: [stdin]
+elver run export.yaml | gzip > orders.csv.gz   # to: { csv: { path: "-" } }
+```
+
+The stream is called `stdin`, or as `stream` says. All settings about what a file holds work as
+usual, and gzip and zstd are recognised. The delimiter is a comma unless you set it, and
+`compression` says how to compress the output. What to know about both is described under
+[standard input and output](../../docs/pipeline-file.md#standard-input-and-output). Mainly: nothing is
+written before the load is complete, and a program that dies while it sends rows looks as if
+it had finished.
 
 ## In object stores and on the web
 

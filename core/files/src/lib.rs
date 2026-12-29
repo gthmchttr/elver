@@ -27,6 +27,7 @@ mod remote;
 pub mod settings;
 pub mod sink;
 pub mod source;
+mod stdout;
 mod store;
 pub mod text;
 mod tree;
@@ -39,8 +40,8 @@ use elver_sdk::protocol::{Capabilities, Feature, Setting};
 
 /// What every connector for files can do, and why not the rest.
 pub fn capabilities(source_settings: Vec<Setting>, sink_settings: Vec<Setting>) -> Capabilities {
-    let storage = true;
-    Capabilities { source_settings, sink_settings, storage, ..Capabilities::default() }
+    let (storage, stdio) = (true, true);
+    Capabilities { source_settings, sink_settings, storage, stdio, ..Capabilities::default() }
         .limit(Feature::Merge, "files have no keys, so a row cannot be found and changed")
         .limit(Feature::Deletes, "files have no keys, so a row cannot be found and removed")
         .limit(

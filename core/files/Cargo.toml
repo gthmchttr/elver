@@ -18,16 +18,14 @@ typed = []
 [dependencies]
 bytes = "1"
 elver-cloud = { path = "../cloud", version = "0.0.1" }
-elver-sdk = { path = "../sdk", version = "0.1.0" }
+elver-sdk = { path = "../sdk", version = "0.1.0", features = ["stdio"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 glob = "0.3.4"
 itoa = "1.0.19"
 memchr = "2.8.4"
-rustix = { version = "1.1.7", features = ["fs"] }
+rustix = { version = "1.1.7", features = ["event", "fs"] }
 ryu = "1.0.23"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
-zstd = "0.14.6"
-
-[dev-dependencies]
 tempfile = "3"
+zstd = "0.14.6"

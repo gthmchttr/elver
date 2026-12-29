@@ -37,4 +37,4 @@ done
 [ "$name" != elver ] || $run "$image" init first.yaml >/dev/null
 # shellcheck disable=SC2086 # words of a command
 WORK="$work/files" "$root/tools/smoke-load.sh" "$bin" \
-    $run --user "$(id -u):$(id -g)" --volume "$work/files:/work" elver:smoke
+    $run --interactive --user "$(id -u):$(id -g)" --volume "$work/files:/work" elver:smoke

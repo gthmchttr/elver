@@ -55,7 +55,7 @@ above, and `country` is a column. Its type is worked out like any other, and
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a file, a folder or a pattern |
+| `path` | required | a file, a folder or a pattern, or `-` for [standard input](#standard-input-and-output) |
 | `stream` | | load everything as one stream with this name |
 | `partitions` | `true` | folders like `country=IN` are a column `country`, see above |
 | `sheet` | first visible sheet | which sheet of each workbook is the table |
@@ -227,7 +227,7 @@ load may contain — `.xls` stops at 65,536 rows and 256 columns. A path ending 
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}` |
+| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. Or `-` for [standard output](#standard-input-and-output) |
 | `format` | from the path, else `xlsx` | `xlsx` or `ods` |
 | `sheet` | `Sheet1` | name of the sheet to write |
 | `header` | `true` | write the column names first |
@@ -336,6 +336,21 @@ about a sixth larger than Excel would make them, which saves more than half of t
 
 When a load adds a column, older files do not have it. Read by name, it is null for their rows. With
 `header: false` the new column comes last.
+
+## Standard input and output
+
+`path: "-"` reads a workbook that comes in on standard input, or writes one to standard output:
+
+```sh
+cat orders.xlsx | elver run load.yaml   # from: { excel: { path: "-" } }, streams: [stdin]
+elver run export.yaml | cat > orders.xlsx   # to: { excel: { path: "-" } }
+```
+
+The stream is called `stdin`, or as `stream` says. All settings about what a file holds work as
+usual, but only one sheet can be read. What to know about both is described under
+[standard input and output](../../docs/pipeline-file.md#standard-input-and-output). Mainly: nothing is
+written before the load is complete, and a program that dies while it sends the file looks as if
+it had finished.
 
 ## In object stores and on the web
 

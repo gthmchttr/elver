@@ -33,7 +33,7 @@ With `read: { cursor: day }` and folders like `day=2026-01-31`, `day` is the cur
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a file, a folder or a pattern |
+| `path` | required | a file, a folder or a pattern, or `-` for [standard input](#standard-input-and-output) |
 | `stream` | | load everything as one stream with this name |
 | `partitions` | `true` | folders like `country=IN` are a column `country`, see above |
 | `format` | `auto` | `json` records (`lines` or `array` to insist), or `geojson` features; `auto` reads `.geojson` files as GeoJSON |
@@ -157,7 +157,7 @@ to: { json: { path: out } }
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}` |
+| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. Or `-` for [standard output](#standard-input-and-output) |
 | `partition_by` | | columns that get folders, see below |
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
 | `format` | `lines` | `lines`: an object on each line; `array`: one array of objects; `geojson`: a FeatureCollection |
@@ -249,6 +249,21 @@ data. If the target itself is deleted, the next load starts over on its own.
 - **append to a single file**: rows would be visible before the load is complete.
 
 When a load adds a column, older files do not have it. It is null for their rows.
+
+## Standard input and output
+
+`path: "-"` reads what comes in on standard input, or writes to standard output:
+
+```sh
+cat orders.jsonl | elver run load.yaml   # from: { json: { path: "-" } }, streams: [stdin]
+elver run export.yaml | gzip > orders.jsonl.gz   # to: { json: { path: "-" } }
+```
+
+The stream is called `stdin`, or as `stream` says. All settings about what a file holds work as
+usual, and gzip and zstd are recognised. `compression` says how to compress the output. What to know about both is described under
+[standard input and output](../../docs/pipeline-file.md#standard-input-and-output). Mainly: nothing is
+written before the load is complete, and a program that dies while it sends rows looks as if
+it had finished.
 
 ## In object stores and on the web
 

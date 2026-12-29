@@ -178,6 +178,9 @@ pub fn discover<F: Looked, R>(
         let read = reads.of(&id(&name))?;
         // As if it was the first each time, since nothing is kept.
         let view = view(Wanted { name: &name, entries, known: &[], only, first: true }, read)?;
+        let nowhere = "standard input has no place to continue from, as whatever comes in is new; \
+                       set `read: full`, which with `write: append` adds all of it with every run";
+        let refused = read.find.stdin.is_some().then(|| nowhere.into());
         out.push(StreamInfo {
             id: view.id,
             schema: view.schema,
@@ -185,7 +188,7 @@ pub fn discover<F: Looked, R>(
             est_rows: Some(view.files.iter().map(Looked::rows).sum()),
             est_bytes,
             filter: None,
-            resume: Default::default(),
+            resume: Resume { refused, note: None },
             loses: None,
         });
     }

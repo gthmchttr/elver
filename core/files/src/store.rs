@@ -8,6 +8,7 @@ use elver_cloud::web::{Page, Web};
 use elver_cloud::{look, Address, Cloud, Look, Object, Objects, Problem, Stores, Target};
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::File;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +20,8 @@ pub(crate) enum Origin {
     Disk {
         modified: i64,
         id: (u64, u64),
+        /// Standard input, which has no name to open it by.
+        open: Option<Arc<File>>,
     },
     Object(Object, Arc<Bucket>),
     /// On a web server that does not give parts of it.
@@ -35,7 +38,7 @@ pub(crate) struct Bucket {
 impl PartialEq for Origin {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Disk { modified: a, id: x }, Self::Disk { modified: b, id: y }) => {
+            (Self::Disk { modified: a, id: x, .. }, Self::Disk { modified: b, id: y, .. }) => {
                 (a, x) == (b, y)
             }
             (Self::Object(a, _), Self::Object(b, _)) => a == b,
@@ -48,7 +51,7 @@ impl PartialEq for Origin {
 impl std::fmt::Debug for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Disk { modified, id } => write!(f, "Disk({modified}, {id:?})"),
+            Self::Disk { modified, id, .. } => write!(f, "Disk({modified}, {id:?})"),
             Self::Object(object, _) => write!(f, "{object:?}"),
             Self::Web(page, _) => write!(f, "{page:?}"),
         }

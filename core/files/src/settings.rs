@@ -3,12 +3,13 @@
 use crate::layout::{self, By, Template};
 use crate::sink::{Files, Format};
 use elver_cloud::{web, Address, Stores, Target};
-use elver_sdk::protocol::{ColumnType, Setting, SettingKind, StreamId};
+use elver_sdk::protocol::{ColumnType, Setting, SettingKind, StreamId, STDIO};
 use elver_sdk::{ByStream, Cancel, Config, Error, Own, Result, Sink};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,6 +26,8 @@ pub struct Find {
     /// Of `path`, if it is not on this machine.
     pub(crate) address: Option<Address>,
     pub(crate) stores: Arc<Stores>,
+    /// If `path` means that.
+    pub(crate) stdin: Option<Arc<File>>,
     pub stream: Option<String>,
     /// Folders like `country=IN` are a column.
     pub partitions: bool,
@@ -65,6 +68,18 @@ struct RawFind {
     key: Option<Value>,
 }
 
+/// Standard input or output, if that is what `path` means.
+fn stdio(path: &str, config: &Config) -> Result<Option<Arc<File>>> {
+    if path != STDIO {
+        return Ok(None);
+    }
+    // An older runner does not know that `path` can mean this, nor what follows from it.
+    let file = config.stdio().ok_or_else(|| {
+        Error::config("`path: \"-\"`, for standard input and output, needs a newer elver")
+    })?;
+    Ok(Some(file.clone()))
+}
+
 fn yes() -> bool {
     true
 }
@@ -75,9 +90,10 @@ impl Find {
         let help = format!("a file, a folder, or a pattern like {example}");
         let help = format!(
             "{help}; .gz and .zst files work too. Also s3://, gs:// and az:// or one file at \
-             https:// (beta, except RustFS and MinIO)"
+             https:// (beta, except RustFS and MinIO), and - for standard input"
         );
-        let stream = "load everything `path` finds as one stream with this name";
+        let stream = "load everything `path` finds as one stream with this name; standard input \
+                      is called stdin unless set";
         vec![
             Setting::required("path", SettingKind::Text, &help),
             Setting::optional("stream", SettingKind::Text, stream).shared(),
@@ -129,9 +145,11 @@ impl Find {
     ) -> Result<ByStream<Reading<F>>> {
         let all = config.each(|c| Ok(c.clone()))?;
         let stores = Arc::new(Stores::new(config.storage().clone()));
-        config.each_own(|own, config| {
+        let whole = config;
+        let reads = config.each_own(|own, config| {
             let mut read = Reading { find: Self::new(config)?, format: format(config)? };
             read.find.stores = stores.clone();
+            read.find.stdin = stdio(&read.find.path, whole)?;
             if let Some(own) = own.filter(|o| o.stream.name != "*") {
                 let find = &mut read.find;
                 if all.all().is_none_or(|all| all["path"] != config["path"])
@@ -142,7 +160,15 @@ impl Find {
                 (find.own_types, find.own_key) = (own.sets("types"), own.sets("key"));
             }
             Ok(read)
-        })
+        })?;
+        let finds = reads.iter().map(|(_, read)| &read.find).filter(|f| f.stdin.is_some());
+        if finds.map(|f| &f.stream).collect::<HashSet<_>>().len() > 1 {
+            return Err(Error::config(
+                "standard input is one stream, but several have `path: \"-\"`; give the others \
+                 files",
+            ));
+        }
+        Ok(reads)
     }
 
     /// The path in messages, without what may be a login.
@@ -156,6 +182,7 @@ impl Find {
             address: layout::address(&raw.path)?,
             stores: Arc::new(Stores::new(Arc::default())),
             path: raw.path,
+            stdin: None,
             stream: raw.stream,
             partitions: raw.partitions,
             types: raw.types.as_ref().map(types).transpose()?.unwrap_or_default(),
@@ -244,6 +271,8 @@ pub enum Compress {
 pub struct Place {
     path: Template,
     stores: Arc<Stores>,
+    /// If `path` means that.
+    pub(crate) stdout: Option<Arc<File>>,
     /// `path` names a file rather than a folder.
     pub one_file: bool,
     pub compression: Compress,
@@ -293,8 +322,10 @@ impl<F: Format> Writing<F> {
     /// The sink of a connector. `read` takes the settings of one stream.
     pub fn sink(config: &Config, read: impl Fn(&Value) -> Result<Self>) -> Result<Box<dyn Sink>> {
         let stores = Arc::new(Stores::new(config.storage().clone()));
+        let whole = config;
         Ok(Box::new(Files(config.each(|config| {
             let mut write = read(config)?;
+            write.place.stdout = stdio(&write.place.path.pattern(), whole)?;
             write.place.stores = stores.clone();
             Ok(write)
         })?)))
@@ -314,7 +345,8 @@ impl Place {
     pub fn path(ending: &str) -> Setting {
         let help = format!(
             "a folder, where each stream gets its own, or a file like out/{{stream}}{ending}; \
-             {{schema}} and {{table}} work too. Also s3://, gs:// and az:// (beta, except RustFS and MinIO)"
+             {{schema}} and {{table}} work too. Also s3://, gs:// and az:// (beta, except RustFS and \
+             MinIO), and - for standard output"
         );
         Setting::required("path", SettingKind::Text, &help)
     }
@@ -358,10 +390,11 @@ impl Place {
             ".zst" => Compress::Zstd,
             _ => Compress::None,
         };
-        let one_file = endings.iter().any(|e| plain.ends_with(e));
+        let stdout = raw.path == STDIO;
+        let one_file = stdout || endings.iter().any(|e| plain.ends_with(e));
         // Parquet has other ones, which are for the columns inside the file.
         let compression = match raw.compression {
-            Some(c) if one_file && c != by_name => {
+            Some(c) if one_file && !stdout && c != by_name => {
                 let why = "compression does not match the file name; end it in .gz or .zst";
                 return Err(Error::config(why));
             }
@@ -388,7 +421,22 @@ impl Place {
         let max_rows = raw.max_file_rows.unwrap_or(u64::MAX);
         let max_bytes = raw.max_file_size.as_ref().map(size).transpose()?.unwrap_or(u64::MAX);
         let (path, stores) = (template, Arc::new(Stores::new(Arc::default())));
-        let place = Self { path, stores, one_file, compression, partition_by, max_rows, max_bytes };
+        let place = Self {
+            path,
+            stores,
+            stdout: None,
+            one_file,
+            compression,
+            partition_by,
+            max_rows,
+            max_bytes,
+        };
+        if stdout && place.divided() {
+            return Err(Error::config(
+                "partition_by, max_file_rows and max_file_size make many files, but path is \
+                 standard output; set it to a folder",
+            ));
+        }
         if one_file && place.divided() {
             return Err(Error::config(
                 "partition_by, max_file_rows and max_file_size make many files, but path is a \

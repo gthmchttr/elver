@@ -27,6 +27,21 @@ for to in csv json sqlite duckdb parquet arrow avro excel; do
     echo "csv to $to: 2 rows"
 done
 
+# Through a pipe and back, in every format for files.
+printf 'from: { csv: { path: orders.csv } }\nto: { csv: { path: "-" } }\nstreams: [orders]\n' >pipe-csv.yaml
+"$@" run pipe-csv.yaml 2>pipe.said >piped.csv || { cat pipe.said >&2; exit 1; }
+# Not the same bytes as orders.csv: 9.50 becomes 9.5.
+[ "$(wc -l <piped.csv)" -eq 3 ] || { cat pipe.said piped.csv >&2; exit 1; }
+for to in json parquet arrow avro excel; do
+    [ -x "$bin/elver-connector-$to" ] || continue
+    printf 'from: { csv: { path: "-" } }\nto: { %s: { path: "-" } }\nstreams: [stdin]\n' "$to" >"pipe-$to.yaml"
+    printf 'from: { %s: { path: "-" } }\nto: { csv: { path: "-" } }\nstreams: [stdin]\n' "$to" >"$to-pipe.yaml"
+    # shellcheck disable=SC2002 # what is tested is a pipe
+    cat orders.csv | "$@" run "pipe-$to.yaml" 2>pipe.said | "$@" run "$to-pipe.yaml" 2>>pipe.said | cmp - piped.csv ||
+        { cat pipe.said >&2; exit 1; }
+    echo "csv to $to and back through pipes"
+done
+
 # A condition of a database says which rows leave it, and another one is noticed.
 for from in sqlite duckdb; do
     [ -x "$bin/elver-connector-$from" ] || continue

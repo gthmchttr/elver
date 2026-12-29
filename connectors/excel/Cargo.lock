@@ -590,6 +590,7 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
+ "tempfile",
  "zstd",
 ]
 
@@ -608,6 +609,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "elver-protocol",
+ "rustix",
  "serde",
  "serde_json",
 ]

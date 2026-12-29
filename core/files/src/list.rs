@@ -102,8 +102,11 @@ impl Entry {
     /// Opens it, if it is still the same file.
     pub fn open(&self, cancel: &Cancel) -> Result<Handle> {
         match &self.origin {
-            Origin::Disk { .. } => {
-                let file = File::open(&self.path).map_err(|e| self.failed(e))?.into();
+            Origin::Disk { open, .. } => {
+                let file = match open {
+                    Some(file) => Handle::Disk(file.clone()),
+                    None => File::open(&self.path).map_err(|e| self.failed(e))?.into(),
+                };
                 self.verify(&file)?;
                 Ok(file)
             }
@@ -117,6 +120,9 @@ impl Entry {
 
     /// Whether it can be read at all.
     pub fn check(&self, cancel: &Cancel) -> Result<()> {
+        if matches!(self.origin, Origin::Disk { open: Some(_), .. }) {
+            return Ok(());
+        }
         let file = self.open(cancel)?;
         if !matches!(file, Handle::Disk(_)) {
             file.read_at(&mut [0], 0)?;
@@ -135,7 +141,8 @@ impl Entry {
     /// Fails if the content may have changed since the file was listed. A store does not even
     /// answer then, so there is nothing to do for one.
     pub fn verify(&self, file: &Handle) -> Result<()> {
-        let (Origin::Disk { modified: time, id }, Handle::Disk(file)) = (&self.origin, file) else {
+        let (Origin::Disk { modified: time, id, .. }, Handle::Disk(file)) = (&self.origin, file)
+        else {
             return Ok(());
         };
         let m = file.metadata().map_err(|e| self.failed(e))?;
@@ -183,7 +190,8 @@ impl From<Metadata> for Meta {
         if m.is_dir() {
             return Self::Folder;
         }
-        Self::File(m.len(), Origin::Disk { modified: modified(&m), id: (m.dev(), m.ino()) })
+        let (modified, id) = (modified(&m), (m.dev(), m.ino()));
+        Self::File(m.len(), Origin::Disk { modified, id, open: None })
     }
 }
 
@@ -358,6 +366,23 @@ fn found(
 
 /// Finds all streams, looking in folders for files with one of `endings` such as `.csv`. There may be none, and a stream may be without files if its folder is empty.
 pub fn list(config: &Find, endings: &[&str], cancel: &Cancel) -> Result<Streams> {
+    if let Some(file) = &config.stdin {
+        let m = file.metadata()?;
+        let name = "standard input";
+        let entry = Entry {
+            path: name.into(),
+            name: name.into(),
+            size: m.len(),
+            origin: Origin::Disk {
+                modified: modified(&m),
+                id: (m.dev(), m.ino()),
+                open: Some(file.clone()),
+            },
+            folders: vec![],
+        };
+        let stream = config.stream.as_deref().unwrap_or("stdin");
+        return Ok([(stream.to_string(), vec![entry])].into());
+    }
     let place = match &config.address {
         None => Place::Disk,
         Some(address) => {
