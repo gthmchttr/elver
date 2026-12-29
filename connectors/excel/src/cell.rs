@@ -9,7 +9,9 @@
 use crate::sheet::Stored;
 use elver_files::cursor::Key;
 use elver_files::source::Guess as GuessTrait;
-use elver_files::value::{civil, decimal, Bad, Number, Reader, TextGuess, DAY, NULL_KEY};
+use elver_files::value::{
+    civil, decimal, Bad, Number, Reader, TextGuess, DAY, ERROR_CELL, NULL_KEY,
+};
 use elver_sdk::protocol::ColumnType as T;
 use elver_sdk::rows::Column;
 use std::borrow::Cow;
@@ -718,7 +720,7 @@ pub fn read(
             return Ok(());
         }
         Cell::Bad(why) => return Err(why),
-        Cell::Error(_) => return Err("a spreadsheet error value, such as #DIV/0!"),
+        Cell::Error(_) => return Err(ERROR_CELL),
         Cell::Text(v) => return reader.read(v.as_bytes(), scratch, out),
         _ => {}
     }
@@ -926,7 +928,7 @@ pub fn key<'a>(
     match cell {
         Cell::Empty => return Ok(None),
         Cell::Bad(why) => return Err(why),
-        Cell::Error(_) => return Err("a spreadsheet error value, such as #DIV/0!"),
+        Cell::Error(_) => return Err(ERROR_CELL),
         _ => {}
     }
     match &reader.ty {

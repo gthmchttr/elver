@@ -246,6 +246,7 @@ fn formulas_and_error_cells() {
     assert!(e.message.contains("row 2"), "{e}");
     assert!(e.message.contains("column \"c\""), "{e}");
     assert!(!e.message.contains("1/0"), "{e}");
+    assert!(e.message.contains("set error_cells") && !e.message.contains("use types"), "{e}");
 
     let got = parse(make, json!({ "error_cells": "null" })).unwrap();
     assert_eq!(got.rows, [[int(2), int(6), Null]]);

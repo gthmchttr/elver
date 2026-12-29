@@ -16,6 +16,9 @@ pub type Bad = &'static str;
 pub const UTF8: Bad = "not valid UTF-8";
 pub const REQUIRED: Bad = "null, but this column needs a value";
 pub const NULL_KEY: Bad = "null, but it is part of the key";
+/// No type can hold this one.
+pub const ERROR_CELL: Bad =
+    "a spreadsheet error value, such as #DIV/0!; set error_cells: null to load it as null";
 
 /// What stands for null in text.
 #[derive(Debug, Clone, Default)]

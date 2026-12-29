@@ -6,7 +6,7 @@ use crate::input::{Compression, Head, Part};
 use crate::list::{given_columns, Entry};
 use crate::open::{self, Looked as _, HELD};
 use crate::settings::Reading;
-use crate::value::{Bad, Reader, TextGuess, NULL_KEY, REQUIRED, UTF8};
+use crate::value::{Bad, Reader, TextGuess, ERROR_CELL, NULL_KEY, REQUIRED, UTF8};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::*;
 use elver_sdk::rows::Column;
@@ -449,7 +449,7 @@ impl<F: Format> Work<'_, F> {
     /// Why a value was refused.
     fn refused(&self, column: usize, why: &str) -> String {
         let reader = &self.stream.readers[column];
-        if reader.strict && ![UTF8, NULL_KEY, REQUIRED].contains(&why) {
+        if reader.strict && ![UTF8, NULL_KEY, REQUIRED, ERROR_CELL].contains(&why) {
             format!("{why}; its type was worked out from the first rows, use types to set another")
         } else {
             why.into()
