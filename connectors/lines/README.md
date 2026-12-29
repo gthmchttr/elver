@@ -124,6 +124,7 @@ and `country` is a column. `partitions: false` turns this off.
 | `stream` | | load everything as one stream with this name |
 | `partitions` | `true` | folders like `country=IN` are a column `country` |
 | `types` | | column types, see below |
+| `infer_types` | `true` | work out the types that are not set; if `false` they are text |
 | `sample_rows` | `10000` | rows of each stream looked at for that; `0` for all |
 | `key` | | the columns that identify a row, needed to merge into a destination |
 

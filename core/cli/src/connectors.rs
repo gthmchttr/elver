@@ -207,8 +207,8 @@ impl Scrub {
     pub fn new<'a>(settings: impl IntoIterator<Item = &'a serde_json::Value>) -> Self {
         fn collect(name: &str, v: &serde_json::Value, out: &mut Vec<(String, String)>) {
             match v {
-                // Names of types are in many messages, and hide nothing.
-                _ if name == "types" => {}
+                // Types, formats and names of streams are in many messages, and hide nothing.
+                _ if ["types", "format", "stream"].contains(&name) => {}
                 // Files are what messages are about. The address of a database is not one, and the
                 // query of a web address may have a login.
                 serde_json::Value::String(s) if name == "path" && !s.contains("://") => {}
@@ -323,6 +323,12 @@ mod tests {
 
     fn scrub(settings: serde_json::Value) -> Scrub {
         Scrub::new([&settings])
+    }
+
+    #[test]
+    fn formats_and_streams_are_named() {
+        let s = scrub(serde_json::json!({"format": "logfmt", "stream": "orders", "x": "secret"}));
+        assert_eq!(s.apply("orders/1.logfmt: secret"), "orders/1.logfmt: <x>");
     }
 
     #[test]
