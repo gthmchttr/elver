@@ -33,6 +33,9 @@
 //! **Staging tables** are named after the target and the run, with a random part, so that no name is
 //! ever used twice. Taking the lock drops those of other runs for the same target; those of other
 //! targets belong to someone who may be alive.
+//!
+//! **Without transactions** a database needs a [`Target`](crate::Target) of its own. For that,
+//! [`fit`], [`check_history`], [`Numbered`] and [`parse_receipt`] can be used alone.
 
 mod apply;
 mod dialect;
@@ -50,7 +53,7 @@ pub use filter::Where;
 pub use params::{named, positional};
 pub use ranges::{cuts, ranges};
 pub use tally::Tally;
-pub use target::{swap, SqlTarget};
+pub use target::{check_history, fit, parse_receipt, random, swap, Numbered, SqlTarget};
 pub use window::{condition, Cursor};
 
 use crate::protocol::{ColumnType, Field, Schema, SchemaChange, StreamId};

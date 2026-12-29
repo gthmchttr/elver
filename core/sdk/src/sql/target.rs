@@ -205,17 +205,7 @@ impl<D: Dialect> Target for SqlTarget<D> {
         if load.mode != WriteMode::Merge {
             return Ok(writer);
         }
-        if slot.partition >> (63 - ROW_BITS) > 0 {
-            return Err(Error::fatal("too many partitions"));
-        }
-        let index =
-            |k: &String| load.schema.fields.iter().position(|f| f.name == *k).expect("checked");
-        Ok(Box::new(Numbered {
-            writer,
-            keys: load.key.iter().map(index).collect(),
-            next: i64::from(slot.partition) << ROW_BITS,
-            schema: stage.batches,
-        }))
+        Ok(Box::new(Numbered::new(writer, &load, slot, stage.batches)?))
     }
 
     fn commit(&self, spec: &CommitSpec) -> Result<Vec<CommitReceipt>> {
@@ -771,7 +761,7 @@ fn relax(new: &Schema, old: &Schema) -> (Vec<SchemaChange>, Schema) {
 }
 
 /// Different every time, in every process.
-pub(super) fn random() -> u64 {
+pub fn random() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
@@ -787,8 +777,8 @@ pub fn swap(db: &mut impl Dialect, new: &Table, target: &Table) -> Result<()> {
     db.swap(new, target)
 }
 
-/// One row of [`Inner::receipt_columns`].
-pub(super) fn parse_receipt(row: Vec<Option<String>>, table: &str) -> Result<CommitReceipt> {
+/// A receipt from its run, chunk, `last`, rows and state as text.
+pub fn parse_receipt(row: Vec<Option<String>>, table: &str) -> Result<CommitReceipt> {
     let bad = || Error::fatal(format!("table {table} contains an unreadable receipt"));
     let row: Option<Vec<String>> = row.into_iter().collect();
     let row = <[String; 5]>::try_from(row.ok_or_else(bad)?).map_err(|_| bad())?;
@@ -839,7 +829,7 @@ fn check_columns(db: &impl Dialect, load: &StreamLoad) -> Result<()> {
 }
 
 /// A history has one row per change, a table one per key. Mixing them would corrupt either.
-fn check_history(load: &StreamLoad, now: &Schema, label: &str) -> Result<()> {
+pub fn check_history(load: &StreamLoad, now: &Schema, label: &str) -> Result<()> {
     let is_history = column(now, DELETED).is_some();
     let wants_history = load.changes && load.mode == WriteMode::Append;
     if is_history == wants_history {
@@ -864,7 +854,7 @@ fn same_columns(a: &Schema, b: &Schema) -> bool {
 
 /// Those `allowed` changes that `now` still needs, and the schema after them. Changes stay in the
 /// plan of every chunk, so most are already done. Fails if `want` would not fit even then.
-fn fit(
+pub fn fit(
     want: &Schema,
     now: &Schema,
     allowed: &[SchemaChange],
@@ -908,12 +898,32 @@ fn null_key(column: &str) -> Error {
     Error::new(ErrorClass::BadData, why)
 }
 
-/// Adds each row's position, and refuses null keys before a whole load is wasted on them.
-struct Numbered {
+/// A writer for a merge: adds each row's position as a last column, and refuses null keys before a
+/// whole load is wasted on them.
+pub struct Numbered {
     writer: Box<dyn StageWriter>,
     keys: Vec<usize>,
     next: i64,
     schema: SchemaRef,
+}
+
+impl Numbered {
+    /// `schema` is that of the batches `writer` receives, with the position. The key must be in the
+    /// load.
+    pub fn new(
+        writer: Box<dyn StageWriter>,
+        load: &StreamLoad,
+        slot: Slot,
+        schema: SchemaRef,
+    ) -> Result<Self> {
+        if slot.partition >> (63 - ROW_BITS) > 0 {
+            return Err(Error::fatal("too many partitions"));
+        }
+        let index =
+            |k: &String| load.schema.fields.iter().position(|f| f.name == *k).expect("checked");
+        let keys = load.key.iter().map(index).collect();
+        Ok(Self { writer, keys, next: i64::from(slot.partition) << ROW_BITS, schema })
+    }
 }
 
 impl StageWriter for Numbered {
