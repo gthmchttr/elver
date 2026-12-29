@@ -30,7 +30,7 @@ For Linux and, [after version 0.1.0](docs/releasing.md#where-it-runs), macOS, on
 ## Build
 ```sh
 (cd core && cargo build --release --locked)
-for c in csv json parquet arrow duckdb mysql postgres sqlite sqlserver; do (cd connectors/$c && cargo build --release --locked); done
+for c in csv json parquet arrow avro duckdb mysql postgres sqlite sqlserver; do (cd connectors/$c && cargo build --release --locked); done
 ```
 On a Mac this needs the command line tools: `xcode-select --install`.
 
