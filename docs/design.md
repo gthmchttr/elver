@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, lines (fixed-width and logfmt), Parquet, Arrow, Avro, Excel, Postgres, MySQL (also for MariaDB), SQL Server, SQLite and DuckDB each have a connector that is both source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, lines (fixed-width and logfmt), Parquet, Arrow, Avro, Excel, Postgres, MySQL (also for MariaDB), SQL Server, ClickHouse, SQLite and DuckDB each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, Windows.
 
@@ -73,7 +73,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 
 | Sink | Replace | Append | Merge |
 |---|---|---|---|
-| Postgres, DuckDB, SQLite, MySQL, SQL Server | yes | yes | yes |
+| Postgres, DuckDB, SQLite, MySQL, SQL Server, ClickHouse | yes | yes | yes |
 | CSV/JSON/lines/Parquet/Arrow/Avro/Excel directory | yes | yes, as new files | refused |
 | CSV/JSON/lines/Parquet/Arrow/Avro/Excel single file | yes | refused | refused |
 | The same to standard output | at most once | refused | refused |
@@ -111,6 +111,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **MySQL and MariaDB change capture:** the binary log, read as a replica would. The server keeps no slot for a reader, so the position proves itself: the time of the log file and the checksum of the last event must be the same. Rows are decoded with the columns they had when they were written; what the log leaves open is a lost position. Needs `binlog_format=ROW`.
 - **SQL Server:** bulk load into staging tables, then one transaction for tables, rows and receipts, as DDL can be rolled back there. Values go through a temporary table with limited columns, because that costs the server less than loading `(max)` columns. Merge is `DELETE`, `UPDATE` and `INSERT`, not `MERGE`. The library `tiberius` runs without its runtime and its encryption: both sides agree on TLS inside the protocol's own packets, which `wire.rs` does with core's TLS, so that `sslmode` means the same as everywhere.
 - **SQL Server change capture:** Change Tracking, which knows the keys that changed, joined to the table in one snapshot. The position holds what the table looked like, because the server does not log `TRUNCATE`, new columns with values or a restored backup. It needs no job, unlike Change Data Capture.
+- **ClickHouse:** no transactions, but moving a partition and exchanging two tables are one step each. A load is staged, then its receipt is written as `prepared` with a plan of such steps, and whoever takes the lock next finishes the plan. Append moves partitions; replace and merge build a table and exchange it. What was done shows in the staging table and in a mark in the comment of the table, never in the absence of something. The lock is a lease, and whoever takes it over first stops the queries of the last holder. The connector speaks HTTP itself, and rows travel as Arrow.
 - **SQLite:** one writer, one transaction.
 - **SQLite and DuckDB** keep no change log, so resuming is a declared limit there; use a cursor.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.

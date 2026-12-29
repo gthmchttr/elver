@@ -73,6 +73,19 @@ environment = { MARIADB_ROOT_PASSWORD = "secret" }
 args = ["--local-infile=ON", "--max-connections=500", "--log-bin", "--binlog-format=ROW", "--server-id=1"]
 
 [[connector]]
+name = "clickhouse"
+path = "connectors/clickhouse"
+
+[[connector.service]]
+image = "clickhouse/clickhouse-server"
+versions = ["26.8", "26.12"]
+port = 8123
+variable = "ELVER_TEST_CLICKHOUSE"
+url = "clickhouse://default:secret@127.0.0.1:8123"
+ready = ["clickhouse-client", "--host", "127.0.0.1", "--password", "secret", "--query", "SELECT 1"]
+environment = { CLICKHOUSE_PASSWORD = "secret", CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT = "1" }
+
+[[connector]]
 name = "sqlserver"
 path = "connectors/sqlserver"
 
