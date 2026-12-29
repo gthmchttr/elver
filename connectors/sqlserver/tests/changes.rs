@@ -242,6 +242,29 @@ fn a_key_that_is_written_differently_and_changes_again() {
     }
 }
 
+/// The server plans other ways to put many changes together.
+#[test]
+fn many_keys_that_are_written_differently_and_change_again() {
+    let db = tracked("k varchar(20) NOT NULL PRIMARY KEY, v int");
+    let rows = "SELECT TOP (50000) CONCAT('k', ROW_NUMBER() OVER (ORDER BY (SELECT 1))), 1 \
+                FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b";
+    db.run(&format!("INSERT INTO t {rows}"));
+    let position = start(&db);
+    db.run(
+        "UPDATE t SET k = UPPER(k);\nINSERT INTO t VALUES ('z', 1);\n\
+         UPDATE t SET v = 2 WHERE k <> 'z'",
+    );
+    let got = resume(&db, &position, Some(1)).unwrap();
+    let old = |r: &&Row| {
+        let Cell::Text(key) = &r[0] else { panic!("{r:?}") };
+        r[2] == Cell::Bool(true) && key.starts_with('k')
+    };
+    assert!(got.end.more);
+    assert_eq!((got.rows.len(), got.rows.iter().filter(old).count()), (50_001, 50_000));
+    let got = resume(&db, &got.end.position, None).unwrap();
+    assert_eq!((got.rows.len(), got.rows.iter().filter(old).count()), (50_000, 0));
+}
+
 #[test]
 fn whatever_breaks_the_log_is_noticed() {
     let columns = "id int PRIMARY KEY, v int";

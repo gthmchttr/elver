@@ -412,11 +412,16 @@ impl Since {
         let of = |alias: &str, c: &Column| format!("{alias}.{}", quote(&c.name));
         let first = quote(relation.primary_key.first().ok_or_else(garbled)?);
         let (table, same) = (relation.table.sql(), same_key(relation));
+        // Without its operation, the server puts the changes of a key together in any order, and
+        // shows any way to write it.
+        let first_way = |alias: &str| format!("{alias}.SYS_CHANGE_OPERATION IS NOT NULL");
         let from = |join: &str| {
             format!(
                 "FROM CHANGETABLE(CHANGES {table}, {}) AS c {join} JOIN {table} AS t ON {same} \
-                 WHERE c.SYS_CHANGE_VERSION <= {}",
-                self.after, self.upto
+                 WHERE c.SYS_CHANGE_VERSION <= {} AND {}",
+                self.after,
+                self.upto,
+                first_way("c")
             )
         };
         let now = columns.iter().map(|(c, ty)| match is_key(c) {
@@ -456,8 +461,12 @@ impl Since {
                 statements.push(format!(
                     "SELECT {before}, CAST(1 AS bit), CAST({1} AS bigint) * 2 \
                      FROM CHANGETABLE(CHANGES {table}, {0}) AS c \
-                     JOIN CHANGETABLE(CHANGES {table}, {1}) AS t ON {same} WHERE {differs}",
-                    self.after, self.upto
+                     JOIN CHANGETABLE(CHANGES {table}, {1}) AS t ON {same} \
+                     WHERE {2} AND {3} AND ({differs})",
+                    self.after,
+                    self.upto,
+                    first_way("c"),
+                    first_way("t")
                 ));
             }
         }
