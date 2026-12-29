@@ -35,7 +35,6 @@ enum Values<'a> {
 
 pub struct Rows<'a> {
     columns: Vec<(Values<'a>, &'a dyn Array, &'a str)>,
-    rows: usize,
 }
 
 impl<'a> Rows<'a> {
@@ -75,37 +74,27 @@ impl<'a> Rows<'a> {
             };
             (values, a, f.name.as_str())
         });
-        Self { columns: columns.collect(), rows: batch.num_rows() }
-    }
-
-    pub fn len(&self) -> usize {
-        self.rows
+        Self { columns: columns.collect() }
     }
 
     pub fn is_null(&self, column: usize, row: usize) -> bool {
         self.columns[column].1.is_null(row)
     }
 
-    /// Rows with a value that is too long for the library's bulk load.
-    pub fn long(&self) -> Vec<usize> {
-        let mut long = vec![];
-        for (values, ..) in &self.columns {
-            match values {
-                Values::Text(v) if v.value_data().len() > MOST / 2 => {
-                    long.extend((0..self.rows).filter(|&i| {
-                        v.value_length(i) as usize > MOST / 2
-                            && v.value(i).encode_utf16().count() > MOST / 2
-                    }));
+    /// Which of these rows have no text or binary value above this many bytes, and which do.
+    pub fn split(&self, which: Vec<usize>, most: usize) -> (Vec<usize>, Vec<usize>) {
+        let is_long = |i: &usize| {
+            self.columns.iter().any(|(values, ..)| match values {
+                Values::Text(v) => {
+                    // Two bytes for each unit, and most characters have one.
+                    let bytes = v.value_length(*i) as usize;
+                    bytes > most / 2 && v.value(*i).encode_utf16().count() > most / 2
                 }
-                Values::Binary(v) if v.value_data().len() > MOST => {
-                    long.extend((0..self.rows).filter(|&i| v.value_length(i) as usize > MOST));
-                }
-                _ => {}
-            }
-        }
-        long.sort_unstable();
-        long.dedup();
-        long
+                Values::Binary(v) => v.value_length(*i) as usize > most,
+                _ => false,
+            })
+        };
+        which.into_iter().partition(|i| !is_long(i))
     }
 
     pub fn row(&self, i: usize) -> Result<TokenRow<'a>> {
@@ -123,8 +112,6 @@ const NOT_FINITE: &str = "SQL Server has no NaN and no infinity";
 const YEAR: &str = "SQL Server has the years 1 to 9999";
 const TOO_LONG: &str = "one value may have at most 2 GB";
 
-/// The most bytes of a value in a bulk load.
-const MOST: usize = 65_535;
 /// Texts have two bytes for most characters.
 const LONGEST: usize = (1 << 30) - 1;
 

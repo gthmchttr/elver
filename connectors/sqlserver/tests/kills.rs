@@ -240,7 +240,7 @@ impl Worker<'_> {
         let (least, most) = match self.server {
             Some(server) if server.storm => (1, 5),
             Some(_) => (10_000, 15_000),
-            None => (1, 1500),
+            None => (1, 6000),
         };
         let mut one = |random: &mut Random| {
             let rows = least + random.below(most - least);

@@ -63,7 +63,7 @@ impl Sink for SqlServerSink {
             is_lazy,
             ignores_case,
             locks: vec![],
-            tallies: HashMap::new(),
+            stages: HashMap::new(),
             cancel: cancel.clone(),
             _guard: guard,
         };
@@ -85,9 +85,18 @@ struct Db {
     locks: Vec<String>,
     /// For the staging tables made over this very connection. Whatever restarts the server ends the
     /// connection too, and these with it.
-    tallies: HashMap<Table, Arc<Mutex<Tally>>>,
+    stages: HashMap<Table, Arc<Staged>>,
     cancel: Cancel,
     _guard: HookGuard,
+}
+
+/// What lanes share about a staging table.
+#[derive(Default)]
+struct Staged {
+    tally: Mutex<Tally>,
+    /// Held while moving rows into it, which wants the table alone. Two that begin at the same time
+    /// would keep each other from that.
+    turn: Mutex<()>,
 }
 
 fn poisoned() -> Error {
@@ -138,8 +147,8 @@ impl Db {
     }
 
     fn tally(&self, table: &Table) -> Result<Option<u64>> {
-        let Some(tally) = self.tallies.get(table) else { return Ok(None) };
-        Ok(tally.lock().map_err(|_| poisoned())?.rows())
+        let Some(stage) = self.stages.get(table) else { return Ok(None) };
+        Ok(stage.tally.lock().map_err(|_| poisoned())?.rows())
     }
 
     /// Reads each value as what the column of the target holds, or fails if one would change on the
@@ -355,18 +364,20 @@ impl Dialect for Db {
     }
 
     fn writer(&mut self, stage: &Stage, _: Slot, cancel: &Cancel) -> Result<Box<dyn StageWriter>> {
-        let tally = self.tallies.get(&stage.table).cloned();
-        if let Some(tally) = &tally {
-            tally.lock().map_err(|_| poisoned())?.start();
-        }
-        let connection = Connection::open(&self.settings, cancel)?;
+        let staged = self.stages.get(&stage.table).cloned();
+        let staged = staged.ok_or_else(|| Error::fatal("the staging table is not there"))?;
+        staged.tally.lock().map_err(|_| poisoned())?.start();
+        let mut connection = Connection::open(&self.settings, cancel)?;
         let guard = connection.cut_on(cancel)?;
+        let short = table::create_short(SHORT, &catalog::find(&mut connection, &stage.table)?);
         Ok(Box::new(Lane {
             connection,
             table: bracketed(&stage.table),
             schema: stage.schema.clone(),
             rows: 0,
-            tally,
+            staged,
+            short,
+            waiting: None,
             cancel: cancel.clone(),
             _guard: guard,
         }))
@@ -441,7 +452,7 @@ impl Dialect for Db {
             let sql = table::create_stage(stage, target.as_ref());
             self.connection.batch(&sql)?;
         }
-        self.tallies.insert(stage.table.clone(), Arc::default());
+        self.stages.insert(stage.table.clone(), Arc::default());
         Ok(())
     }
 
@@ -661,30 +672,73 @@ impl Dialect for Db {
     }
 }
 
-/// Writes into a staging table.
+/// Writes into a staging table. The server takes several times as long to load a column without a
+/// limit as one with a limit, or to copy the one to the other. So rows with short values take the
+/// way through a temporary table.
 struct Lane {
     connection: Connection,
     table: String,
     schema: Schema,
     rows: u64,
-    tally: Option<Arc<Mutex<Tally>>>,
+    staged: Arc<Staged>,
+    /// Makes the temporary table. `None` if all columns have limits anyway.
+    short: Option<String>,
+    /// Rows in it, once it was made.
+    waiting: Option<u64>,
     cancel: Cancel,
     _guard: HookGuard,
+}
+
+/// The temporary table of a lane. Only its connection sees it, and it ends with that.
+const SHORT: &str = "#_elver_short";
+/// For fewer rows at a time it is not worth it.
+const MANY: usize = 1000;
+/// How many rows wait there at most, except for one batch.
+const WAITING: u64 = 200_000;
+
+impl Lane {
+    /// Moves what waits.
+    fn flush(&mut self) -> Result<()> {
+        let Some(waiting @ 1..) = self.waiting else { return Ok(()) };
+        let _turn = self.staged.turn.lock().map_err(|_| poisoned())?;
+        let (table, connection) = (&self.table, &mut self.connection);
+        let sql = format!("INSERT INTO {table} WITH (TABLOCK) SELECT * FROM {SHORT}");
+        let moved = connection.execute(&sql, &[])?;
+        if moved != waiting {
+            return Err(Error::fatal(format!("{waiting} rows were loaded, but {moved} moved")));
+        }
+        connection.batch(&format!("TRUNCATE TABLE {SHORT}"))?;
+        self.waiting = Some(0);
+        Ok(())
+    }
 }
 
 impl StageWriter for Lane {
     fn write(&mut self, batch: RecordBatch) -> Result<()> {
         self.cancel.check()?;
         let rows = Rows::new(&batch, &self.schema);
-        self.connection.load(&self.table, &rows)?;
+        let mut rest: Vec<_> = (0..batch.num_rows()).collect();
+        if let Some(create) = self.short.as_ref().filter(|_| rest.len() >= MANY) {
+            let short;
+            (short, rest) = rows.split(rest, table::SHORT);
+            if self.waiting.is_none() {
+                self.connection.batch(create)?;
+            }
+            let more = short.len() as u64;
+            self.connection.load(SHORT, &rows, short)?;
+            self.waiting = Some(self.waiting.unwrap_or(0) + more);
+        }
+        self.connection.load(&self.table, &rows, rest)?;
         self.rows += batch.num_rows() as u64;
-        Ok(())
+        match self.waiting {
+            Some(WAITING..) => self.flush(),
+            _ => Ok(()),
+        }
     }
 
-    fn finish(self: Box<Self>) -> Result<u64> {
-        if let Some(tally) = &self.tally {
-            tally.lock().map_err(|_| poisoned())?.finish(self.rows);
-        }
+    fn finish(mut self: Box<Self>) -> Result<u64> {
+        self.flush()?;
+        self.staged.tally.lock().map_err(|_| poisoned())?.finish(self.rows);
         Ok(self.rows)
     }
 }

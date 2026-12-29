@@ -18,6 +18,8 @@ use tiberius::{AuthMethod, Client, ColumnData, Config, Query, QueryItem, SqlBulk
 
 /// The most that a packet can hold. The server may choose less.
 const PACKET: u32 = 32_767;
+/// The most bytes of a value that the library's bulk load takes.
+const LONGEST_IN_BULK: usize = 65_535;
 /// Where the SQL Server Browser listens.
 const BROWSER: u16 = 1434;
 /// The number of the error for a database that cannot be used.
@@ -242,20 +244,20 @@ impl Connection {
         Ok(self.query(sql, params)?.into_iter().flatten().next().flatten())
     }
 
-    /// Adds rows to a table whose columns are in the same order, and have the types that new columns
-    /// get. `table` is as in [`bracketed`](crate::catalog::bracketed). After a failure some may be
-    /// there, and the connection is lost.
-    pub fn load(&mut self, table: &str, rows: &Rows) -> Result<()> {
+    /// Adds some of the rows to a table whose columns are in the same order, and have the types that
+    /// new columns get. `table` is as in [`bracketed`](crate::catalog::bracketed). After a failure
+    /// some may be there, and the connection is lost.
+    pub fn load(&mut self, table: &str, rows: &Rows, which: Vec<usize>) -> Result<()> {
         self.usable()?;
-        let long = rows.long();
-        let done = self.bulk(table, rows, &long).and_then(|()| self.insert(table, rows, &long));
+        let (short, long) = rows.split(which, LONGEST_IN_BULK);
+        let done = self.bulk(table, rows, &short).and_then(|()| self.insert(table, rows, &long));
         // The server may still wait for more.
         self.lost |= done.is_err();
         done
     }
 
-    fn bulk(&mut self, table: &str, rows: &Rows, without: &[usize]) -> Result<()> {
-        let expected = (rows.len() - without.len()) as u64;
+    fn bulk(&mut self, table: &str, rows: &Rows, which: &[usize]) -> Result<()> {
+        let expected = which.len() as u64;
         if expected == 0 {
             return Ok(());
         }
@@ -264,8 +266,8 @@ impl Connection {
         let done = wait(async {
             let mut load =
                 self.client.bulk_insert_with_options(table, &["*"], options, &[]).await?;
-            for i in (0..rows.len()).filter(|i| without.binary_search(i).is_err()) {
-                match rows.row(i) {
+            for i in which {
+                match rows.row(*i) {
                     Ok(row) => load.send(row).await?,
                     Err(e) => {
                         problem = Some(e);

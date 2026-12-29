@@ -71,6 +71,25 @@ fn create_without_key(stage: &Stage) -> String {
     format!("CREATE TABLE {} ({})", stage.table.sql(), columns.join(", "))
 }
 
+/// The most bytes of a value that has a limit. The server allows twice as many, but the library then
+/// says that a text has none.
+pub const SHORT: usize = 4000;
+
+/// Makes a temporary table like this one, for rows whose values all have at most [`SHORT`] bytes.
+/// `None` if that would make no difference.
+pub fn create_short(name: &str, relation: &Relation) -> Option<String> {
+    let column = |c: &Column| {
+        let has_limit = !["varchar", "nvarchar", "varbinary"].contains(&&*c.kind) || c.length >= 0;
+        let length = if has_limit { c.length } else { SHORT as i32 };
+        let ty = full_type(&Column { length, ..c.clone() });
+        let null = if c.nullable { "NULL" } else { "NOT NULL" };
+        (format!("{} {ty} {null}", quote(&c.name)), has_limit)
+    };
+    let (columns, have_limits): (Vec<_>, Vec<_>) = relation.columns.iter().map(column).unzip();
+    let differs = have_limits.contains(&false);
+    differs.then(|| format!("CREATE TABLE {name} ({})", columns.join(", ")))
+}
+
 /// Whether the server can keep the rows of this table in the order of its key.
 pub fn fits_index(relation: &Relation, key: &[String]) -> bool {
     let of_key = relation.columns.iter().filter(|c| key.contains(&c.name));

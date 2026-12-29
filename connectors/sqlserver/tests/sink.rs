@@ -334,6 +334,49 @@ fn everything_read_from_the_server_can_be_written_back() {
     }
 }
 
+/// Rows go to the server in one of three ways, by the length of their values. The lengths here are
+/// those around which that changes.
+#[test]
+fn rows_with_long_and_short_values_stay_what_they_are() {
+    let db = Database::new();
+    let columns = [
+        ("id", T::Int64),
+        ("a", T::Text),
+        ("b", T::Binary),
+        ("c", T::NumericText),
+        ("d", T::Timestamp { utc: true }),
+    ];
+    let table = TableDef::new("t", &columns, &["id"]);
+    let lengths = [0, 1, 1999, 2000, 2001, 3999, 4000, 4001, 32_767, 32_768, 70_000];
+    let rows: Vec<Row> = (0..3000_i64)
+        .map(|i| {
+            // Most are short, and some are long in one column or in both.
+            let long = |n: i64| if i % n == 0 { lengths[(i / n) as usize % 11] } else { 5 };
+            let letter = ["a", "\u{e9}", "\u{1d11e}", " "][i as usize % 4];
+            let text = letter.repeat(long(7)) + &format!("{i}")[..(i % 2) as usize];
+            vec![
+                Cell::Int(i),
+                if i % 13 == 0 { Cell::Null } else { Cell::text(text) },
+                if i % 17 == 0 { Cell::Null } else { Cell::Bytes(vec![i as u8; long(11)]) },
+                Cell::text(format!("{i}.{}", "5".repeat(i as usize % 50 + 1))),
+                Cell::Int(i * 1_000_001),
+            ]
+        })
+        .collect();
+    for (mode, run) in [(Replace, "r1"), (Merge, "r2"), (Replace, "r3")] {
+        put(&db, &table, &rows, mode, run).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        let source = connector(Role::Source, &db.settings());
+        open(&source, &["t"], None, ReadMode::Table).unwrap();
+        let plan = driver::plan(&source, 0, driver::spec(1)).unwrap();
+        let mut found = driver::read(&source, 0, &plan).unwrap().0;
+        found.sort_by_key(|r| if let Cell::Int(id) = r[0] { id } else { panic!("no number") });
+        assert_eq!(found.len(), rows.len());
+        let differs = found.iter().zip(&rows).find(|(a, b)| a != b);
+        assert!(differs.is_none(), "{mode:?}: row {:?}", differs.map(|(_, b)| &b[0]));
+        assert_eq!(leftovers(&db), []);
+    }
+}
+
 #[test]
 fn keys_that_are_the_same_for_the_target_are_refused_or_found() {
     let table = TableDef::new("t", &[("k", T::Text), ("v", T::Int64)], &["k"]);
