@@ -1,13 +1,13 @@
 //! GeoParquet metadata: the `geo` key in a file's key-value metadata, and the WKB geometries it
-//! describes. Geometries themselves stay `binary`; this only recognises, checks and writes the
-//! metadata, so other programs know which column holds them and where they are.
+//! describes. Geometries themselves stay `binary`; this only writes the metadata, so other programs
+//! know which column holds them and where they are.
 //!
 //! WKB is parsed by hand. All that is needed is the type of each geometry and the box around its
 //! coordinates, and a dependency for that would be heavier than the parser.
 
 use serde_json::{json, Map, Value};
 
-/// The metadata version written. Reading accepts any version whose shape is this one.
+/// The metadata version written.
 pub const VERSION: &str = "1.1.0";
 
 /// What the sink is told: which column holds WKB geometries, and in which coordinate system.
@@ -23,6 +23,8 @@ pub struct Geometry {
 #[derive(Debug, Default)]
 pub struct Seen {
     types: Vec<String>,
+    /// Whether any has measures. The metadata has no names for those.
+    measured: bool,
     /// `[min x, min y, max x, max y]`, if any geometry had a coordinate that is a number.
     bbox: Option<[f64; 4]>,
     /// `[min z, max z]`, if any coordinate had a height that is a number.
@@ -37,10 +39,24 @@ impl Seen {
         if reader.at != wkb.len() {
             return Err("bytes follow the geometry".into());
         }
+        self.kind(name);
+        Ok(())
+    }
+
+    fn kind(&mut self, name: String) {
         if !self.types.contains(&name) {
             self.types.push(name);
         }
-        Ok(())
+    }
+
+    /// What another lane has seen.
+    pub fn merge(&mut self, other: Seen) {
+        other.types.into_iter().for_each(|name| self.kind(name));
+        self.measured |= other.measured;
+        if let Some([min_x, min_y, max_x, max_y]) = other.bbox {
+            self.coordinate(min_x, min_y, other.z.map(|z| z[0]));
+            self.coordinate(max_x, max_y, other.z.map(|z| z[1]));
+        }
     }
 
     fn coordinate(&mut self, x: f64, y: f64, z: Option<f64>) {
@@ -64,7 +80,9 @@ impl Seen {
     pub fn metadata(&self, geometry: &Geometry) -> Value {
         let mut column = Map::new();
         column.insert("encoding".into(), json!("WKB"));
-        column.insert("geometry_types".into(), json!(self.types));
+        // An empty list says that the types are not known.
+        let types: &[String] = if self.measured { &[] } else { &self.types };
+        column.insert("geometry_types".into(), json!(types));
         if let Some(crs) = &geometry.crs {
             column.insert("crs".into(), crs.clone());
         }
@@ -133,23 +151,17 @@ impl Reader<'_> {
             _ => return Err("the byte order is neither 0 nor 1".into()),
         };
         let code = self.u32(little)?;
-        // EWKB puts flags above the type and may add a coordinate system, which the file's
-        // metadata already says. ISO WKB adds 1000 for Z, 2000 for M and 3000 for both.
-        let (mut z, mut m) = (code & 0x8000_0000 != 0, code & 0x4000_0000 != 0);
-        if code & 0x2000_0000 != 0 {
-            self.u32(little)?;
+        // EWKB puts flags above the type, and may add a coordinate system that `crs` contradicts.
+        if code & 0xe000_0000 != 0 {
+            return Err("it is EWKB, and GeoParquet holds ISO WKB, which PostGIS gives with \
+                        ST_AsBinary"
+                .into());
         }
-        let mut kind = code & 0x1fff_ffff;
-        if kind >= 1000 {
-            if kind >= 4000 {
-                return Err(format!("geometry type {kind} is not one WKB has"));
-            }
-            (z, m) = (kind / 1000 % 2 == 1, kind >= 2000);
-            kind %= 1000;
-        }
-        let Some(name) = NAMES.get(kind.wrapping_sub(1) as usize) else {
-            return Err(format!("geometry type {kind} is not one WKB has"));
-        };
+        // ISO WKB adds 1000 for Z, 2000 for M and 3000 for both.
+        let (kind, z, m) = (code % 1000, matches!(code / 1000, 1 | 3), code >= 2000);
+        let name = NAMES.get(kind.wrapping_sub(1) as usize).filter(|_| code < 4000);
+        let name = name.ok_or_else(|| format!("geometry type {code} is not one WKB has"))?;
+        seen.measured |= m;
         let dims = 2 + usize::from(z) + usize::from(m);
         match kind {
             1 => self.coordinate(little, dims, z, seen)?,
@@ -165,13 +177,7 @@ impl Reader<'_> {
                 }
             }
         }
-        let suffix = match (z, m) {
-            (true, true) => " ZM",
-            (true, false) => " Z",
-            (false, true) => " M",
-            (false, false) => "",
-        };
-        Ok(format!("{name}{suffix}"))
+        Ok(format!("{name}{}", if z { " Z" } else { "" }))
     }
 
     fn count(&mut self, little: bool) -> Result<u32, String> {
@@ -212,62 +218,6 @@ impl Reader<'_> {
     }
 }
 
-/// Checks the `geo` metadata of a file being read, lightly: that it has the shape GeoParquet
-/// says, and that the columns it names are there and hold what it says they hold. `columns` is
-/// each column of the file and whether it is binary. The geometries are still loaded as binary.
-pub fn check(metadata: &str, columns: &[(&str, bool)]) -> Result<(), String> {
-    let held: Value = serde_json::from_str(metadata).map_err(|_| "geo metadata is not JSON")?;
-    let held = held.as_object().ok_or("geo metadata is not an object")?;
-    if !held.get("version").is_some_and(Value::is_string) {
-        return Err("geo metadata has no version".into());
-    }
-    let primary = held
-        .get("primary_column")
-        .and_then(Value::as_str)
-        .ok_or("geo metadata has no primary_column")?;
-    let described =
-        held.get("columns").and_then(Value::as_object).ok_or("geo metadata has no columns")?;
-    if !described.contains_key(primary) {
-        return Err(format!("geo metadata does not describe its primary column {primary:?}"));
-    }
-    for (name, column) in described {
-        let column = column.as_object().ok_or("a geo column is not an object")?;
-        let encoding =
-            column.get("encoding").and_then(Value::as_str).ok_or("a geo column has no encoding")?;
-        let Some(binary) = columns.iter().find(|(held, _)| held == name).map(|(_, b)| *b) else {
-            return Err(format!("geo metadata names column {name:?}, which the file has not"));
-        };
-        match encoding {
-            "WKB" if !binary => {
-                return Err(format!("geo column {name:?} holds WKB but is not binary"))
-            }
-            // GeoParquet 1.1 also has points as a struct of x and y. Those load as json.
-            "WKB" | "point" => {}
-            other => return Err(format!("geo column {name:?} has encoding {other:?}")),
-        }
-        if let Some(types) = column.get("geometry_types") {
-            let known = types.as_array().is_some_and(|types| types.iter().all(Value::is_string));
-            if !known {
-                return Err(format!("geo column {name:?} has geometry_types that are not names"));
-            }
-        }
-        if let Some(bbox) = column.get("bbox") {
-            let known = bbox.as_array().is_some_and(|bbox| {
-                matches!(bbox.len(), 4 | 6) && bbox.iter().all(Value::is_number)
-            });
-            if !known {
-                return Err(format!("geo column {name:?} has a bbox that is not 4 or 6 numbers"));
-            }
-        }
-        if let Some(crs) = column.get("crs") {
-            if !crs.is_object() && !crs.is_null() {
-                return Err(format!("geo column {name:?} has a crs that is not PROJJSON"));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The `geo` metadata of several parts of one file, as one: the types and the box of all of
 /// them. Parts of a load were written with the same settings, so they agree on the rest. If they
 /// do not, the first one's metadata is kept as it is.
@@ -275,7 +225,7 @@ pub fn joined(parts: &[Value]) -> Option<Value> {
     let mut held = parts.first()?.clone();
     let primary = held.get("primary_column")?.as_str()?.to_string();
     let mut types: Vec<Value> = vec![];
-    let mut bbox: Option<Vec<f64>> = None;
+    let (mut bbox, mut unknown) = (None::<Vec<f64>>, false);
     for part in parts {
         if part.get("primary_column").and_then(Value::as_str) != Some(&primary) {
             return Some(held);
@@ -284,6 +234,8 @@ pub fn joined(parts: &[Value]) -> Option<Value> {
             return Some(held);
         };
         if let Some(names) = column.get("geometry_types").and_then(Value::as_array) {
+            // A part without types and without a box has no geometries.
+            unknown |= names.is_empty() && column.get("bbox").is_some();
             for name in names {
                 if !types.contains(name) {
                     types.push(name.clone());
@@ -321,7 +273,7 @@ pub fn joined(parts: &[Value]) -> Option<Value> {
         }
     }
     let column = held.pointer_mut(&format!("/columns/{}", escape(&primary)))?;
-    column["geometry_types"] = json!(types);
+    column["geometry_types"] = if unknown { json!([]) } else { json!(types) };
     match bbox {
         Some(bbox) => column["bbox"] = json!(bbox),
         None => {
@@ -393,29 +345,45 @@ mod tests {
         let polygon = wkb(3, &[1u32.to_le_bytes().as_slice(), &ring].concat());
         let multi =
             wkb(4, &[2u32.to_le_bytes().as_slice(), &point(5.0, 5.0), &point(6.0, 6.0)].concat());
-        // A point with a height, ISO style, and one with a measure, EWKB style with a system.
+        // A point with a height.
         let mut body = vec![];
         [1.0f64, 2.0, 30.0].iter().for_each(|v| body.extend(v.to_le_bytes()));
         let high = wkb(1001, &body);
-        let mut measured = vec![1];
-        measured.extend((1u32 | 0x4000_0000 | 0x2000_0000).to_le_bytes());
-        measured.extend(4326u32.to_le_bytes());
-        [7.0f64, 8.0, 9.0].iter().for_each(|v| measured.extend(v.to_le_bytes()));
         // Big-endian, as some programs write it.
         let mut big = vec![0];
         big.extend(1u32.to_be_bytes());
         big.extend(10.0f64.to_be_bytes());
         big.extend((-1.0f64).to_be_bytes());
-        let seen = seen(&[line, polygon, multi, high, measured, big]);
+        let seen = seen(&[line, polygon, multi, high, big]);
         let geometry = Geometry { column: "g".into(), crs: Some(json!({"type": "GeographicCRS"})) };
         let held = seen.metadata(&geometry);
         let column = &held["columns"]["g"];
         assert_eq!(
             column["geometry_types"],
-            json!(["LineString", "Polygon", "MultiPoint", "Point Z", "Point M", "Point"])
+            json!(["LineString", "Polygon", "MultiPoint", "Point Z", "Point"])
         );
-        assert_eq!(column["bbox"], json!([0.0, -1.0, 30.0, 10.0, 8.0, 30.0]));
+        assert_eq!(column["bbox"], json!([0.0, -1.0, 30.0, 10.0, 6.0, 30.0]));
         assert_eq!(column["crs"], json!({"type": "GeographicCRS"}));
+    }
+
+    #[test]
+    fn measures_have_no_type_name() {
+        let numbers = |held: &[f64]| held.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let geometry = Geometry { column: "g".into(), crs: None };
+        let column = |seen: &Seen| seen.metadata(&geometry)["columns"]["g"].clone();
+        let mut all = seen(&[point(0.0, 0.0)]);
+        all.merge(seen(&[wkb(3001, &numbers(&[7.0, 8.0, 9.0, 100.0]))]));
+        assert_eq!(column(&all)["geometry_types"], json!([]));
+        assert_eq!(column(&all)["bbox"], json!([0.0, 0.0, 9.0, 7.0, 8.0, 9.0]));
+        // A measure is not a height.
+        let flat = seen(&[wkb(2001, &numbers(&[7.0, 8.0, 9.0]))]);
+        assert_eq!(column(&flat)["bbox"], json!([7.0, 8.0, 7.0, 8.0]));
+        // Nor are the types known of a file that has such a part, unlike one of only nulls.
+        let points = seen(&[point(0.0, 0.0)]).metadata(&geometry);
+        let types =
+            |parts: &[Value]| joined(parts).unwrap()["columns"]["g"]["geometry_types"].clone();
+        assert_eq!(types(&[points.clone(), flat.metadata(&geometry)]), json!([]));
+        assert_eq!(types(&[points, Seen::default().metadata(&geometry)]), json!(["Point"]));
     }
 
     #[test]
@@ -426,6 +394,8 @@ mod tests {
             point(1.0, 2.0)[..10].to_vec(),
             [point(1.0, 2.0), vec![0]].concat(),
             wkb(8, &[]),
+            wkb(4001, &point(1.0, 2.0)[5..]),
+            wkb(1 | 0x2000_0000, &[&4326u32.to_le_bytes(), &point(1.0, 2.0)[5..]].concat()),
             wkb(2, &u32::MAX.to_le_bytes()),
             point(f64::INFINITY, 0.0),
         ];
@@ -438,26 +408,6 @@ mod tests {
             deep = wkb(7, &[1u32.to_le_bytes().as_slice(), &deep].concat());
         }
         assert!(Seen::default().add(&deep).is_err());
-    }
-
-    #[test]
-    fn metadata_is_checked_lightly() {
-        let columns = [("id", false), ("geometry", true)];
-        let good = r#"{"version":"1.1.0","primary_column":"geometry","columns":
-            {"geometry":{"encoding":"WKB","geometry_types":["Point"],"bbox":[0,0,1,1]}}}"#;
-        assert!(check(good, &columns).is_ok());
-        for bad in [
-            "not json",
-            "{}",
-            r#"{"version":"1.1.0","primary_column":"g","columns":{}}"#,
-            r#"{"version":"1.1.0","primary_column":"id","columns":{"id":{"encoding":"WKB"}}}"#,
-            r#"{"version":"1.1.0","primary_column":"geometry","columns":
-                {"geometry":{"encoding":"WKT"}}}"#,
-            r#"{"version":"1.1.0","primary_column":"geometry","columns":
-                {"geometry":{"encoding":"WKB","bbox":[0,0,1]}}}"#,
-        ] {
-            assert!(check(bad, &columns).is_err(), "{bad}");
-        }
     }
 
     #[test]

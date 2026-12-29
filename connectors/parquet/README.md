@@ -133,14 +133,14 @@ to:
            id: { authority: EPSG, code: 27700 } }
   ```
 
-  It is written as given and never worked out from the coordinates. EWKB values that carry a
-  system of their own are read for their shape; the file's `crs` is the one that counts.
-- Reading a GeoParquet file loads the geometry column as `binary`, like any other. What the
-  file claims is checked: metadata that names a column the file has not, or calls a column
-  that is not binary WKB, is refused. Points stored as a struct of `x` and `y` (the other
-  GeoParquet encoding) load as `json`.
-- The claim is not carried through a load by itself. To write GeoParquet again, set `geometry`
-  on the destination too; the box and kinds are then worked out from the rows that arrive.
+  It is written as given and never worked out from the coordinates.
+- Values are ISO WKB, as `ST_AsBinary` gives in PostGIS. EWKB, which may name a coordinate system of
+  its own, is refused.
+- The metadata has no names for geometries with measures (M). If a file has any, it says that its
+  types are not known.
+- Reading loads geometries as they are stored: WKB as `binary`, the other encodings as `json`. What
+  the file says about them, such as its coordinate system, is not passed on. To write GeoParquet
+  again, set `geometry` on the destination, and `crs` if it is not longitude and latitude.
 
 ### Folders and several files
 

@@ -106,8 +106,7 @@ pub fn sink(config: &Value) -> Result<Writing<Format>> {
             }
             if crs.as_ref().is_some_and(|crs| !crs.is_object()) {
                 return Err(Error::config(
-                    "crs is PROJJSON, an object; leave it out for \
-                                           longitude and latitude",
+                    "crs is PROJJSON, an object; leave it out for longitude and latitude",
                 ));
             }
             Some(Geometry { column, crs })

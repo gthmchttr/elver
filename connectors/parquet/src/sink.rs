@@ -273,7 +273,7 @@ impl sink::Lane for Lane {
         if let Some(geo) = &body.geometry {
             if let Some(from) = geo.from {
                 let column = batch.column(from);
-                let mut seen = geo.seen.lock().unwrap();
+                let mut seen = Seen::default();
                 let mut add = |value: Option<&[u8]>| -> Result<()> {
                     if let Some(value) = value {
                         seen.add(value).map_err(|why| {
@@ -306,6 +306,7 @@ impl sink::Lane for Lane {
                         return Err(Error::fatal(why));
                     }
                 }
+                geo.seen.lock().unwrap().merge(seen);
             }
         }
         let fields = body.schema.fields();

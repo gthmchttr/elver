@@ -480,8 +480,9 @@ fn feature(
     values.clear();
     values.resize(keys.names().len(), MISSING_VALUE);
     let mut wrong: Option<Wrong> = None;
+    // A key without a column is not an error if columns were chosen, so it must not hide one.
     let complain = |wrong: &mut Option<Wrong>, why: String| {
-        if wrong.is_none() {
+        if matches!(wrong, None | Some(Wrong::Issue(Issue::Unknown(_)))) {
             *wrong = Some(Wrong::Geo(why));
         }
     };
@@ -606,6 +607,8 @@ fn feature(
                 } else {
                     values[at] = value;
                 }
+            } else if value.kind != Kind::Null && wrong.is_none() {
+                wrong = Some(Wrong::Issue(Issue::Unknown(name.into())));
             }
         };
     put(

@@ -118,7 +118,8 @@ position is at least two numbers — but ring closure, winding order and longitu
 are not, as much real data breaks them. A feature whose geometry is not a geometry, whose
 properties are not an object or null, or whose id is not text or a number is a rejected row, saved
 whole with `errors: true`. Missing `geometry` or `properties` members are null and no properties;
-foreign members of a feature are left out.
+foreign members of a feature are left out. So is a `crs`, which older files have: coordinates are
+loaded as written, whatever system they are in.
 
 A file may also hold one `Feature`, or one bare geometry (one row, only the geometry column), and
 several such documents may follow each other. A FeatureCollection is read feature by feature, so
@@ -180,10 +181,10 @@ The files can be read back to exactly the same values with the same `types`.
 
 With `format: geojson`, each row is a feature of a FeatureCollection, in `.geojson` files. The
 `geometry` column (the `geometry` setting names another) holds the geometry object as `json` or
-text and is checked before it is written; null, or no such column, is a feature without a
-geometry. A column called `id` becomes the feature id and must be text or a number; every other
-column is a property. Reading such a file back gives the same rows, with a `json` geometry of
-`null` read as no geometry.
+text and is checked before it is written; null is a feature without a geometry, and so is every row
+of a table without a column `geometry`. A column called `id` becomes the feature id and must be text or a number; every other
+column is a property. Reading such a file back gives the same rows. It always has a geometry column,
+and a `json` geometry of `null` is read as no geometry. Rejected rows are saved as `lines`.
 
 - `write: append` adds a file, and needs a folder. With the settings below, it can be several.
 - `write: replace` replaces the file, or everything in the stream's folder. It refuses if someone

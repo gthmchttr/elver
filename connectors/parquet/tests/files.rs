@@ -946,36 +946,27 @@ fn geometry_mistakes_are_refused() {
     assert!(!path.exists());
 }
 
-/// A file whose geo metadata lies is refused when it is read, not passed on.
+/// What a file says about its geometries is for others, so no such claim stops a load.
 #[test]
-fn broken_geo_metadata_is_refused() {
+fn any_geo_metadata_loads() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("t.parquet");
-    let batch = RecordBatch::try_from_iter_with_nullable(vec![
-        ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef, true),
-        (
-            "geometry",
-            Arc::new(BinaryArray::from(vec![wkb_point(0.0, 0.0).as_slice()])) as ArrayRef,
-            true,
-        ),
-    ])
-    .unwrap();
-    let geo = json!({"version": "1.1.0", "primary_column": "where",
-                     "columns": {"where": {"encoding": "WKB"}}});
-    let properties = WriterProperties::builder()
-        .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
-            "geo".into(),
-            geo.to_string(),
-        )]))
-        .build();
-    let mut out = vec![];
-    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(properties)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    put(&path, &out).unwrap();
-    let refused = read_with(json!({"path": path}), "t", 1, 0).err().unwrap();
-    assert_eq!(refused.class, ErrorClass::Schema);
-    assert!(refused.message.contains("geo metadata"), "{refused}");
+    let shape = Arc::new(BinaryArray::from(vec![b"any".as_slice()])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter_with_nullable(vec![("shape", shape, true)]).unwrap();
+    for geo in [
+        r#"{"version":"1.1.0","primary_column":"shape","columns":{"shape":{"encoding":"polygon"}}}"#,
+        "?",
+    ] {
+        let says = parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string());
+        let properties =
+            WriterProperties::builder().set_key_value_metadata(Some(vec![says])).build();
+        let mut out = vec![];
+        let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        put(&path, &out).unwrap();
+        assert_eq!(read_with(json!({"path": path}), "t", 1, 0).unwrap().rows.len(), 1, "{geo}");
+    }
 }
 
 /// A GeoParquet file written by pyarrow 27.0.0, with geo metadata as GeoPandas writes it:

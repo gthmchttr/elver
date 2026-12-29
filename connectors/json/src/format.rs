@@ -8,7 +8,7 @@ use elver_files::text;
 use elver_files::write::{Cells, Target};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::ColumnType;
-use elver_sdk::Result;
+use elver_sdk::{Error, Result};
 
 #[derive(Debug, Clone)]
 pub struct Format {
@@ -115,6 +115,10 @@ impl Format {
         let columns: Vec<_> =
             targets.iter().map(|t| Cells::of(t, batch)).zip(targets).zip(&keys).collect();
         let geometry = names.iter().position(|n| *n == self.geometry);
+        if geometry.is_none() && self.geometry != "geometry" {
+            let why = format!("geometry names column {:?}, which is not loaded", self.geometry);
+            return Err(Error::config(why));
+        }
         let id = names.iter().position(|n| n == "id");
         for row in 0..batch.num_rows() {
             if !out.is_empty() {

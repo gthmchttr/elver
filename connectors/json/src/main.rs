@@ -38,10 +38,25 @@ impl Connector for Json {
         Writing::sink(config, writing)
     }
     fn errors(&self, config: &Config) -> Result<Box<dyn Sink>> {
-        Writing::errors(config, writing)
+        // Bad rows are not features.
+        Writing::errors(config, |c| {
+            let mut writing = writing(c)?;
+            let shape = &mut writing.format.0.shape;
+            if *shape == config::Shape::Geojson {
+                *shape = config::Shape::Lines;
+            }
+            Ok(writing)
+        })
     }
     fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
-        self.source(&Place::saved(config, &config::ENDINGS)?)
+        let reads = Find::each(&Place::saved(config, &config::ENDINGS)?, |c| {
+            let mut config = config::Read::new(c)?;
+            if config.format == config::Reading::Geojson {
+                config.format = config::Reading::Lines;
+            }
+            Ok(source::Json { config })
+        })?;
+        Ok(Box::new(elver_files::source::Files(reads)))
     }
 }
 

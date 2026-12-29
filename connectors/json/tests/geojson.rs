@@ -274,3 +274,58 @@ fn a_large_collection_streams_and_a_folder_finds_geojson() {
     let got = driver::read_table(&start(Role::Source, config).unwrap(), "orders", 1, 0).unwrap();
     assert_eq!(names(&got), ["id"]);
 }
+
+#[test]
+fn nothing_is_left_out_without_a_word() {
+    let collection = |features: &[&str]| {
+        format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","))
+    };
+    // The first rows have no id, so there is no column for a later one.
+    let plain = r#"{"type":"Feature","geometry":null,"properties":{"a":1}}"#;
+    let late = r#"{"type":"Feature","id":7,"geometry":null,"properties":{"a":1}}"#;
+    let mut features = vec![plain; 200];
+    features.push(late);
+    let e = parse("t.geojson", &collection(&features), json!({ "sample_rows": 100 })).unwrap_err();
+    assert!(e.message.contains("\"id\"") && e.message.contains("sample_rows"), "{e}");
+    let got = parse("t.geojson", &collection(&features), json!({ "sample_rows": 0 })).unwrap();
+    assert_eq!(column(&got, "id")[200], &Cell::Int(7));
+
+    // A geometry column that is not there.
+    let dir = tempdir().unwrap();
+    let config = json!({ "path": dir.path(), "format": "geojson", "geometry": "geom" });
+    let table = TableDef::new("t", &[("shape", T::Json)], &[]);
+    let e = load(&config, &table, &[vec![t(r#"{"type":"Point","coordinates":[0,0]}"#)]]);
+    let e = e.unwrap_err();
+    assert_eq!(e.class, ErrorClass::Config, "{e}");
+    assert!(e.message.contains("geom"), "{e}");
+}
+
+/// Chosen columns leave out keys on purpose, but not what is wrong with a feature.
+#[test]
+fn a_bad_feature_is_bad_whatever_columns_are_chosen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.geojson");
+    let feature = |x| {
+        format!(
+            r#"{{"type":"Feature","properties":{{"a":1,"b":2}},"geometry":{{"type":"Point","coordinates":[{x}]}}}}"#
+        )
+    };
+    let features = [feature("0,0"), feature("0")].join(",");
+    fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#)).unwrap();
+    let source = start(Role::Source, json!({ "path": path })).unwrap();
+    let chosen = Some(&["a", "geometry"][..]);
+    let (good, bad) = driver::bad_rows(&source, "t", chosen, &[]).unwrap();
+    assert_eq!((good, bad.len()), (1, 1), "{bad:?}");
+    assert_eq!(bad[0].3, "", "what was not chosen is not kept");
+}
+
+/// Bad rows have no geometry, so they are plain records.
+#[test]
+fn saved_bad_rows_are_not_features() {
+    let dir = tempdir().unwrap();
+    let config = json!({ "path": dir.path().join("out"), "format": "geojson" });
+    let errors = start(Role::Errors, config.clone()).unwrap();
+    let file = dir.path().join("out/t_errors/t_errors-000001.ndjson");
+    let saved = || start(Role::Saved, config);
+    elver_testkit::files::saved_rows_are_found_again(&errors, saved, dir.path(), &file);
+}

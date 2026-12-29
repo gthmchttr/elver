@@ -101,7 +101,8 @@ impl Read {
         }
         if raw.format == Reading::Lines && !records.is_empty() {
             return Err(Error::config(
-                "records and format: lines cannot be set together; the list records leads to                  is in a document, not on lines",
+                "records and format: lines cannot be set together; the list that records leads to is \
+                 in a document, not on lines",
             ));
         }
         if raw.format == Reading::Geojson && !records.is_empty() {
