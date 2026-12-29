@@ -11,6 +11,7 @@ use elver_testkit::driver::{self, Got, Loader};
 use elver_testkit::files::{put, visible};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write;
 use tempfile::tempdir;
 use ColumnType as T;
 
@@ -801,4 +802,154 @@ fn sink_values_that_do_not_fit_fail_the_load() {
             .err()
             .unwrap();
     assert!(refused.message.contains("not JSON"), "{refused}");
+}
+
+/// Bytes past what 128 bits hold are not just dropped: the sign would change with them.
+#[test]
+fn large_decimals_keep_their_sign() {
+    let schema = r#"{"type":"record","name":"r","fields":[
+        {"name":"n","type":{"type":"bytes","logicalType":"decimal","precision":40}},
+        {"name":"l","type":{"type":"array","items":
+            {"type":"bytes","logicalType":"decimal","precision":40}}}]}"#;
+    let row = |first: u8, filler: u8| {
+        let mut bytes = vec![first, filler];
+        bytes.resize(17, 0);
+        let decimal = V::Decimal(apache_avro::Decimal::new(&bytes).unwrap());
+        record(vec![("n", decimal.clone()), ("l", V::Array(vec![decimal]))])
+    };
+    let got = read_bytes(&written(schema, &[row(0, 0x80), row(0xff, 0x7f)]), json!({}), 0).unwrap();
+    let positive = "170141183460469231731687303715884105728";
+    // -(2^128) + 0x7f * 2^120, which is -(2^127) - 2^120.
+    let negative = "-171470411456254147604591110776164450304";
+    assert_eq!(
+        got.rows,
+        [
+            vec![t(positive), t(&format!("[{positive}]"))],
+            vec![t(negative), t(&format!("[{negative}]"))],
+        ]
+    );
+}
+
+/// With `nanoseconds: text`, a column that is nanoseconds in one file is text, and what other
+/// files hold in microseconds or milliseconds is written as text too.
+#[test]
+fn text_of_times_that_are_not_nanoseconds() {
+    let dir = tempdir().unwrap();
+    let add = |name: &str, unit: &str, value: V| {
+        let schema = format!(
+            r#"{{"type":"record","name":"r","fields":[
+                {{"name":"at","type":{{"type":"long","logicalType":"{unit}"}}}}]}}"#
+        );
+        let content = written(&schema, &[record(vec![("at", value)])]);
+        put(&dir.path().join("t").join(name), &content).unwrap();
+    };
+    add("1.avro", "timestamp-nanos", V::TimestampNanos(1));
+    add("2.avro", "timestamp-micros", V::TimestampMicros(1));
+    add("3.avro", "timestamp-millis", V::TimestampMillis(1));
+    let config = json!({"path": dir.path(), "nanoseconds": "text"});
+    let mut got = read_with(config, "t", 1, 0).unwrap().rows;
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            vec![t("1970-01-01T00:00:00.000000001Z")],
+            vec![t("1970-01-01T00:00:00.000001Z")],
+            vec![t("1970-01-01T00:00:00.001Z")],
+        ]
+    );
+}
+
+/// The program, allowed this much memory for its data.
+fn limited(dir: &std::path::Path, kilobytes: u64) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("limited.sh");
+    let script = format!("#!/bin/sh\nulimit -d {kilobytes}\nexec {PROGRAM} \"$@\"\n");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+/// A file compressed as a whole is read as it is decompressed, however large it is.
+#[test]
+fn packed_files_need_little_memory() {
+    let schema = r#"{"type":"record","name":"r","fields":[{"name":"s","type":"string"}]}"#;
+    // One block of one row, a megabyte of the same letter.
+    let value = "a".repeat(1 << 20);
+    let file = written(schema, &[record(vec![("s", V::String(value.clone()))])]);
+    let sync = &file[file.len() - 16..];
+    let start = file.windows(16).position(|w| w == sync).unwrap() + 16;
+    let dir = tempdir().unwrap();
+    for name in ["1.avro.gz", "2.avro.gz"] {
+        let path = dir.path().join("t").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let out = fs::File::create(&path).unwrap();
+        let mut out = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+        out.write_all(&file[..start]).unwrap();
+        for _ in 0..100 {
+            out.write_all(&file[start..]).unwrap();
+        }
+        out.finish().unwrap();
+    }
+    let program = limited(dir.path(), 150_000);
+    let config = json!({"path": dir.path().join("t"), "stream": "t"});
+    let source = driver::start(&program, Role::Source, &config, &[]).unwrap();
+    driver::open(&source, &[driver::stream("t")], None, ReadMode::Table).unwrap();
+    let plan = driver::plan(&source, 0, driver::spec(2)).unwrap();
+    let got = driver::read_to_end(&source, plan).unwrap();
+    assert_eq!(got.rows.len(), 200);
+    assert_eq!(got.rows[199], vec![t(&value)]);
+}
+
+/// A row with a cursor that cannot be loaded is refused, also if the cursor is not loaded.
+#[test]
+fn bad_cursors_of_columns_that_are_not_loaded() {
+    let schema = r#"{"type":"record","name":"r","fields":[
+        {"name":"id","type":"long"},
+        {"name":"at","type":{"type":"long","logicalType":"timestamp-nanos"}}]}"#;
+    let row = |id, at| record(vec![("id", V::Long(id)), ("at", V::TimestampNanos(at))]);
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.avro");
+    put(&path, &written(schema, &[row(1, 5000), row(2, 5001)])).unwrap();
+    let source = start(Role::Source, json!({"path": path})).unwrap();
+    driver::open(&source, &[driver::stream("t")], Some("at"), ReadMode::Table).unwrap();
+    let value = CursorValue::TimestampMicros { micros: 0, utc: true };
+    let window = Window {
+        cursor: "at".into(),
+        lower: Some(Bound { value, inclusive: true }),
+        upper: None,
+        include_nulls: false,
+    };
+    let columns = Some(vec!["id".to_string()]);
+    let spec = ReadSpec { columns, window: Some(window), max_rejected: 1, ..driver::spec(1) };
+    let plan = driver::plan(&source, 0, spec).unwrap();
+    let got = driver::read_to_end(&source, plan).unwrap();
+    assert_eq!((got.rows, got.rejected.count), (vec![vec![int(1)]], 1));
+}
+
+/// Names Avro forbids are escaped, and must not then be a name that is taken.
+#[test]
+fn escaped_names_that_collide() {
+    let names = ["a b", "a_x20_b", "_1a", "1a", "a_x20_b_2"];
+    let columns: Vec<_> = names.iter().map(|n| (*n, T::Int64)).collect();
+    let table = TableDef::new("t", &columns, &[]);
+    let rows = vec![(0..5).map(int).collect::<Row>()];
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.avro");
+    load(&json!({"path": path}), "run", WriteMode::Replace, &table, &rows).unwrap();
+    let got = read_with(json!({"path": path}), "t", 1, 0).unwrap();
+    let read: Vec<_> = got.schema.fields.iter().map(|f| &f.name[..]).collect();
+    assert_eq!(read, names);
+    assert_eq!(got.rows, rows);
+}
+
+/// Text in a JSON column is checked without limits JSON does not have.
+#[test]
+fn json_that_is_deep_or_has_large_numbers() {
+    let table = TableDef::new("t", &[("j", T::Json)], &[]);
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let rows = vec![vec![t(&deep)], vec![t("{\"n\":1e400}")]];
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.avro");
+    load(&json!({"path": path}), "run", WriteMode::Replace, &table, &rows).unwrap();
+    assert_eq!(read_with(json!({"path": path}), "t", 1, 0).unwrap().rows, rows);
 }

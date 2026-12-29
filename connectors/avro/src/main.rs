@@ -2,6 +2,7 @@
 
 mod config;
 mod convert;
+mod decode;
 mod ocf;
 mod sink;
 mod source;

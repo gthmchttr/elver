@@ -3,11 +3,9 @@
 //! and a window is applied row by row.
 
 use crate::config::ENDINGS;
-use crate::convert::{self, Bad, Cell, Columns, Named};
-use crate::ocf::{self, At, Index};
-use apache_avro::reader::datum::GenericDatumReader;
-use apache_avro::types::Value as AvroValue;
-use apache_avro::Schema;
+use crate::convert::{self, Cell, Columns};
+use crate::decode::{Node, Stop, Types};
+use crate::ocf::{self, Index};
 use elver_files::cursor::{self, Key};
 use elver_files::handle::Handle;
 use elver_files::list::Entry;
@@ -23,48 +21,33 @@ use elver_sdk::protocol::*;
 use elver_sdk::reject::json_object;
 use elver_sdk::reject::Raw;
 use elver_sdk::rows::Column;
-use elver_sdk::{Cancel, Error, LaneWriter, Reject, Result};
+use elver_sdk::{Cancel, LaneWriter, Reject, Result};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+
+/// Why a value does not fit its column.
+type Bad = &'static str;
 
 pub struct Avro;
 
 /// A file, looked at: its header, its blocks, and its columns.
 pub struct Looked {
-    name: String,
-    /// The whole file, decompressed, if it was compressed as a whole.
-    whole: Option<Arc<Vec<u8>>>,
+    size: u64,
     index: Index,
     columns: Columns,
 }
 
-type Work<'a> = typed::Work<'a, Looked>;
-type ViewFile = File<Looked>;
-
 impl Looked {
     fn look(entry: &Entry, file: &Handle, nanoseconds: Nanoseconds) -> Result<Self> {
         file.in_parts("Avro")?;
-        let whole = ocf::whole(file).map_err(|e| e.context(&entry.name))?;
-        let index = match &whole {
-            Some(bytes) => ocf::scan(At::Bytes(bytes), Some(bytes.len() as u64)),
-            None => ocf::scan(At::Handle(file), Some(file.size(entry.size))),
-        }
-        .map_err(|e| e.context(&entry.name))?;
+        let index = ocf::scan(file, entry.size).map_err(|e| e.context(&entry.name))?;
         let columns = convert::columns(&index.header.schema, nanoseconds)
             .map_err(|e| e.context(&entry.name))?;
-        Ok(Self { name: entry.name.clone(), whole: whole.map(Arc::new), index, columns })
-    }
-
-    fn block_bytes(&self, file: &Handle, block: usize) -> Result<Vec<u8>> {
-        let block = self.index.blocks[block];
-        let data = match &self.whole {
-            Some(bytes) => At::Bytes(bytes).bytes(block.at, block.size),
-            None => At::Handle(file).bytes(block.at, block.size),
-        }
-        .map_err(|e| e.context(&self.name))?;
-        ocf::unblock(self.index.header.codec, data).map_err(|e| e.context(&self.name))
+        Ok(Self { size: entry.size, index, columns })
     }
 }
+
+type Work<'a> = typed::Work<'a, Looked>;
+type ViewFile = File<Looked>;
 
 /// Rows of some blocks of one file: file, first block, how many blocks.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -99,7 +82,7 @@ impl typed::Format for Avro {
         let find = |pieces: &Vec<Piece>| -> Result<(Option<CursorValue>, bool)> {
             let (mut max, mut nulls) = (None, false);
             let mut scratch = String::new();
-            rows(work, pieces, &[column], false, |_, _, row| {
+            rows(work, pieces, &[column], |_, _, row| {
                 match &row.cells[0] {
                     Ok(Cell::Null) => nulls = true,
                     Ok(cell) => {
@@ -143,7 +126,7 @@ impl typed::Format for Avro {
         let mut scratch = String::new();
         let raw = out.keeps_rejected();
         let mut sent = out.rows();
-        rows(work, pieces, &wanted, raw, |file, at, row| {
+        rows(work, pieces, &wanted, |file, at, row| {
             // Whether the row is inside the window. A bad cursor cannot tell, so it is kept
             // and refused below.
             if let (Some(filter), Some(cursor)) = (&filter, cursor) {
@@ -155,63 +138,49 @@ impl typed::Format for Avro {
                     return Ok(());
                 }
             }
-            let bad = row
-                .cells
-                .iter()
-                .take(columns.len())
-                .position(|cell| cell.is_err())
-                .map(|i| (i, row.cells[i].as_ref().err().copied()))
+            let may_be_null = |i: usize| work.stream.schema.fields[wanted[i]].nullable;
+            let null = |i: usize| matches!(row.cells[i], Ok(Cell::Null));
+            let bad = (0..wanted.len())
+                .find_map(|i| row.cells[i].as_ref().err().map(|why| (i, Some(*why))))
                 .or_else(|| {
                     // A null where a value is needed: a required column, or one the files
                     // say may not be null.
-                    (0..columns.len())
-                        .find(|&i| {
-                            matches!(row.cells[i], Ok(Cell::Null))
-                                && (required.contains(&i)
-                                    || !work.stream.schema.fields[wanted[i]].nullable)
-                        })
-                        .map(|i| {
-                            let why = if required.contains(&i) {
-                                None
-                            } else {
-                                Some(elver_files::value::NULL_KEY)
-                            };
-                            (i, why)
-                        })
+                    (0..columns.len()).find_map(|i| match () {
+                        _ if !null(i) => None,
+                        _ if required.contains(&i) => Some((i, None)),
+                        _ if !may_be_null(i) => Some((i, Some(elver_files::value::NULL_KEY))),
+                        _ => None,
+                    })
                 });
             if let Some((i, why)) = bad {
                 // A value for every column, so the batch the bad row is dropped from is
                 // still a good batch where a column may not be null.
-                for (at, (column, cell)) in sent.columns().iter_mut().zip(&row.cells).enumerate() {
+                for (at, (column, cell)) in sent.columns().iter_mut().zip(row.cells).enumerate() {
                     match cell {
-                        Ok(cell)
-                            if !(matches!(cell, Cell::Null)
-                                && (required.contains(&at)
-                                    || !work.stream.schema.fields[wanted[at]].nullable)) =>
-                        {
+                        Ok(cell) if !(null(at) && (required.contains(&at) || !may_be_null(at))) => {
                             append(column, cell)
                         }
                         _ => placeholder(column),
                     }
                 }
-                let name = work.stream.schema.fields[wanted[i]].name.clone();
-                let names: Vec<&str> = wanted[..columns.len()]
-                    .iter()
-                    .map(|c| work.stream.schema.fields[*c].name.as_str())
-                    .collect();
+                let name = &work.stream.schema.fields[wanted[i]].name;
                 let reject = match why {
-                    Some(why) => Reject::new(why).column(&name),
-                    None => Reject::missing(&name),
+                    Some(why) => Reject::new(why).column(name),
+                    None => Reject::missing(name),
                 };
                 let reject = if raw {
-                    let bytes = json_object(names.iter().copied().zip(row.raw.iter().cloned()));
+                    let shown = row.shown(columns.len());
+                    let names = wanted[..columns.len()]
+                        .iter()
+                        .map(|c| work.stream.schema.fields[*c].name.as_str());
+                    let bytes = json_object(names.zip(shown));
                     reject.raw(Raw { format: "json", bytes: bytes.into(), header: None })
                 } else {
                     reject
                 };
                 return sent.reject_row(reject.of(&file.entry.name).at("row", at + 1));
             }
-            for (column, cell) in sent.columns().iter_mut().zip(&row.cells) {
+            for (column, cell) in sent.columns().iter_mut().zip(row.cells) {
                 append(column, cell.as_ref().unwrap_or(&Cell::Null));
             }
             sent.end_row()
@@ -220,11 +189,51 @@ impl typed::Format for Avro {
     }
 }
 
-/// One row of a file, as cells of the columns that were asked for.
-struct Row {
-    cells: Vec<std::result::Result<Cell, Bad>>,
-    /// The row as JSON values, for a rejected row's raw content. Only made if kept.
-    raw: Vec<serde_json::Value>,
+/// One row of a file.
+struct Row<'a, 'b> {
+    /// The columns that were asked for.
+    cells: &'a [std::result::Result<Cell<'b>, Bad>],
+    types: &'a Types,
+    record: &'a [(String, Node)],
+    /// For each of those columns, its field in the file, or the value a folder gives it.
+    from: &'a [From],
+    /// The row as the file has it.
+    data: &'a [u8],
+}
+
+enum From {
+    Field(usize),
+    Given(String),
+    Nothing,
+}
+
+impl Row<'_, '_> {
+    /// The first `count` columns as JSON values, for the content of a rejected row.
+    fn shown(&self, count: usize) -> Vec<serde_json::Value> {
+        let mut fields = vec![None; self.record.len()];
+        let mut input = self.data;
+        for (at, (_, node)) in self.record.iter().enumerate() {
+            let mut one = input;
+            // The row has been read once, so this can be done again.
+            if self.types.skip(node, &mut input, 0).is_err() {
+                break;
+            }
+            let mut text = vec![];
+            fields[at] = Some(
+                match self.types.json(node, &mut one, &mut text, 0) {
+                    Ok(()) => serde_json::from_slice(&text).ok(),
+                    Err(_) => None,
+                }
+                .unwrap_or_else(|| "(a value JSON cannot hold)".into()),
+            );
+        }
+        let value = |from: &From| match from {
+            From::Field(at) => fields[*at].clone().unwrap_or_default(),
+            From::Given(given) => given.clone().into(),
+            From::Nothing => serde_json::Value::Null,
+        };
+        self.from[..count].iter().map(value).collect()
+    }
 }
 
 /// Calls `each` for every row of the pieces, with the values of `columns`.
@@ -232,118 +241,79 @@ fn rows(
     work: &Work,
     pieces: &[Piece],
     columns: &[usize],
-    raw: bool,
     mut each: impl FnMut(&ViewFile, u64, Row) -> Result<()>,
 ) -> Result<()> {
     for Piece(file, first, count) in pieces {
         let file = &work.stream.files[*file];
         let handle = file.open(work.cancel)?;
-        for block in *first..first + count {
-            self::block(work, file, &handle, block, columns, raw, &mut each)?;
+        let meta = &file.meta;
+        let from: Vec<From> = columns
+            .iter()
+            .map(|&column| match (file.roots[column], &file.given[column]) {
+                (Some(root), _) => From::Field(root),
+                (None, Some(given)) => From::Given(given.clone()),
+                (None, None) => From::Nothing,
+            })
+            .collect();
+        // The columns that do not come from the file have the same value in every row.
+        let fixed = columns
+            .iter()
+            .zip(&from)
+            .map(|(&column, from)| match from {
+                From::Given(given) => given_cell(given, &work.stream.readers[column]),
+                _ => Ok(Cell::Null),
+            })
+            .collect::<Vec<_>>();
+        // For each field of the file, the column it is, if it is asked for.
+        let record = meta.columns.record();
+        let mut slots = vec![None; record.len()];
+        for (slot, from) in from.iter().enumerate() {
+            if let From::Field(root) = from {
+                slots[*root] = Some(slot);
+            }
         }
+        let blocks = *first..first + count;
+        let named = |why: String| ocf::bad(why).context(&file.entry.name);
+        ocf::read(&handle, &file.entry.name, meta.size, &meta.index, blocks, |block, data| {
+            let types = &meta.columns.types;
+            let mut cells = fixed.clone();
+            let mut input: &[u8] = &data;
+            for i in 0..block.rows {
+                if i % 1024 == 0 {
+                    work.cancel.check()?;
+                }
+                let start = input;
+                for ((_, node), slot) in record.iter().zip(&slots) {
+                    let read = match *slot {
+                        Some(slot) => {
+                            let target = &work.stream.readers[columns[slot]].ty;
+                            types
+                                .cell(node, &mut input, target, work.nanoseconds)
+                                .map(|cell| cells[slot] = cell)
+                        }
+                        None => types.skip(node, &mut input, 0),
+                    };
+                    if let Err(Stop::Bad(why) | Stop::Corrupt(why)) = read {
+                        let row = block.first + i + 1;
+                        return Err(named(format!("row {row} cannot be read: {why}")));
+                    }
+                }
+                let data = &start[..start.len() - input.len()];
+                let row = Row { cells: &cells, types, record, from: &from, data };
+                each(file, block.first + i, row)?;
+            }
+            if !input.is_empty() {
+                return Err(named("a block has bytes left over after its rows".into()));
+            }
+            Ok(())
+        })?;
         file.entry.verify(&handle)?;
     }
     Ok(())
 }
 
-fn block(
-    work: &Work,
-    file: &ViewFile,
-    handle: &Handle,
-    block: usize,
-    columns: &[usize],
-    raw: bool,
-    each: &mut impl FnMut(&ViewFile, u64, Row) -> Result<()>,
-) -> Result<()> {
-    let named = |e: Error| e.context(&file.entry.name);
-    let data = file.meta.block_bytes(handle, block)?;
-    let schema = &file.meta.columns.schema;
-    let Schema::Record(record) = schema else { unreachable!("checked when looked at") };
-    let named_types = Named::of(schema);
-    let enclosing = file.meta.columns.enclosing.as_deref();
-    let reader = GenericDatumReader::builder(schema)
-        .build()
-        .map_err(|e| named(ocf::bad(format!("the schema cannot be read: {e}"))))?;
-    let mut input: &[u8] = &data;
-    let block = file.meta.index.blocks[block];
-    for i in 0..block.rows {
-        if i % 1024 == 0 {
-            work.cancel.check()?;
-        }
-        let value = reader.read_value(&mut input).map_err(|e| {
-            named(ocf::bad(format!("row {} cannot be read: {e}", block.first + i + 1)))
-        })?;
-        let AvroValue::Record(values) = &value else {
-            return Err(named(ocf::bad("a row is not a record")));
-        };
-        let mut cells = Vec::with_capacity(columns.len());
-        let mut raw_values = Vec::with_capacity(if raw { columns.len() } else { 0 });
-        for &column in columns {
-            let target = &work.stream.readers[column].ty;
-            let (cell, shown) = match file.roots[column] {
-                Some(root) => {
-                    let value = values
-                        .get(root)
-                        .filter(|(name, _)| name == &record.fields[root].name)
-                        .or_else(|| {
-                            values.iter().find(|(name, _)| name == &record.fields[root].name)
-                        })
-                        .map(|(_, value)| value);
-                    match value {
-                        Some(value) => {
-                            let field_schema = &record.fields[root].schema;
-                            let cell = convert::cell(
-                                value,
-                                field_schema,
-                                enclosing,
-                                &named_types,
-                                target,
-                                work.nanoseconds,
-                            );
-                            let shown =
-                                raw.then(|| shown(value, field_schema, enclosing, &named_types));
-                            (cell, shown)
-                        }
-                        None => (Ok(Cell::Null), raw.then_some(serde_json::Value::Null)),
-                    }
-                }
-                None => match &file.given[column] {
-                    Some(given) => {
-                        let cell = given_cell(given, &work.stream.readers[column]);
-                        let shown = raw.then(|| serde_json::Value::String(given.clone()));
-                        (cell, shown)
-                    }
-                    None => (Ok(Cell::Null), raw.then_some(serde_json::Value::Null)),
-                },
-            };
-            cells.push(cell);
-            if let Some(shown) = shown {
-                raw_values.push(shown);
-            }
-        }
-        each(file, block.first + i, Row { cells, raw: raw_values })?;
-    }
-    if !input.is_empty() {
-        return Err(named(ocf::bad("a block has bytes left over after its rows")));
-    }
-    Ok(())
-}
-
-/// A value as JSON, for a rejected row.
-fn shown(
-    value: &AvroValue,
-    schema: &Schema,
-    enclosing: Option<&str>,
-    named: &Named<'_>,
-) -> serde_json::Value {
-    match convert::json_text(value, schema, enclosing, named, 0) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
-        Err(_) => serde_json::Value::String("(a value JSON cannot hold)".into()),
-    }
-}
-
 /// The value a folder gives a column, as a cell.
-fn given_cell(given: &str, reader: &Reader) -> std::result::Result<Cell, Bad> {
+fn given_cell(given: &str, reader: &Reader) -> std::result::Result<Cell<'static>, Bad> {
     let lane = elver_sdk::convert::to_arrow(&elver_sdk::protocol::Schema {
         fields: vec![Field::new("given", reader.ty.clone(), true)],
     });
@@ -360,9 +330,9 @@ fn given_cell(given: &str, reader: &Reader) -> std::result::Result<Cell, Bad> {
             Cell::Decimal(a.as_primitive::<Decimal128Type>().value(0))
         }
         (ColumnType::Text | ColumnType::NumericText | ColumnType::Json, a) => {
-            Cell::Text(a.as_string::<i32>().value(0).to_string())
+            Cell::Text(a.as_string::<i32>().value(0).to_string().into())
         }
-        (ColumnType::Binary, a) => Cell::Binary(a.as_binary::<i32>().value(0).to_vec()),
+        (ColumnType::Binary, a) => Cell::Binary(a.as_binary::<i32>().value(0).to_vec().into()),
         (ColumnType::Date, a) => Cell::Date(a.as_primitive::<Date32Type>().value(0)),
         (ColumnType::Time, a) => Cell::Time(a.as_primitive::<Time64MicrosecondType>().value(0)),
         (ColumnType::Timestamp { .. }, a) => {
@@ -376,7 +346,7 @@ fn given_cell(given: &str, reader: &Reader) -> std::result::Result<Cell, Bad> {
 }
 
 /// A cell as a cursor key, `None` for null. A bad cell is not a key either; the caller decides.
-fn key_of<'a>(cell: &'a Cell, ty: &ColumnType, scratch: &'a mut String) -> Option<Key<'a>> {
+fn key_of<'a>(cell: &'a Cell<'_>, ty: &ColumnType, scratch: &'a mut String) -> Option<Key<'a>> {
     match cell {
         Cell::Null => None,
         Cell::Int32(v) => Some(Key::Int(i64::from(*v))),
@@ -409,7 +379,8 @@ fn share(work: &Work, lanes: u32) -> Vec<Vec<Piece>> {
         let (mut first, mut size) = (0, 0u64);
         for (b, block) in file.meta.index.blocks.iter().enumerate() {
             size += block.size;
-            if size >= target {
+            // A file that is compressed as a whole can only be read from its start.
+            if size >= target && !file.meta.index.packed {
                 pieces.push((size, Piece(f, first, b + 1 - first)));
                 (first, size) = (b + 1, 0);
             }
@@ -421,7 +392,7 @@ fn share(work: &Work, lanes: u32) -> Vec<Vec<Piece>> {
     open::share(pieces, lanes.max(1) as usize)
 }
 
-fn append(column: &mut Column, cell: &Cell) {
+fn append(column: &mut Column, cell: &Cell<'_>) {
     if matches!(cell, Cell::Null) {
         column.append_null();
         return;
@@ -437,7 +408,7 @@ fn append(column: &mut Column, cell: &Cell) {
         (Column::Float64(b), Cell::Float32(v)) => b.append_value(f64::from(*v)),
         (Column::Decimal(b), Cell::Decimal(v)) => b.append_value(*v),
         (Column::Text(b), Cell::Text(v)) => b.append_value(v),
-        (Column::Binary(b), Cell::Binary(v)) => b.append_value(v),
+        (Column::Binary(b), Cell::Binary(v)) => b.append_value(v.as_ref()),
         (Column::Date(b), Cell::Date(v)) => b.append_value(*v),
         (Column::Time(b), Cell::Time(v)) => b.append_value(*v),
         (Column::Timestamp(b), Cell::Timestamp(v)) => b.append_value(*v),

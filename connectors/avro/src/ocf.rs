@@ -5,7 +5,7 @@
 use crate::config::Codec;
 use elver_files::handle::Handle;
 use elver_sdk::{Error, ErrorClass, Result};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 pub const MAGIC: &[u8; 4] = b"Obj\x01";
 /// A schema larger than this is not one.
@@ -39,88 +39,126 @@ pub struct Index {
     pub header: Header,
     pub blocks: Vec<Block>,
     pub rows: u64,
+    /// The file is compressed as a whole.
+    pub packed: bool,
 }
 
-/// Reading at a place, from a handle or from bytes in memory.
-pub enum At<'a> {
-    Handle(&'a Handle),
-    Bytes(&'a [u8]),
+/// A block larger than this is not loaded. The library has the same limit for one that is
+/// decompressed.
+const MAX_BLOCK: u64 = 512 << 20;
+/// Rows without a single byte, such as rows of nulls only, that one block may have.
+const MAX_EMPTY_ROWS: u64 = 16 << 20;
+/// What is read at once where the file is on a disk or in a store.
+const WINDOW: usize = 8 << 10;
+
+/// A file read from front to back.
+enum Input<'a> {
+    /// Where it lies, so that what is not wanted is not read.
+    Plain { file: &'a Handle, at: u64, end: u64, window: Vec<u8>, window_at: u64 },
+    /// Compressed as a whole, and decompressed as it is read.
+    Packed(BufReader<Box<dyn Read + 'a>>),
 }
 
-impl At<'_> {
-    fn read_at(&self, out: &mut [u8], at: u64) -> Result<usize> {
+/// A decompressor fails on bad data. Errors of the file or the store stay what they are.
+fn packed(e: std::io::Error) -> Error {
+    match e.get_ref().is_some_and(|inner| inner.is::<Error>()) {
+        true => e.into(),
+        false => bad(format!("the file cannot be decompressed: {e}")),
+    }
+}
+
+fn short(what: &str) -> Error {
+    bad(format!("the file ends in the middle of {what}"))
+}
+
+impl<'a> Input<'a> {
+    /// A file compressed with gzip or zstd is known by its content, whatever its name.
+    fn open(file: &'a Handle, size: u64) -> Result<Self> {
+        let mut magic = [0; 4];
+        let n = file.read_at(&mut magic, 0)?;
+        let gzip = magic[..n].starts_with(&[0x1f, 0x8b]);
+        let zstd = magic[..n].starts_with(&[0x28, 0xb5, 0x2f, 0xfd]);
+        if !gzip && !zstd {
+            let (end, window) = (file.size(size), vec![]);
+            return Ok(Self::Plain { file, at: 0, end, window, window_at: 0 });
+        }
+        let input = file.reader(0..u64::MAX);
+        let decompressed: Box<dyn Read> = if gzip {
+            Box::new(flate2::read::MultiGzDecoder::new(input))
+        } else {
+            Box::new(zstd::Decoder::new(input)?)
+        };
+        Ok(Self::Packed(BufReader::with_capacity(64 << 10, decompressed)))
+    }
+
+    fn is_packed(&self) -> bool {
+        matches!(self, Self::Packed(_))
+    }
+
+    /// Where the next byte is, in the file as it is decompressed.
+    fn at(&self) -> u64 {
         match self {
-            At::Handle(file) => Ok(file.read_at(out, at)?),
-            At::Bytes(bytes) => {
-                let start = usize::try_from(at).unwrap_or(usize::MAX).min(bytes.len());
-                let n = out.len().min(bytes.len() - start);
-                out[..n].copy_from_slice(&bytes[start..start + n]);
-                Ok(n)
-            }
+            Self::Plain { at, .. } => *at,
+            Self::Packed(_) => 0,
         }
     }
 
-    pub fn bytes(&self, at: u64, size: u64) -> Result<Vec<u8>> {
-        let size = usize::try_from(size).map_err(|_| bad("a block is too large"))?;
-        let mut out = vec![0; size];
-        let mut done = 0;
-        while done < size {
-            let n = self.read_at(&mut out[done..], at + done as u64)?;
-            if n == 0 {
-                return Err(bad("the file ends in the middle of a block"));
+    /// Some of what comes next, nothing at the end.
+    fn fill(&mut self) -> Result<&[u8]> {
+        match self {
+            Self::Plain { file, at, end, window, window_at } => {
+                if *at >= *end {
+                    return Ok(&[]);
+                }
+                if *at < *window_at || *at >= *window_at + window.len() as u64 {
+                    window.resize((*end - *at).min(WINDOW as u64) as usize, 0);
+                    let n = file.read_at(window, *at)?;
+                    window.truncate(n);
+                    *window_at = *at;
+                }
+                Ok(&window[((*at - *window_at) as usize).min(window.len())..])
             }
-            done += n;
+            Self::Packed(read) => read.fill_buf().map_err(packed),
         }
-        Ok(out)
     }
-}
 
-struct Cursor<'a> {
-    at: At<'a>,
-    pos: u64,
-    /// Where the file ends, if that is known.
-    end: Option<u64>,
-}
+    fn consume(&mut self, n: usize) {
+        match self {
+            Self::Plain { at, .. } => *at += n as u64,
+            Self::Packed(read) => read.consume(n),
+        }
+    }
 
-impl Cursor<'_> {
+    fn byte(&mut self, what: &str) -> Result<u8> {
+        let byte = *self.fill()?.first().ok_or_else(|| short(what))?;
+        self.consume(1);
+        Ok(byte)
+    }
+
     fn exact(&mut self, out: &mut [u8], what: &str) -> Result<()> {
         let mut done = 0;
         while done < out.len() {
-            let n = self.at.read_at(&mut out[done..], self.pos + done as u64)?;
-            if n == 0 {
-                return Err(bad(format!("the file ends in the middle of {what}")));
+            let some = self.fill()?;
+            if some.is_empty() {
+                return Err(short(what));
             }
+            let n = some.len().min(out.len() - done);
+            out[done..done + n].copy_from_slice(&some[..n]);
+            self.consume(n);
             done += n;
         }
-        self.pos += out.len() as u64;
         Ok(())
-    }
-
-    fn byte(&mut self) -> Result<Option<u8>> {
-        if self.end.is_some_and(|end| self.pos >= end) {
-            return Ok(None);
-        }
-        let mut one = [0];
-        match self.at.read_at(&mut one, self.pos)? {
-            0 => Ok(None),
-            _ => {
-                self.pos += 1;
-                Ok(Some(one[0]))
-            }
-        }
     }
 
     /// An Avro long: zigzag varint.
     fn long(&mut self, what: &str) -> Result<i64> {
         let mut value: u64 = 0;
         for i in 0..10 {
-            let byte = self
-                .byte()?
-                .ok_or_else(|| bad(format!("the file ends in the middle of {what}")))?;
-            value |= u64::from(byte & 0x7f) << (7 * i.min(9));
+            let byte = self.byte(what)?;
+            value |= u64::from(byte & 0x7f) << (7 * i);
             if byte & 0x80 == 0 {
                 if i == 9 && byte > 1 {
-                    return Err(bad(format!("{what} is not a number Avro can hold")));
+                    break;
                 }
                 return Ok(((value >> 1) as i64) ^ -((value & 1) as i64));
             }
@@ -128,139 +166,208 @@ impl Cursor<'_> {
         Err(bad(format!("{what} is not a number Avro can hold")))
     }
 
-    fn sized(&mut self, most: u64, what: &str) -> Result<Vec<u8>> {
+    fn length(&mut self, most: u64, what: &str) -> Result<u64> {
         let size = self.long(what)?;
         let size = u64::try_from(size).map_err(|_| bad(format!("{what} has a negative size")))?;
         if size > most {
             return Err(bad(format!("{what} is larger than {} MB", most >> 20)));
         }
-        if self.end.is_some_and(|end| self.pos + size > end) {
-            return Err(bad(format!("the file ends in the middle of {what}")));
+        if let Self::Plain { at, end, .. } = self {
+            if size > end.saturating_sub(*at) {
+                return Err(short(what));
+            }
         }
-        let out = self.at.bytes(self.pos, size)?;
-        self.pos += size;
+        Ok(size)
+    }
+
+    /// The next `size` bytes. No memory is taken for bytes the file does not have.
+    fn data(&mut self, size: u64, what: &str) -> Result<Vec<u8>> {
+        let mut out = vec![];
+        match self {
+            Self::Plain { file, at, .. } => {
+                out.resize(size as usize, 0);
+                let mut done = 0;
+                while done < out.len() {
+                    match file.read_at(&mut out[done..], *at + done as u64)? {
+                        0 => return Err(short(what)),
+                        n => done += n,
+                    }
+                }
+                *at += size;
+            }
+            Self::Packed(read) => {
+                read.take(size).read_to_end(&mut out).map_err(packed)?;
+                if out.len() as u64 != size {
+                    return Err(short(what));
+                }
+            }
+        }
         Ok(out)
     }
 
-    fn text(&mut self, most: u64, what: &str) -> Result<String> {
-        let bytes = self.sized(most, what)?;
-        String::from_utf8(bytes).map_err(|_| bad(format!("{what} is not valid UTF-8")))
-    }
-}
-
-/// Scans a file: its header, and where every block is. Block data is not read, only skipped, and
-/// every sync marker is checked, so a torn file is found here and not halfway through a load.
-pub fn scan(at: At<'_>, size: Option<u64>) -> Result<Index> {
-    let mut cursor = Cursor { at, pos: 0, end: size };
-    let mut magic = [0; 4];
-    cursor.exact(&mut magic, "the header").map_err(|_| {
-        bad("not an Avro file: it does not begin with the Avro magic, or it is empty")
-    })?;
-    if &magic != MAGIC {
-        return Err(bad("not an Avro file: it does not begin with the Avro magic"));
-    }
-    let mut schema = None;
-    let mut codec = None;
-    let mut entries = 0;
-    loop {
-        let count = cursor.long("the header")?;
-        if count == 0 {
-            break;
-        }
-        if count < 0 {
-            // The byte size of the block of entries follows, and says nothing new.
-            cursor.long("the header")?;
-        }
-        for _ in 0..count.unsigned_abs() {
-            entries += 1;
-            if entries > MAX_METADATA {
-                return Err(bad("the header has too many entries"));
-            }
-            let key = cursor.text(1 << 20, "a header key")?;
-            let value = cursor.sized(MAX_SCHEMA, "a header value")?;
-            match key.as_str() {
-                "avro.schema" => {
-                    schema = Some(
-                        String::from_utf8(value)
-                            .map_err(|_| bad("the schema in the header is not valid UTF-8"))?,
-                    );
+    fn skip(&mut self, size: u64, what: &str) -> Result<()> {
+        match self {
+            Self::Plain { at, .. } => *at += size,
+            Self::Packed(read) => {
+                let skipped = std::io::copy(&mut read.take(size), &mut std::io::sink());
+                if skipped.map_err(packed)? != size {
+                    return Err(short(what));
                 }
-                "avro.codec" => {
-                    codec = Some(
-                        String::from_utf8(value)
-                            .map_err(|_| bad("the codec in the header is not valid UTF-8"))?,
-                    );
-                }
-                _ => {}
             }
         }
+        Ok(())
     }
-    let schema = schema.ok_or_else(|| bad("the header has no avro.schema"))?;
-    if codec.as_deref() == Some("bzip2") {
-        return Err(bad(
-            "the file is compressed with bzip2, which this connector does not read yet: \
-             write it with deflate, snappy, zstandard or xz",
-        ));
-    }
-    let codec = Codec::of_header(codec.as_deref()).ok_or_else(|| {
-        bad(format!(
-            "the file is compressed with {:?}, which this connector cannot read",
-            codec.as_deref().unwrap_or_default()
-        ))
-    })?;
-    let mut sync = [0; 16];
-    cursor.exact(&mut sync, "the header")?;
-    let header = Header { schema, codec };
 
-    let (mut blocks, mut rows) = (vec![], 0u64);
-    loop {
-        if cursor.end.is_some_and(|end| cursor.pos >= end) {
-            break;
+    fn sized(&mut self, most: u64, what: &str) -> Result<Vec<u8>> {
+        let size = self.length(most, what)?;
+        self.data(size, what)
+    }
+
+    /// The header of a file, and the marker that ends each of its blocks.
+    fn header(&mut self) -> Result<(Header, [u8; 16])> {
+        let mut magic = [0; 4];
+        self.exact(&mut magic, "the header").map_err(|e| match e.class {
+            ErrorClass::BadData => {
+                bad("not an Avro file: it does not begin with the Avro magic, or it is empty")
+            }
+            _ => e,
+        })?;
+        if &magic != MAGIC {
+            return Err(bad("not an Avro file: it does not begin with the Avro magic"));
         }
-        // One byte first, so that a file that just ends is not an error.
-        let Some(first) = cursor.byte()? else { break };
-        cursor.pos -= 1;
-        let _ = first;
-        let count = cursor.long("a block")?;
-        if count <= 0 {
+        let mut schema = None;
+        let mut codec = None;
+        let mut entries = 0;
+        loop {
+            let count = self.long("the header")?;
+            if count == 0 {
+                break;
+            }
+            if count < 0 {
+                // The byte size of the block of entries follows, and says nothing new.
+                self.long("the header")?;
+            }
+            for _ in 0..count.unsigned_abs() {
+                entries += 1;
+                if entries > MAX_METADATA {
+                    return Err(bad("the header has too many entries"));
+                }
+                let key = self.sized(1 << 20, "a header key")?;
+                let value = self.sized(MAX_SCHEMA, "a header value")?;
+                let text = |value| {
+                    String::from_utf8(value).map_err(|_| bad("the header is not valid UTF-8"))
+                };
+                match &key[..] {
+                    b"avro.schema" => schema = Some(text(value)?),
+                    b"avro.codec" => codec = Some(text(value)?),
+                    _ => {}
+                }
+            }
+        }
+        let schema = schema.ok_or_else(|| bad("the header has no avro.schema"))?;
+        if codec.as_deref() == Some("bzip2") {
+            return Err(bad(
+                "the file is compressed with bzip2, which this connector does not read yet: \
+                 write it with deflate, snappy, zstandard or xz",
+            ));
+        }
+        let codec = Codec::of_header(codec.as_deref()).ok_or_else(|| {
+            bad(format!(
+                "the file is compressed with {:?}, which this connector cannot read",
+                codec.as_deref().unwrap_or_default()
+            ))
+        })?;
+        let mut sync = [0; 16];
+        self.exact(&mut sync, "the header")?;
+        Ok((Header { schema, codec }, sync))
+    }
+
+    /// How many rows the next block has and its size, or `None` where the file ends.
+    fn block(&mut self) -> Result<Option<(u64, u64)>> {
+        if self.fill()?.is_empty() {
+            return Ok(None);
+        }
+        let rows = self.long("a block")?;
+        if rows <= 0 {
             return Err(bad("a block says it has no rows, or a negative number of them"));
         }
-        let size = cursor.long("a block")?;
-        let size = u64::try_from(size).map_err(|_| bad("a block has a negative size"))?;
-        let at = cursor.pos;
-        if cursor.end.is_some_and(|end| at + size + 16 > end) {
-            return Err(bad("the file ends in the middle of a block"));
-        }
-        cursor.pos += size;
-        let mut marker = [0; 16];
-        cursor.exact(&mut marker, "a block")?;
-        if marker != sync {
-            return Err(bad("a block does not end with the sync marker of the header"));
-        }
-        blocks.push(Block { at, size, rows: count as u64, first: rows });
-        rows += count as u64;
+        Ok(Some((rows as u64, self.length(MAX_BLOCK, "a block")?)))
     }
-    Ok(Index { header, blocks, rows })
+
+    /// The rows of a block that was found when the file was scanned, decompressed. `sync` is
+    /// given where the file is read from its start on.
+    fn again(&mut self, index: &Index, sync: Option<&[u8; 16]>, block: &Block) -> Result<Vec<u8>> {
+        let changed = || bad("the file changed while it was read");
+        let data = match sync {
+            Some(sync) => {
+                if self.block()? != Some((block.rows, block.size)) {
+                    return Err(changed());
+                }
+                let data = self.data(block.size, "a block")?;
+                self.marker(sync)?;
+                data
+            }
+            None => {
+                let Self::Plain { at, .. } = self else { return Err(changed()) };
+                *at = block.at;
+                self.data(block.size, "a block")?
+            }
+        };
+        let data = unblock(index.header.codec, data)?;
+        if block.rows > data.len() as u64 + MAX_EMPTY_ROWS {
+            return Err(bad("a block claims more rows than it holds"));
+        }
+        Ok(data)
+    }
+
+    fn marker(&mut self, sync: &[u8; 16]) -> Result<()> {
+        let mut marker = [0; 16];
+        self.exact(&mut marker, "a block")?;
+        match marker == *sync {
+            true => Ok(()),
+            false => Err(bad("a block does not end with the sync marker of the header")),
+        }
+    }
 }
 
-/// A whole file compressed with gzip or zstd, decompressed. `None` if it is neither, by content.
-pub fn whole(file: &Handle) -> Result<Option<Vec<u8>>> {
-    let mut magic = [0; 4];
-    let n = file.read_at(&mut magic, 0)?;
-    let gzip = magic[..n].starts_with(&[0x1f, 0x8b]);
-    let zstd = magic[..n].starts_with(&[0x28, 0xb5, 0x2f, 0xfd]);
-    if !gzip && !zstd {
-        return Ok(None);
+/// Scans a file: its header, and where every block is. Block data is not kept, only stepped
+/// over, and every sync marker is checked, so a torn file is found here and not halfway
+/// through a load.
+pub fn scan(file: &Handle, size: u64) -> Result<Index> {
+    let mut input = Input::open(file, size)?;
+    let (header, sync) = input.header()?;
+    let (mut blocks, mut rows) = (vec![], 0u64);
+    while let Some((count, size)) = input.block()? {
+        blocks.push(Block { at: input.at(), size, rows: count, first: rows });
+        input.skip(size, "a block")?;
+        input.marker(&sync)?;
+        rows = rows.checked_add(count).ok_or_else(|| bad("the file claims too many rows"))?;
     }
-    let input = file.reader(0..u64::MAX);
-    let mut out = vec![];
-    let read = if gzip {
-        flate2::read::MultiGzDecoder::new(input).read_to_end(&mut out)
-    } else {
-        zstd::Decoder::new(input)?.read_to_end(&mut out)
+    Ok(Index { header, blocks, rows, packed: input.is_packed() })
+}
+
+/// Calls `each` with the rows of some blocks of a scanned file, decompressed. A file that is
+/// compressed as a whole can only be read from its start, so for one that must be all blocks.
+pub fn read(
+    file: &Handle,
+    name: &str,
+    size: u64,
+    index: &Index,
+    blocks: std::ops::Range<usize>,
+    mut each: impl FnMut(&Block, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    // Errors of `each` say where they are themselves.
+    let named = |e: Error| e.context(name);
+    let mut input = Input::open(file, size).map_err(named)?;
+    let sync = match index.packed {
+        true => Some(input.header().map_err(named)?.1),
+        false => None,
     };
-    read.map_err(|e| bad(format!("the file cannot be decompressed: {e}")))?;
-    Ok(Some(out))
+    for block in &index.blocks[blocks] {
+        let data = input.again(index, sync.as_ref(), block).map_err(named)?;
+        each(block, data)?;
+    }
+    Ok(())
 }
 
 fn put_long(out: &mut Vec<u8>, value: i64) {
@@ -304,23 +411,9 @@ pub fn header(schema: &str, codec: Codec, sync: &[u8; 16]) -> Vec<u8> {
 
 const PROGRAM: &str = concat!("elver-connector-avro ", env!("CARGO_PKG_VERSION"));
 
-/// One block: count, size, the data compressed with `codec`, and the sync marker.
-pub fn block(
-    out: &mut impl Write,
-    codec: Codec,
-    sync: &[u8; 16],
-    rows: u64,
-    data: &[u8],
-) -> Result<u64> {
-    let mut data = data.to_vec();
-    codec.library().compress(&mut data).map_err(crate::failed)?;
-    let mut head = vec![];
-    put_long(&mut head, rows as i64);
-    put_long(&mut head, data.len() as i64);
-    out.write_all(&head)?;
-    out.write_all(&data)?;
-    out.write_all(sync)?;
-    Ok((head.len() + data.len() + 16) as u64)
+/// Compresses the rows of a block in place.
+pub fn compress(codec: Codec, data: &mut Vec<u8>) -> Result<()> {
+    codec.library().compress(data).map_err(crate::failed)
 }
 
 /// The rows of a block, decompressed.
@@ -353,8 +446,9 @@ pub fn sync() -> [u8; 16] {
     out
 }
 
-/// One block whose data is already compressed with the file's codec, copied as it is.
-pub fn raw_block(out: &mut impl Write, sync: &[u8; 16], rows: u64, data: &[u8]) -> Result<u64> {
+/// One block: count, size, the data, already compressed with the file's codec, and the sync
+/// marker.
+pub fn block(out: &mut impl Write, sync: &[u8; 16], rows: u64, data: &[u8]) -> Result<u64> {
     let mut head = vec![];
     put_long(&mut head, rows as i64);
     put_long(&mut head, data.len() as i64);
@@ -372,9 +466,15 @@ mod tests {
         let sync = [7; 16];
         let mut out = header(schema, codec, &sync);
         for (rows, data) in blocks {
-            block(&mut out, codec, &sync, *rows, data).unwrap();
+            let mut data = data.to_vec();
+            compress(codec, &mut data).unwrap();
+            block(&mut out, &sync, *rows, &data).unwrap();
         }
         out
+    }
+
+    fn scanned(data: &[u8]) -> Result<Index> {
+        scan(&Handle::Memory(data.to_vec().into()), data.len() as u64)
     }
 
     #[test]
@@ -384,45 +484,56 @@ mod tests {
             Codec::Snappy,
             &[(2, b"abcd"), (1, b"e")],
         );
-        let index = scan(At::Bytes(&data), Some(data.len() as u64)).unwrap();
+        let index = scanned(&data).unwrap();
         assert_eq!(index.rows, 3);
         assert_eq!(index.blocks.len(), 2);
         assert_eq!(index.blocks[1].first, 2);
         assert_eq!(index.header.codec, Codec::Snappy);
-        let block = index.blocks[0];
-        let raw = At::Bytes(&data).bytes(block.at, block.size).unwrap();
-        assert_eq!(unblock(Codec::Snappy, raw).unwrap(), b"abcd");
+        let mut got = vec![];
+        let file_of = Handle::Memory(data.clone().into());
+        read(&file_of, "t", data.len() as u64, &index, 0..2, |block, rows| {
+            got.push((block.rows, rows));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, [(2, b"abcd".to_vec()), (1, b"e".to_vec())]);
         // Header only: no rows, still a file.
         let empty = file(r#"{"type":"record","name":"r","fields":[]}"#, Codec::None, &[]);
-        assert_eq!(scan(At::Bytes(&empty), None).unwrap().rows, 0);
+        assert_eq!(scanned(&empty).unwrap().rows, 0);
     }
 
     #[test]
     fn scan_refuses() {
-        assert!(scan(At::Bytes(&[]), Some(0)).is_err());
-        assert!(scan(At::Bytes(b"nope"), Some(4)).is_err());
+        assert!(scanned(&[]).is_err());
+        assert!(scanned(b"nope").is_err());
         // No schema in the header.
         let mut out = MAGIC.to_vec();
         put_long(&mut out, 0);
         out.extend_from_slice(&[0; 16]);
-        assert!(scan(At::Bytes(&out), None).is_err());
+        assert!(scanned(&out).is_err());
         // A block with no rows, and one with a negative size.
         let sync = [3; 16];
         let mut out = header(r#"{"type":"record","name":"r","fields":[]}"#, Codec::None, &sync);
         put_long(&mut out, 0);
         put_long(&mut out, 0);
         out.extend_from_slice(&sync);
-        assert!(scan(At::Bytes(&out), None).is_err());
+        assert!(scanned(&out).is_err());
         let mut out = header(r#"{"type":"record","name":"r","fields":[]}"#, Codec::None, &sync);
         put_long(&mut out, 1);
         put_long(&mut out, -1);
         out.extend_from_slice(&sync);
-        assert!(scan(At::Bytes(&out), None).is_err());
+        assert!(scanned(&out).is_err());
         // Truncated in the header and in a block.
         let good = file(r#"{"type":"record","name":"r","fields":[]}"#, Codec::None, &[(1, b"x")]);
-        assert!(scan(At::Bytes(&good[..10]), None).is_err());
-        assert!(scan(At::Bytes(&good[..good.len() - 3]), None).is_err());
-        assert!(At::Bytes(&good).bytes(0, good.len() as u64 + 1).is_err());
+        assert!(scanned(&good[..10]).is_err());
+        assert!(scanned(&good[..good.len() - 3]).is_err());
+        // Rows that take no bytes, more than any block holds.
+        let many =
+            file(r#"{"type":"record","name":"r","fields":[]}"#, Codec::None, &[(1 << 60, b"")]);
+        let index = scanned(&many).unwrap();
+        let handle = Handle::Memory(many.clone().into());
+        let refused = read(&handle, "t", many.len() as u64, &index, 0..1, |_, _| Ok(()));
+        assert!(refused.unwrap_err().message.contains("more rows than it holds"));
         assert!(unblock(Codec::Snappy, vec![1, 2]).is_err());
     }
 
@@ -441,7 +552,7 @@ mod tests {
         out.extend_from_slice(&entries);
         put_long(&mut out, 0);
         out.extend_from_slice(&sync);
-        let index = scan(At::Bytes(&out), None).unwrap();
+        let index = scanned(&out).unwrap();
         assert_eq!(index.header.codec, Codec::None);
     }
 

@@ -3,12 +3,8 @@
 //! result back with the library and with an independent implementation.
 
 use crate::config::{Codec, ENDINGS};
-use crate::convert::{self, Cell, Named};
-use crate::ocf::{self, At};
-use apache_avro::reader::datum::GenericDatumReader;
-use apache_avro::types::Value as AvroValue;
-use apache_avro::Schema;
-use elver_files::handle::Handle;
+use crate::convert::{self, Cell};
+use crate::ocf;
 use elver_files::out::Out;
 use elver_files::sink::{self, Input as From, Part};
 use elver_files::write::{Cells, Target};
@@ -38,172 +34,48 @@ impl sink::Format for Format {
     }
 
     fn begin(&self, out: Out, part: Part) -> Result<Body> {
-        let (schema_text, schema) = convert::schema_for(&part.fields)?;
+        let (schema_text, _) = convert::schema_for(&part.fields)?;
         let sync = ocf::sync();
         let mut out = Counting { out, bytes: 0 };
         out.write_all(&ocf::header(&schema_text, self.codec, &sync))?;
-        let _ = schema;
         Ok(Body {
             fields: part.fields,
             columns: part.columns,
             codec: self.codec,
             block_rows: self.block_rows,
-            file: Mutex::new(Shared { out, sync, ended: false }),
+            sync,
+            file: Mutex::new(Shared { out, ended: false }),
         })
     }
 
-    /// Copies the blocks as they are where the parts agree on schema and codec, which is the
-    /// usual case; otherwise rows are decoded and written again under the newest schema.
+    /// Copies the blocks of the parts. The parts of one load have the same columns; their codec
+    /// differs where a load was resumed with another setting, and those blocks are made anew.
     fn join(&self, parts: &[From], whole: Out) -> Result<()> {
-        if parts.is_empty() {
-            return Ok(());
-        }
-        let mut looked = vec![];
-        for From { name, file, size } in parts {
-            looked.push(PartFile::look(name, file, *size)?);
-        }
-        let first = &looked[0];
-        let same = looked.iter().all(|part| {
-            part.index.header.codec == first.index.header.codec && part.canonical == first.canonical
-        });
         let mut out = Counting { out: whole, bytes: 0 };
         let sync = ocf::sync();
-        if same {
-            let header = &first.index.header;
-            out.write_all(&ocf::header(&header.schema, header.codec, &sync))?;
-            for part in &looked {
-                for block in &part.index.blocks {
-                    let data = part.bytes(block.at, block.size)?;
-                    ocf::raw_block(&mut out, &sync, block.rows, &data)?;
+        let mut first: Option<ocf::Header> = None;
+        for From { name, file, size } in parts {
+            let at = |e: Error| e.context(name);
+            let index = ocf::scan(file, *size).map_err(at)?;
+            let header = match &first {
+                Some(header) => header,
+                None => {
+                    let header = index.header.clone();
+                    out.write_all(&ocf::header(&header.schema, header.codec, &sync))?;
+                    first.insert(header)
                 }
+            };
+            if index.header.schema != header.schema {
+                return Err(at(Error::fatal("the parts do not have the same columns")));
             }
-            return Ok(());
-        }
-        // The newest part says what the columns are now.
-        let fields = looked.last().expect("not empty").columns.fields.clone();
-        let (schema_text, _) = convert::schema_for(&fields)?;
-        out.write_all(&ocf::header(&schema_text, self.codec, &sync))?;
-        let mut lane = Encoder { data: vec![], rows: 0 };
-        for part in &looked {
-            part.rows(|values, record, named, enclosing| {
-                for field in &fields {
-                    let cell = match part.columns.fields.iter().position(|f| f.name == field.name) {
-                        Some(root) => {
-                            let value = values
-                                .get(root)
-                                .filter(|(name, _)| name == &record.fields[root].name)
-                                .or_else(|| {
-                                    values
-                                        .iter()
-                                        .find(|(name, _)| name == &record.fields[root].name)
-                                })
-                                .map(|(_, value)| value);
-                            match value {
-                                Some(value) => convert::cell(
-                                    value,
-                                    &record.fields[root].schema,
-                                    enclosing,
-                                    named,
-                                    &field.ty,
-                                    elver_files::typed::Nanoseconds::Error,
-                                )
-                                .map_err(|why| {
-                                    ocf::bad(format!(
-                                        "column {:?}: {why}, so the files cannot be joined",
-                                        field.name
-                                    ))
-                                })?,
-                                None => Cell::Null,
-                            }
-                        }
-                        None => Cell::Null,
-                    };
-                    encode(&mut lane.data, &cell, field)?;
+            let (from, to) = (index.header.codec, header.codec);
+            for block in &index.blocks {
+                let mut data = file.bytes(block.at..block.at + block.size)?.to_vec();
+                if from != to {
+                    data = ocf::unblock(from, data).map_err(at)?;
+                    ocf::compress(to, &mut data)?;
                 }
-                lane.rows += 1;
-                if lane.rows >= self.block_rows || lane.data.len() >= BLOCK_BYTES {
-                    lane.flush(&mut out, self.codec, &sync)?;
-                }
-                Ok(())
-            })?;
-        }
-        lane.flush(&mut out, self.codec, &sync)
-    }
-}
-
-/// A part to join, looked at.
-struct PartFile {
-    name: String,
-    file: Handle,
-    whole: Option<Arc<Vec<u8>>>,
-    index: ocf::Index,
-    columns: convert::Columns,
-    canonical: String,
-}
-
-impl PartFile {
-    fn look(name: &str, file: &Handle, size: u64) -> Result<Self> {
-        let at = |e: Error| e.context(name);
-        let whole = ocf::whole(file).map_err(at)?;
-        let index = match &whole {
-            Some(bytes) => ocf::scan(At::Bytes(bytes), Some(bytes.len() as u64)),
-            None => ocf::scan(At::Handle(file), Some(file.size(size))),
-        }
-        .map_err(at)?;
-        let columns =
-            convert::columns(&index.header.schema, elver_files::typed::Nanoseconds::Error)
-                .map_err(at)?;
-        let canonical = columns.schema.canonical_form();
-        Ok(Self {
-            name: name.to_string(),
-            file: file.clone(),
-            whole: whole.map(Arc::new),
-            index,
-            columns,
-            canonical,
-        })
-    }
-
-    fn bytes(&self, at: u64, size: u64) -> Result<Vec<u8>> {
-        match &self.whole {
-            Some(bytes) => At::Bytes(bytes).bytes(at, size),
-            None => At::Handle(&self.file).bytes(at, size),
-        }
-        .map_err(|e| e.context(&self.name))
-    }
-
-    fn rows(
-        &self,
-        mut each: impl FnMut(
-            &[(String, AvroValue)],
-            &apache_avro::schema::RecordSchema,
-            &Named<'_>,
-            Option<&str>,
-        ) -> Result<()>,
-    ) -> Result<()> {
-        let at = |e: Error| e.context(&self.name);
-        let Schema::Record(record) = &self.columns.schema else {
-            unreachable!("checked when looked at")
-        };
-        let named = Named::of(&self.columns.schema);
-        let reader = GenericDatumReader::builder(&self.columns.schema)
-            .build()
-            .map_err(|e| at(ocf::bad(format!("the schema cannot be read: {e}"))))?;
-        for block in &self.index.blocks {
-            let data = ocf::unblock(self.index.header.codec, self.bytes(block.at, block.size)?)
-                .map_err(at)?;
-            let mut input: &[u8] = &data;
-            for _ in 0..block.rows {
-                let value = reader
-                    .read_value(&mut input)
-                    .map_err(|e| at(ocf::bad(format!("a row cannot be read: {e}"))))?;
-                let AvroValue::Record(values) = &value else {
-                    return Err(at(ocf::bad("a row is not a record")));
-                };
-                each(values, record, &named, self.columns.enclosing.as_deref())?;
-            }
-            if !input.is_empty() {
-                return Err(at(ocf::bad("a block has bytes left over after its rows")));
+                ocf::block(&mut out, &sync, block.rows, &data)?;
             }
         }
         Ok(())
@@ -228,7 +100,6 @@ impl Write for Counting {
 
 struct Shared {
     out: Counting,
-    sync: [u8; 16],
     ended: bool,
 }
 
@@ -237,6 +108,8 @@ pub struct Body {
     columns: Vec<Target>,
     codec: Codec,
     block_rows: usize,
+    /// The marker after each block.
+    sync: [u8; 16],
     file: Mutex<Shared>,
 }
 
@@ -267,31 +140,26 @@ struct Encoder {
     rows: usize,
 }
 
-impl Encoder {
-    fn flush(&mut self, out: &mut impl Write, codec: Codec, sync: &[u8; 16]) -> Result<()> {
-        if self.rows == 0 {
-            return Ok(());
-        }
-        ocf::block(out, codec, sync, self.rows as u64, &self.data)?;
-        self.data.clear();
-        self.rows = 0;
-        Ok(())
-    }
-}
-
 pub struct Lane {
     body: Arc<Body>,
     encoder: Encoder,
 }
 
 impl Lane {
+    /// Compresses the block while other lanes write, and puts it into the file in turn.
     fn flush(&mut self) -> Result<()> {
-        if self.encoder.rows == 0 {
+        let Encoder { data, rows } = &mut self.encoder;
+        if *rows == 0 {
             return Ok(());
         }
-        let mut file = self.body.file.lock().unwrap();
-        let (codec, sync) = (self.body.codec, file.sync);
-        self.encoder.flush(&mut file.out, codec, &sync)
+        let size = data.len();
+        ocf::compress(self.body.codec, data)?;
+        ocf::block(&mut self.body.file.lock().unwrap().out, &self.body.sync, *rows as u64, data)?;
+        data.clear();
+        // Compressing may have left a small buffer.
+        data.reserve(size);
+        *rows = 0;
+        Ok(())
     }
 }
 
@@ -320,7 +188,7 @@ impl sink::Lane for Lane {
 
 /// One cell of a batch. A value Avro cannot hold fails the load: a sink cannot refuse one
 /// row and keep the rest.
-fn batch_cell(cells: &Cells<'_>, row: usize, field: &Field) -> Result<Cell> {
+fn batch_cell<'a>(cells: &Cells<'a>, row: usize, field: &Field) -> Result<Cell<'a>> {
     if cells.is_null(row) {
         return Ok(Cell::Null);
     }
@@ -362,17 +230,18 @@ fn batch_cell(cells: &Cells<'_>, row: usize, field: &Field) -> Result<Cell> {
             let text = a.value(row);
             match field.ty {
                 ColumnType::Json => {
-                    serde_json::from_str::<serde_json::Value>(text)
-                        .map_err(|_| bad("text that is not JSON".into()))?;
+                    if !convert::json(text) {
+                        return Err(bad("text that is not JSON".into()));
+                    }
                 }
                 ColumnType::NumericText if !convert::numeric(text) => {
                     return Err(bad("text that is not a number".into()));
                 }
                 _ => {}
             }
-            Cell::Text(text.to_string())
+            Cell::Text(text.into())
         }
-        Cells::Binary(a) => Cell::Binary(a.value(row).to_vec()),
+        Cells::Binary(a) => Cell::Binary(a.value(row).into()),
         Cells::Date(a) => Cell::Date(a.value(row)),
         Cells::Time(a) => {
             let micros = a.value(row);
@@ -436,7 +305,8 @@ fn encode(out: &mut Vec<u8>, cell: &Cell, field: &Field) -> Result<()> {
             out.extend_from_slice(&f64::from(*v).to_le_bytes())
         }
         (ColumnType::Decimal { .. }, Cell::Decimal(v)) => {
-            put_bytes(out, &convert::minimal_bytes(*v))
+            let (bytes, start) = convert::minimal_bytes(*v);
+            put_bytes(out, &bytes[start..])
         }
         (ColumnType::NumericText | ColumnType::Text | ColumnType::Json, Cell::Text(v)) => {
             put_bytes(out, v.as_bytes())
@@ -446,7 +316,9 @@ fn encode(out: &mut Vec<u8>, cell: &Cell, field: &Field) -> Result<()> {
         (ColumnType::Time, Cell::Time(v)) => put_long(out, *v),
         (ColumnType::Timestamp { .. }, Cell::Timestamp(v)) => put_long(out, *v),
         (ColumnType::Uuid, Cell::Uuid(v)) => {
-            put_bytes(out, apache_avro::Uuid::from_bytes(*v).to_string().as_bytes())
+            let mut text = [0; 36];
+            let uuid = apache_avro::Uuid::from_bytes(*v);
+            put_bytes(out, uuid.hyphenated().encode_lower(&mut text).as_bytes())
         }
         _ => return Err(wrong()),
     }
@@ -458,6 +330,7 @@ mod tests {
     use super::*;
     use crate::config::Codec;
     use apache_avro::types::Value;
+    use apache_avro::Schema;
     use elver_sdk::arrow::array::*;
     use elver_sdk::arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use std::path::PathBuf;
@@ -515,31 +388,20 @@ mod tests {
     }
 
     #[test]
-    fn join_transcodes_when_schemas_differ() {
-        let before = r#"{"type":"record","name":"row","namespace":"elver","fields":[
-            {"name":"id","type":"int"}]}"#;
-        let after = r#"{"type":"record","name":"row","namespace":"elver","fields":[
-            {"name":"id","type":"long"},
-            {"name":"v","type":["null","string"],"default":null}]}"#;
-        let a = part("old.avro", before, Codec::None, &[record(vec![("id", Value::Int(1))])]);
-        let b = part(
-            "new.avro",
-            after,
-            Codec::Deflate,
-            &[
-                record(vec![
-                    ("id", Value::Long(2)),
-                    ("v", Value::Union(1, Box::new(Value::String("x".into())))),
-                ]),
-                record(vec![("id", Value::Long(3)), ("v", Value::Union(0, Box::new(Value::Null)))]),
-                record(vec![("id", Value::Long(4)), ("v", Value::Union(0, Box::new(Value::Null)))]),
-            ],
-        );
-        let rows = joined(&[a, b], "transcoded.avro");
-        assert_eq!(rows.len(), 4);
-        let Value::Record(first) = &rows[0] else { panic!() };
-        assert_eq!(first[0].1, Value::Long(1));
-        assert_eq!(first[1].1, Value::Union(0, Box::new(Value::Null)));
+    fn join_of_parts_that_differ() {
+        let before = r#"{"type":"record","name":"r","fields":[{"name":"id","type":"long"}]}"#;
+        let after = r#"{"type":"record","name":"r","fields":[{"name":"id","type":"int"}]}"#;
+        let row = record(vec![("id", Value::Long(1))]);
+        // Another codec, as where a load was resumed with another setting.
+        let a = part("first.avro", before, Codec::None, std::slice::from_ref(&row));
+        let b = part("second.avro", before, Codec::Deflate, &[row]);
+        assert_eq!(joined(&[a, b], "codecs.avro").len(), 2);
+        let a = part("old.avro", before, Codec::None, &[record(vec![("id", Value::Long(1))])]);
+        let b = part("new.avro", after, Codec::None, &[record(vec![("id", Value::Int(2))])]);
+        let format = Format { codec: Codec::Zstd, block_rows: 2 };
+        let out = Out::Disk(std::fs::File::create(temp("differ.avro")).unwrap());
+        let refused = sink::Format::join(&format, &[a, b], out).unwrap_err();
+        assert!(refused.message.contains("same columns"), "{refused}");
     }
 
     #[test]

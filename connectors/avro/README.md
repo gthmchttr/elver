@@ -23,7 +23,8 @@ Set `stream: orders` to load everything `path` finds as one stream of that name.
 
 Folders are searched for `.avro`, and for `.avro.gz` and `.avro.zst`. Names starting with a dot
 are ignored. A file compressed as a whole with gzip or zstd is read by its content, whatever its
-name; it is decompressed in memory, so prefer the compression inside the file for large ones.
+name. It is decompressed as it is read, but twice, and by one lane: prefer the compression inside
+the file for large ones.
 
 Folders like `country=IN` do not make streams of their own. Their files belong to the folder above, and
 `country` is a column. Its type is worked out like any other, and `partitions: false` turns this off.
@@ -82,15 +83,16 @@ or infinity inside a nested value, which JSON has no numbers for.
   more digits than its schema allows, a time of day outside the day, a time finer than a
   microsecond with `nanoseconds: error`.
 - A corrupt file fails the load and is never partly read: bad magic, a truncated block, a sync
-  marker that does not match, a schema that cannot be parsed, a codec that is not known.
+  marker that does not match, a schema that cannot be parsed, a codec that is not known. So does
+  a block of more than 512 MB, compressed or not.
 
 Blocks may be compressed with deflate, snappy, zstandard or xz, or not at all. bzip2 is refused.
 
 ### Speed
 
-Blocks are read at the same time by several lanes. Avro is a row format, so every field of a row
-is decoded even if the pipeline loads only some columns; only the columns asked for are converted
-and sent on.
+Blocks are read and written by several lanes at the same time. Avro is a row format, so all of a
+block is read and decompressed even if the pipeline loads only some columns; the others are
+stepped over.
 
 ### What changed since the last run
 
@@ -147,8 +149,8 @@ from the mark. `smallint` is likewise an `int` with a mark, and Elver reads it b
 written.
 
 Avro field names may only hold letters, digits and `_`, and may not begin with a digit. A column
-name that does not fit is escaped — `order id` becomes `order_x20_id` — and the original travels
-beside it as `elver.name`; Elver reads the original back, and other programs see the escaped name.
+name that does not fit is escaped — `order id` becomes `order_x20_id`, with a number at the end if a
+column is called that already — and the original travels beside it as `elver.name`; Elver reads the original back, and other programs see the escaped name.
 
 - `write: append` adds a file, and needs a folder. With the settings below, it can be several.
 - `write: replace` replaces the file, or everything in the stream's folder. It refuses if someone
