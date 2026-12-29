@@ -79,3 +79,8 @@ variable = "ELVER_TEST_SQLSERVER"
 url = "sqlserver://sa:Secret!123@127.0.0.1:1433"
 ready = ["sh", "-c", "/opt/mssql-tools*/bin/sqlcmd -C -S 127.0.0.1 -U sa -P 'Secret!123' -Q 'SELECT 1'"]
 environment = { ACCEPT_EULA = "Y", MSSQL_PID = "Developer", MSSQL_TELEMETRY_ENABLED = "FALSE", MSSQL_SA_PASSWORD = "Secret!123" }
+
+[[connector]]
+name = "arrow"
+path = "connectors/arrow"
+stores = true

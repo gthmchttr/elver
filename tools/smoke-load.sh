@@ -14,7 +14,7 @@ WORK="${WORK:-$(mktemp -d)}"
 export WORK
 cd "$WORK"
 printf 'id,total\n1,9.50\n2,20.00\n' >orders.csv
-for to in csv json sqlite duckdb parquet; do
+for to in csv json sqlite duckdb parquet arrow; do
     [ -x "$bin/elver-connector-$to" ] || continue
     printf 'from: { csv: { path: orders.csv } }\nto: { %s: { path: out.%s } }\nstreams: [orders]\n' "$to" "$to" >"$to.yaml"
     "$@" run "$to.yaml" >"$to.said"

@@ -1,0 +1,40 @@
+# An independent project: it is not part of core/'s workspace, and has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "elver-connector-arrow"
+description = "Reads and writes Arrow IPC files"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+# The same version as Arrow in the SDK, with the IPC file and stream formats.
+arrow = { version = "60.2.0", default-features = false, features = ["ipc", "ipc_compression"] }
+elver-files = { path = "../../core/files", features = ["typed"] }
+elver-sdk = { path = "../../core/sdk" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+
+# The tests move a lot of rows, and these are slow at it without.
+[profile.dev.package.elver-connector-arrow]
+opt-level = 1
+[profile.dev.package.arrow-ipc]
+opt-level = 1
+
+[dev-dependencies]
+elver-cloud = { path = "../../core/cloud" }
+elver-testkit = { path = "../../core/testkit" }
+elver-testkit-cloud = { path = "../../core/testkit-cloud" }
+tempfile = "3.27.0"
+
+[profile.release]
+# Panics are caught and reported as errors; never switch this to "abort".
+panic = "unwind"
+lto = "thin"
+strip = true

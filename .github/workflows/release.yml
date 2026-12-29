@@ -12,6 +12,7 @@ on:
         type: choice
         options:
           - elver
+          - arrow
           - csv
           - duckdb
           - json
