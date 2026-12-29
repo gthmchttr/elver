@@ -126,11 +126,11 @@ to:
 - Every value must be a whole WKB geometry, or the load fails. Nulls are fine, and empty
   geometries have no place in the box.
 - Without `crs`, coordinates are longitude and latitude (OGC:CRS84), as GeoParquet means by
-  saying nothing. For another system, give it as PROJJSON, the object GeoPandas writes:
+  saying nothing. For another system, give its whole definition as PROJJSON, because other programs
+  refuse a part of it. JSON can go into the pipeline file as it is. To print it with Python:
 
-  ```yaml
-    crs: { type: ProjectedCRS, name: "OSGB 1936 / British National Grid",
-           id: { authority: EPSG, code: 27700 } }
+  ```sh
+  python3 -c "import pyproj; print(pyproj.CRS('EPSG:27700').to_json())"
   ```
 
   It is written as given and never worked out from the coordinates.

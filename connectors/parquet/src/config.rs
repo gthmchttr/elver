@@ -87,6 +87,29 @@ enum Codec {
     None,
 }
 
+/// Refuses a coordinate system that lacks what every program needs to know about it.
+fn whole(crs: &Value) -> Result<()> {
+    if !crs.is_object() {
+        let why = "crs is PROJJSON, an object; leave it out for longitude and latitude";
+        return Err(Error::config(why));
+    }
+    let needs: &[&[&str]] = match crs["type"].as_str() {
+        Some("ProjectedCRS") => &[&["base_crs"], &["conversion"], &["coordinate_system"]],
+        Some("GeographicCRS" | "GeodeticCRS") => {
+            &[&["datum", "datum_ensemble"], &["coordinate_system"]]
+        }
+        _ => &[&["type"]],
+    };
+    let lacks = |any: &&[&str]| any.iter().all(|name| crs.get(*name).is_none());
+    match [&["name"][..]].iter().chain(needs).copied().find(lacks) {
+        Some(any) => Err(Error::config(format!(
+            "crs has no {}: other programs need the whole definition, as PROJJSON",
+            any[0]
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub fn sink(config: &Value) -> Result<Writing<Format>> {
     #[derive(Deserialize)]
     struct Raw {
@@ -104,10 +127,8 @@ pub fn sink(config: &Value) -> Result<Writing<Format>> {
             if column.is_empty() {
                 return Err(Error::config("geometry is the name of a column, and cannot be empty"));
             }
-            if crs.as_ref().is_some_and(|crs| !crs.is_object()) {
-                return Err(Error::config(
-                    "crs is PROJJSON, an object; leave it out for longitude and latitude",
-                ));
+            if let Some(crs) = &crs {
+                whole(crs)?;
             }
             Some(Geometry { column, crs })
         }

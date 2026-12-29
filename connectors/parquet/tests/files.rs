@@ -872,8 +872,24 @@ fn geo_metadata(path: &std::path::Path) -> Option<Value> {
 fn geometry_files_say_so() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("places.parquet");
-    let crs = json!({"type": "GeographicCRS", "name": "WGS 84",
-                     "id": {"authority": "EPSG", "code": 4326}});
+    let axis = |name: &str, short: &str, direction: &str| json!({"name": name, "abbreviation": short, "direction": direction, "unit": "degree"});
+    let crs = json!({
+        "type": "GeographicCRS",
+        "name": "ETRS89",
+        "datum": {
+            "type": "GeodeticReferenceFrame",
+            "name": "European Terrestrial Reference System 1989",
+            "ellipsoid": {
+                "name": "GRS 1980",
+                "semi_major_axis": 6378137,
+                "inverse_flattening": 298.257222101
+            }
+        },
+        "coordinate_system": {
+            "subtype": "ellipsoidal",
+            "axis": [axis("Longitude", "lon", "east"), axis("Latitude", "lat", "north")]
+        }
+    });
     let config = json!({"path": path, "geometry": "geometry", "crs": crs});
     let rows = vec![place(1, 1.5, 52.0), place(2, -0.12, 51.5), vec![int(3), Cell::Null]];
     load(&config, "run", WriteMode::Replace, &places(), &rows).unwrap();
@@ -926,6 +942,10 @@ fn geometry_mistakes_are_refused() {
         json!({"crs": {"type": "GeographicCRS"}}),
         json!({"geometry": "geometry", "crs": "EPSG:4326"}),
         json!({"geometry": ""}),
+        json!({"geometry": "geometry", "crs": {"id": {"authority": "EPSG", "code": 4326}}}),
+        json!({"geometry": "geometry", "crs": {"name": "mine"}}),
+        json!({"geometry": "geometry", "crs": {"type": "GeographicCRS", "name": "WGS 84"}}),
+        json!({"geometry": "geometry", "crs": {"type": "ProjectedCRS", "name": "OSGB36"}}),
     ] {
         let mut config = json!({"path": path});
         config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
