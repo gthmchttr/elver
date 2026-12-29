@@ -60,13 +60,14 @@ The files say which types they have, so nothing is guessed and there is no `type
 | other bytes, large and fixed-size | `binary` |
 | date, time | `date`, `time` |
 | timestamp | `timestamptz` if it has a time zone, or else `timestamp`; the instant is kept, shown in UTC |
-| dictionary-encoded | the type of its values |
+| dictionary-encoded, run-end encoded | the type of its values |
 | list, struct, map | `json` |
 | interval, duration, null | `text` |
 
 - Files of a stream may have different columns, in any order. A column that a file lacks is null for
   its rows. If types differ, the wider one is used; if neither holds all values, the load fails.
-- A type that is none of these, such as run-end encoded, refuses the file and names the column.
+- A type that is none of these, such as a union, refuses the file and names the column.
+- A date in milliseconds that has a time of day rejects its row.
 - `NaN` and infinity inside a list, struct or map reject the row, as JSON has no such numbers.
 - A value that the loaded type cannot hold, such as a time finer than a microsecond or a
   timestamp too far from 1970, rejects its row rather than being changed quietly.

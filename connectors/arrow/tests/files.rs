@@ -553,7 +553,7 @@ fn nested_structs_and_maps_are_json() {
     assert_eq!(got.rows, [vec![t("[[1,2],[3]]")], vec![Cell::Null]]);
 }
 
-/// More types other programs write, and one that is refused by name.
+/// More types other programs write.
 #[test]
 fn more_types_of_other_programs() {
     let kinds: Vec<(ArrayRef, T)> = vec![
@@ -589,13 +589,6 @@ fn more_types_of_other_programs() {
             .unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!(got.schema.fields[0].ty, ty, "{what}");
     }
-    // Run-end encoded has no loaded form, so the file is refused and the column named.
-    let run_ends = Int32Array::from(vec![3]);
-    let values = StringArray::from(vec!["a"]);
-    let encoded = RunArray::<arrow::Int32Type>::try_new(&run_ends, &values).unwrap();
-    let refused = read_columns(vec![("c", Arc::new(encoded))], json!({}), 0).err().unwrap();
-    assert_eq!(refused.class, ErrorClass::Schema, "{refused}");
-    assert!(refused.message.contains("\"c\""), "{refused}");
 }
 
 /// A single file has the batches of all chunks and lanes, joined into one good file.
@@ -714,6 +707,22 @@ fn more_broken_files_fail() {
     }
 }
 
+/// A union has no loaded form, so the file is refused and the column named.
+#[test]
+fn unions_are_refused() {
+    let fields = [(0, Arc::new(arrow::Field::new("a", arrow::DataType::Int32, true)))];
+    let union = UnionArray::try_new(
+        fields.into_iter().collect(),
+        vec![0i8].into(),
+        None,
+        vec![Arc::new(Int32Array::from(vec![1]))],
+    )
+    .unwrap();
+    let refused = read_columns(vec![("c", Arc::new(union))], json!({}), 0).err().unwrap();
+    assert_eq!(refused.class, ErrorClass::Schema, "{refused}");
+    assert!(refused.message.contains("\"c\""), "{refused}");
+}
+
 /// Two columns of one name, and a key that a file does not have, are refused.
 #[test]
 fn columns_are_checked() {
@@ -738,4 +747,107 @@ fn columns_are_checked() {
     let config = json!({"path": path, "key": "missing"});
     let refused = read_with(config, "t", 1, 0).err().unwrap();
     assert!(refused.message.contains("missing"), "{refused}");
+}
+
+/// Columns that are encoded with a dictionary, however deep, follow the same rules as their
+/// values.
+#[test]
+fn dictionaries_of_times_respect_nanoseconds() {
+    let keys = || Int32Array::from(vec![Some(0), Some(1), None, Some(1)]);
+    let shared = |values: ArrayRef| -> ArrayRef {
+        Arc::new(DictionaryArray::<arrow::Int32Type>::new(keys(), values))
+    };
+    let at = TimestampNanosecondArray::from(vec![1_000, 1_001]).with_timezone("UTC");
+    let time = Time64NanosecondArray::from(vec![2_000, 2_001]);
+    let columns =
+        || vec![("at", shared(Arc::new(at.clone()))), ("time", shared(Arc::new(time.clone())))];
+
+    let refused = read_columns(columns(), json!({}), 0).err().unwrap();
+    assert_eq!(refused.class, ErrorClass::BadRows, "{refused}");
+    let got = read_columns(columns(), json!({}), 2).unwrap();
+    assert_eq!(got.rows, [vec![int(1), int(2)], vec![Cell::Null, Cell::Null]]);
+    assert_eq!(got.rejected.count, 2);
+
+    let got = read_columns(columns(), json!({"nanoseconds": "cut"}), 0).unwrap();
+    assert_eq!(got.rows[1], [int(1), int(2)]);
+    assert_eq!(got.rows[3], [int(1), int(2)]);
+
+    let got = read_columns(columns(), json!({"nanoseconds": "text"}), 0).unwrap();
+    assert_eq!(got.schema.fields[0].ty, T::Text);
+    assert_eq!(got.rows[1], [t("1970-01-01T00:00:00.000001001Z"), t("00:00:00.000002001")]);
+}
+
+/// A dictionary may hold any type, not only text.
+#[test]
+fn dictionaries_of_nested_values_are_json() {
+    let keys = Int8Array::from(vec![Some(1), None, Some(0)]);
+    let names = StringArray::from(vec!["ann", "bob"]);
+    let field = Arc::new(arrow::Field::new("name", arrow::DataType::Utf8, true));
+    let people = StructArray::from(vec![(field, Arc::new(names) as ArrayRef)]);
+    let people = DictionaryArray::new(keys.clone(), Arc::new(people));
+    let numbers = Int64Array::from(vec![1, 2, 3]);
+    let item = Arc::new(arrow::Field::new("item", arrow::DataType::Int64, true));
+    let offsets = OffsetBuffer::from_lengths([2, 1]);
+    let lists = ListArray::new(item, offsets, Arc::new(numbers), None);
+    let lists = DictionaryArray::new(keys, Arc::new(lists));
+    let columns: Vec<(&str, ArrayRef)> = vec![("p", Arc::new(people)), ("l", Arc::new(lists))];
+    let got = read_columns(columns, json!({}), 0).unwrap();
+    assert_eq!(got.schema.fields[0].ty, T::Json);
+    assert_eq!(
+        got.rows,
+        [
+            vec![t("{\"name\":\"bob\"}"), t("[3]")],
+            vec![Cell::Null, Cell::Null],
+            vec![t("{\"name\":\"ann\"}"), t("[1,2]")],
+        ]
+    );
+}
+
+/// Before Arrow 0.15 a message began with its length alone, and four zeros ended a stream.
+#[test]
+fn streams_of_old_programs() {
+    let table = table(&[("id", T::Int64)]);
+    let rows: Vec<Row> = (0..10).map(|i| vec![int(i)]).collect();
+    let batch = elver_testkit::data::to_batch(&table.schema, &rows).unwrap();
+    let options =
+        ::arrow::ipc::writer::IpcWriteOptions::try_new(8, true, ::arrow::ipc::MetadataVersion::V4)
+            .unwrap();
+    let mut bytes = vec![];
+    let mut writer = ::arrow::ipc::writer::StreamWriter::try_new_with_options(
+        &mut bytes,
+        &batch.schema(),
+        options,
+    )
+    .unwrap();
+    writer.write(&batch.slice(0, 4)).unwrap();
+    writer.write(&batch.slice(4, 6)).unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+    assert_eq!(bytes[bytes.len() - 4..], [0; 4]);
+    for end in [bytes.len(), bytes.len() - 4] {
+        let got = read_bytes(&bytes[..end], "t.ipc").unwrap();
+        let mut read = got.rows;
+        read.sort();
+        assert_eq!(read, rows);
+    }
+}
+
+/// A date of milliseconds has whole days only; one with a time of day, or out of range, is not
+/// turned into another date.
+#[test]
+fn dates_of_milliseconds_that_are_not_dates() {
+    let days = Date64Array::from(vec![86_400_000, 86_400_001, -1, i64::MAX / 2]);
+    let got = read_columns(vec![("d", Arc::new(days))], json!({}), 3).unwrap();
+    assert_eq!((got.rows, got.rejected.count), (vec![vec![int(1)]], 3));
+}
+
+/// Runs of one value are a way to encode them, like a dictionary.
+#[test]
+fn run_end_encoded_columns_are_their_values() {
+    let run_ends = Int32Array::from(vec![2, 3]);
+    let values = StringArray::from(vec![Some("a"), None]);
+    let encoded = RunArray::<arrow::Int32Type>::try_new(&run_ends, &values).unwrap();
+    let got = read_columns(vec![("c", Arc::new(encoded))], json!({}), 0).unwrap();
+    assert_eq!(got.schema.fields[0].ty, T::Text);
+    assert_eq!(got.rows, [vec![t("a")], vec![t("a")], vec![Cell::Null]]);
 }

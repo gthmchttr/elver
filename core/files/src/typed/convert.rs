@@ -2,7 +2,7 @@
 
 use super::{nested, Nanoseconds};
 use elver_sdk::arrow::array::*;
-use elver_sdk::arrow::compute::{cast_with_options, CastOptions};
+use elver_sdk::arrow::compute::{cast_with_options, take, CastOptions};
 use elver_sdk::arrow::datatypes::*;
 use elver_sdk::protocol::ColumnType;
 use elver_sdk::{Error, ErrorClass, Result};
@@ -53,6 +53,10 @@ pub fn column_type(field: &Field, nanoseconds: Nanoseconds) -> Result<ColumnType
             let values = Field::new(field.name(), values.as_ref().clone(), true);
             column_type(&values.with_metadata(field.metadata().clone()), nanoseconds)?
         }
+        D::RunEndEncoded(_, values) => {
+            let values = values.as_ref().clone().with_name(field.name());
+            column_type(&values.with_metadata(field.metadata().clone()), nanoseconds)?
+        }
         D::List(_)
         | D::LargeList(_)
         | D::ListView(_)
@@ -78,10 +82,6 @@ fn arrow_failed(e: impl std::fmt::Display) -> Error {
     Error::fatal(e.to_string())
 }
 
-fn is_nested(ty: &DataType) -> bool {
-    ty.is_nested() && !matches!(ty, DataType::Dictionary(..))
-}
-
 /// `to` is the lane's type of a column that [`column_type`] gave this type, or one that holds it.
 pub fn convert(
     array: &ArrayRef,
@@ -93,7 +93,22 @@ pub fn convert(
     if array.data_type() == to {
         return fine(array.clone());
     }
-    if is_nested(array.data_type()) {
+    // Dictionaries and runs are ways to write values, which are converted like any others.
+    let decoded = match array.data_type() {
+        DataType::Dictionary(..) => {
+            let dictionary = array.as_any_dictionary();
+            Some(take(dictionary.values(), dictionary.keys(), None).map_err(arrow_failed)?)
+        }
+        DataType::RunEndEncoded(_, values) => Some(
+            cast_with_options(array, values.data_type(), &CastOptions::default())
+                .map_err(arrow_failed)?,
+        ),
+        _ => None,
+    };
+    if let Some(decoded) = decoded {
+        return convert(&decoded, field, to, nanoseconds);
+    }
+    if array.data_type().is_nested() {
         return nested::to_json(array, field, nanoseconds);
     }
     let cut = nanoseconds == Nanoseconds::Cut;
@@ -119,6 +134,14 @@ pub fn convert(
                 }
             };
             Arc::new(values.with_timezone_opt(zone.clone()))
+        }
+        // The library would drop the time of day, and wrap days that do not fit.
+        (DataType::Date64, DataType::Date32) => {
+            why = "a date in milliseconds that is not a day, or is too far from 1970";
+            const DAY: i64 = 86_400_000;
+            let day = |v: i64| (v % DAY == 0).then(|| i32::try_from(v / DAY).ok()).flatten();
+            let values: Date32Array = array.as_primitive::<Date64Type>().unary_opt(day);
+            Arc::new(values)
         }
         (DataType::Time64(TimeUnit::Nanosecond), DataType::Time64(_)) => {
             why = FINER;

@@ -1055,3 +1055,15 @@ fn geoparquet_from_pyarrow() {
     assert_eq!(got.rows[0][2], Cell::Bytes(wkb_point(1.5, 52.0)));
     assert_eq!(got.rows[3][2], Cell::Null);
 }
+
+/// A file may ask for its values back in a dictionary, whatever their type.
+#[test]
+fn dictionaries_of_times_respect_nanoseconds() {
+    let keys = Int32Array::from(vec![Some(0), Some(1), None]);
+    let at = TimestampNanosecondArray::from(vec![1_000, 1_001]);
+    let at = || -> ArrayRef { Arc::new(DictionaryArray::new(keys.clone(), Arc::new(at.clone()))) };
+    let refused = read_columns(vec![("at", at())], json!({}), 0).err().unwrap();
+    assert_eq!(refused.class, ErrorClass::BadRows, "{refused}");
+    let got = read_columns(vec![("at", at())], json!({"nanoseconds": "cut"}), 0).unwrap();
+    assert_eq!(got.rows, [vec![int(1)], vec![int(1)], vec![Cell::Null]]);
+}

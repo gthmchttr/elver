@@ -138,15 +138,19 @@ impl Input {
 
     fn stream(handle: &Handle, size: u64) -> Result<Self> {
         let (mut schema, mut version, mut events, mut rows) = (None, None, vec![], 0);
-        let mut at = 0;
+        let (mut at, mut ended) = (0, false);
         while at < size {
-            let Some((place, header)) = message(handle, at, size)? else {
+            let (place, header) = match message(handle, at, size)? {
+                Message::Is(place, header) => (place, header),
                 // The end of the stream: only padding may follow its marker.
-                let rest = read(handle, at + 8, size - at - 8)?;
-                if rest.iter().any(|b| *b != 0) {
-                    return Err(bad("there is more in the file after the end of the stream"));
+                Message::End(marker) => {
+                    let rest = read(handle, at + marker, size - at - marker)?;
+                    if rest.iter().any(|b| *b != 0) {
+                        return Err(bad("there is more in the file after the end of the stream"));
+                    }
+                    ended = true;
+                    break;
                 }
-                break;
             };
             version.get_or_insert(header.version);
             match header.kind {
@@ -191,6 +195,12 @@ impl Input {
             }
         }
         let schema = schema.ok_or_else(|| bad("the file has no schema, so it is not Arrow"))?;
+        // Writers may leave the end out, so this cannot be refused.
+        if !ended {
+            eprintln!(
+                "a stream has no end marker: if it was cut between two batches, rows are missing"
+            );
+        }
         Ok(Self {
             schema: Arc::new(schema),
             version: version.unwrap_or(MetadataVersion::V5),
@@ -324,25 +334,32 @@ fn header(handle: &Handle, place: &At) -> Result<Parsed> {
     Ok(parsed)
 }
 
-/// One message of a stream at `at`: where it is and its header, or `None` at the end marker.
-fn message(handle: &Handle, at: u64, size: u64) -> Result<Option<(At, Parsed)>> {
+enum Message {
+    /// Where it is, and its header.
+    Is(At, Parsed),
+    /// The marker of this many bytes that ends a stream.
+    End(u64),
+}
+
+/// The message of a stream at `at`.
+fn message(handle: &Handle, at: u64, size: u64) -> Result<Message> {
+    let cut = || bad("the file ends in the middle of a message; it may be cut short");
     if size - at < 4 {
-        return Err(bad("the file ends in the middle of a message; it may be cut short"));
+        return Err(cut());
     }
     let first = read(handle, at, 4)?;
+    // Before Arrow 0.15 there was no continuation marker, only the length.
     let (prefix, length) = if first == CONTINUATION {
         if size - at < 8 {
-            return Err(bad("the file ends in the middle of a message; it may be cut short"));
+            return Err(cut());
         }
-        let length = i32::from_le_bytes(read(handle, at + 4, 4)?.try_into().unwrap());
-        if length == 0 {
-            return Ok(None);
-        }
-        (8, length)
+        (8, i32::from_le_bytes(read(handle, at + 4, 4)?.try_into().unwrap()))
     } else {
-        // Before Arrow 0.15 there was no continuation marker, only the length.
         (4, i32::from_le_bytes(first.try_into().unwrap()))
     };
+    if length == 0 {
+        return Ok(Message::End(prefix));
+    }
     let length = u64::try_from(length).map_err(|_| bad("a message has a negative length"))?;
     if length > MAX_HEADER || at + prefix + length > size {
         return Err(bad("a message reaches past the end of the file; it may be cut short"));
@@ -354,5 +371,5 @@ fn message(handle: &Handle, at: u64, size: u64) -> Result<Option<(At, Parsed)>> 
     if at + header + body > size {
         return Err(bad("a batch reaches past the end of the file; it may be cut short"));
     }
-    Ok(Some((At { offset: at, header, body }, parsed)))
+    Ok(Message::Is(At { offset: at, header, body }, parsed))
 }
