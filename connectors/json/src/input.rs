@@ -383,6 +383,14 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
             let why = "the records are not in a list";
             return Err(Error::new(ErrorClass::Schema, why));
         }
+        self.items(|p, keys, values| Ok(p.record(keys, values)?.map(Wrong::Issue)))
+    }
+
+    /// Everything in the list that begins here, each read by `one`.
+    fn items(
+        &mut self,
+        one: impl Fn(&mut Parser, &mut Keys, &mut Vec<Value>) -> Result<Option<Wrong>, Broken>,
+    ) -> Flow {
         let mut more = self.enter(b']')?;
         while more {
             // As many records as the buffer holds.
@@ -392,8 +400,8 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
                 let mut p = Parser { buf: data, pos: self.input.pos };
                 p.space();
                 let start = p.pos;
-                let wrong = match p.record(self.keys, &mut self.values) {
-                    Ok(issue) => issue.map(Wrong::Issue),
+                let wrong = match one(&mut p, self.keys, &mut self.values) {
+                    Ok(wrong) => wrong,
                     Err(Broken::Unfinished) if self.input.last => return Err(self.cut_short()),
                     Err(Broken::Unfinished) => {
                         self.input.more()?;
@@ -737,56 +745,16 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
             let why = "the \"features\" of a FeatureCollection are not a list";
             return Err(Error::new(ErrorClass::Schema, why));
         }
-        let mut more = self.enter(b']')?;
-        while more {
-            loop {
-                let data = &self.input.buf[..self.input.filled];
-                let text = valid_text(data);
-                let mut p = Parser { buf: data, pos: self.input.pos };
-                p.space();
-                let start = p.pos;
-                let found = if data.get(start) == Some(&b'{') {
-                    feature(&mut p, self.keys, &mut self.values, self.geometry)
-                } else {
-                    match p.value() {
-                        Ok(_) => {
-                            self.values.clear();
-                            self.values.resize(self.keys.names().len(), MISSING_VALUE);
-                            Ok(Some(Wrong::Geo("a feature is not an object".into())))
-                        }
-                        Err(broken) => Err(broken),
-                    }
-                };
-                match found {
-                    Ok(wrong) => {
-                        self.input.pos = p.pos;
-                        self.record += 1;
-                        self.values.resize(self.keys.names().len(), MISSING_VALUE);
-                        let record = Record {
-                            buf: data,
-                            text,
-                            values: &self.values,
-                            wrong,
-                            place: Place::Record(self.record),
-                            until: self.input.consumed + p.pos as u64,
-                            raw: &data[start..p.pos],
-                        };
-                        if (self.each)(&record, self.keys)?.is_break() {
-                            return Ok(Break(()));
-                        }
-                    }
-                    Err(Broken::Unfinished) if self.input.last => return Err(self.cut_short()),
-                    Err(Broken::Unfinished) => {
-                        self.input.more()?;
-                        continue;
-                    }
-                    Err(Broken::Wrong(why)) => return Err(self.broken(why)),
-                }
-                break;
+        let geometry = self.geometry;
+        self.items(|p, keys, values| {
+            if p.buf.get(p.pos) == Some(&b'{') {
+                return feature(p, keys, values, geometry);
             }
-            more = self.another(b']')?;
-        }
-        Ok(Continue(()))
+            p.value()?;
+            values.clear();
+            values.resize(keys.names().len(), MISSING_VALUE);
+            Ok(Some(Wrong::Geo("a feature is not an object".into())))
+        })
     }
 }
 
