@@ -636,20 +636,29 @@ fn a_commit_is_finished_by_whoever_comes_next_wherever_it_stopped() {
         let label = elver_sdk::sql::hash(&format!("{}.t", db.name));
         format!("_elver_stage_{label:016x}_0123456789abcdef")
     };
-    let crash = |steps: &dyn Fn(&str) -> Vec<String>, moves: bool| {
+    let rows = "SELECT number + 10, 'new' FROM numbers(6)";
+    let prepare = |steps: &dyn Fn(&str) -> Vec<String>, moves: bool, twice: bool| {
         let db = Database::new();
         db.run(
             "CREATE TABLE t (id Int64, v Nullable(String)) ENGINE = MergeTree \
              PARTITION BY id % 3 ORDER BY id COMMENT 'mine'",
         );
         db.run("INSERT INTO t VALUES (1, 'old')");
+        if twice {
+            db.run(&format!("INSERT INTO t {rows}"));
+        }
         // Makes Elver's own tables.
         drop(lock_as(&db, "other").unwrap());
         let stage = stage(&db);
         db.run(&format!("CREATE TABLE {stage} AS t"));
-        db.run(&format!("INSERT INTO {stage} SELECT number + 10, 'new' FROM numbers(6)"));
+        db.run(&format!("INSERT INTO {stage} {rows}"));
+        let newest = "SELECT max(max_block_number) FROM system.parts \
+                      WHERE database = currentDatabase() AND table = 't'";
+        let newest: u64 = shown(&db, newest)[0].parse().unwrap();
         let plan = match moves {
-            true => json!({ "token": "k", "moves": [&stage, "t", ["0", "1", "2"]], "swap": null }),
+            true => {
+                json!({ "token": "k", "moves": [&stage, "t", ["0", "1", "2"], newest], "swap": null })
+            }
             false => json!({ "token": "k", "moves": null, "swap": [&stage, true] }),
         };
         db.run(&format!("ALTER TABLE {stage} MODIFY COMMENT 'mine[elver:k]'"));
@@ -663,6 +672,7 @@ fn a_commit_is_finished_by_whoever_comes_next_wherever_it_stopped() {
         steps(&stage).iter().for_each(|sql| db.run(sql));
         db
     };
+    let crash = |steps: &dyn Fn(&str) -> Vec<String>, moves| prepare(steps, moves, false);
     let all = ["1", "10", "11", "12", "13", "14", "15"];
     let ids = "SELECT id FROM t ORDER BY id";
     let done = |db: &Database, expected: &[&str]| {
@@ -687,6 +697,10 @@ fn a_commit_is_finished_by_whoever_comes_next_wherever_it_stopped() {
     for moved in 0..=3 {
         done(&crash(&step(moved, "MOVE"), true), &all);
         done(&crash(&step(moved, "ATTACH"), true), &all);
+        // An earlier load had exactly the same rows, and both count.
+        let both = prepare(&step(moved, "ATTACH"), true, true);
+        let twice: Vec<_> = all[1..].iter().flat_map(|id| [*id, *id]).collect();
+        done(&both, &[&all[..1], &twice].concat());
     }
     done(&crash(&|_| vec![], false), &all[1..]);
     done(&crash(&|stage| vec![format!("EXCHANGE TABLES t AND {stage}")], false), &all[1..]);

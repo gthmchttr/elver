@@ -24,7 +24,8 @@
 //! - a partition was moved if it is gone from the staging table, which only this commit empties. If
 //!   that table is missing, nobody can tell, which is an error and never counts as moved. If the
 //!   server died while it moved a partition, parts of it can be in both tables. They are the same
-//!   files, so their hashes tell, and the copies are dropped.
+//!   files, so their hashes tell, and the copies are dropped. Only parts that the target did not
+//!   have before the commit count, because an earlier load may have had the same rows.
 //! - tables were swapped if the target has the token of the plan in its comment.
 //!
 //! **Taken back** is a commit only if the server refused its first step, and its rows are all still
@@ -186,8 +187,9 @@ struct Stage {
 #[derive(Debug, Clone, PartialEq)]
 struct Plan {
     token: String,
-    /// From this table, into that one, these partitions by their ids.
-    moves: Option<(String, String, Vec<String>)>,
+    /// From this table, into that one, these partitions by their ids. The number is that of the
+    /// newest block that the other one had before.
+    moves: Option<(String, String, Vec<String>, u64)>,
     /// The table that takes the name of the target, and whether there is one that has it now.
     swap: Option<(String, bool)>,
 }
@@ -742,7 +744,9 @@ impl Inner {
                     let alter = change.alter.join(", ");
                     self.execute(&format!("ALTER TABLE {} {alter}", sql(&target)))?;
                 }
-                plan.moves = Some((name, target.name.clone(), self.partitions(&stage.table)?));
+                let partitions = self.partitions(&stage.table)?;
+                let newest = self.newest_block(&target)?;
+                plan.moves = Some((name, target.name.clone(), partitions, newest));
             }
             (WriteMode::Append, now) => {
                 if let Some(now) = now {
@@ -765,7 +769,8 @@ impl Inner {
                 let all = self.collected()?;
                 self.check_collected(&all, spec.chunk)?;
                 let partitions = self.partitions(&stage.table)?;
-                plan.moves = Some((name, all.name.clone(), partitions));
+                let newest = self.newest_block(&all)?;
+                plan.moves = Some((name, all.name.clone(), partitions, newest));
                 plan.swap = spec.last.then(|| (all.name.clone(), stage.over));
             }
             (WriteMode::Merge, now) => {
@@ -851,7 +856,7 @@ impl Inner {
 
     /// Does what is left of a plan. Returns why the server refuses it, if nothing of it was done.
     fn carry_out(&mut self, plan: &Plan, after_crash: bool) -> Result<Option<Error>> {
-        if let Some((from, into, partitions)) = &plan.moves {
+        if let Some((from, into, partitions, newest)) = &plan.moves {
             let from = self.table.sibling(from.clone());
             let into = self.table.sibling(into.clone());
             if self.relation(&from)?.is_none() {
@@ -862,7 +867,7 @@ impl Inner {
                     from.label()
                 )));
             }
-            let copied = after_crash && self.drop_copies(&from, &into)?;
+            let copied = after_crash && self.drop_copies(&from, &into, *newest)?;
             for id in self.partitions(&from)? {
                 let moved = self.execute(&format!(
                     "ALTER TABLE {} MOVE PARTITION ID {} TO TABLE {}",
@@ -913,9 +918,9 @@ impl Inner {
     }
 
     /// Drops the parts that a dying server had copied to the other table, but not yet removed here,
-    /// and returns whether there were any.
+    /// and returns whether there were any. They are newer there than the block `newest`.
     /// Those that were merged there since are known for some minutes too.
-    fn drop_copies(&mut self, from: &Table, into: &Table) -> Result<bool> {
+    fn drop_copies(&mut self, from: &Table, into: &Table, newest: u64) -> Result<bool> {
         let database = literal(self.table.namespace.as_deref().unwrap_or_default());
         let parts = |what: &str, table: &Table, more: &str| {
             format!(
@@ -923,7 +928,8 @@ impl Inner {
                 literal(&table.name)
             )
         };
-        let copied = parts("hash_of_all_files", into, "");
+        let newer = format!(" AND min_block_number > {newest}");
+        let copied = parts("hash_of_all_files", into, &newer);
         let copies =
             parts("name", from, &format!(" AND active AND hash_of_all_files IN ({copied})"));
         let copies = self.client.column(&never(), &copies)?;
@@ -931,6 +937,16 @@ impl Inner {
             self.execute(&format!("ALTER TABLE {} DROP PART {}", sql(from), literal(name)))?;
         }
         Ok(!copies.is_empty())
+    }
+
+    /// Numbers of blocks only grow, so every part that a table gets later has a higher one.
+    fn newest_block(&mut self, table: &Table) -> Result<u64> {
+        let newest = format!(
+            "SELECT max(max_block_number) FROM system.parts WHERE database = {} AND table = {}",
+            literal(table.namespace.as_deref().unwrap_or_default()),
+            literal(&table.name)
+        );
+        self.client.count(&never(), &newest)
     }
 
     fn set_comment(&mut self, table: &Table, comment: &str) -> Result<()> {
@@ -1229,7 +1245,7 @@ mod tests {
     fn a_plan_comes_back_as_it_was() {
         let plan = Plan {
             token: "t".into(),
-            moves: Some(("a".into(), "b".into(), vec!["all".into(), "\"\\'".into()])),
+            moves: Some(("a".into(), "b".into(), vec!["all".into(), "\"\\'".into()], 7)),
             swap: Some(("c".into(), true)),
         };
         assert_eq!(Plan::read(&plan.write()).unwrap(), plan);
