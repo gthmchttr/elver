@@ -115,12 +115,16 @@ impl Input {
             .map_err(|e| bad(format!("the schema cannot be read: {e}")))?;
         let mut events = vec![];
         let mut rows = 0;
+        // What the messages say counts. pyarrow can give the footer a later version than them.
+        let mut version = None;
         let dictionaries = footer.dictionaries().map(|d| d.iter().collect::<Vec<_>>());
         for block in dictionaries.unwrap_or_default() {
             let place = place(block, at)?;
-            if !matches!(header(handle, &place)?.kind, Header::Dictionary) {
+            let header = header(handle, &place)?;
+            if !matches!(header.kind, Header::Dictionary) {
                 return Err(bad("a dictionary in the footer is not a dictionary"));
             }
+            version.get_or_insert(header.version);
             events.push(Event::Dictionary(place));
         }
         let batches = footer.recordBatches().map(|b| b.iter().collect::<Vec<_>>());
@@ -130,10 +134,12 @@ impl Input {
             let Header::Batch(n) = header.kind else {
                 return Err(bad("a batch in the footer is not a record batch"));
             };
+            version.get_or_insert(header.version);
             rows += n;
             events.push(Event::Batch(place, n));
         }
-        Ok(Self { schema: Arc::new(schema), version: footer.version(), events, rows })
+        let version = version.unwrap_or(footer.version());
+        Ok(Self { schema: Arc::new(schema), version, events, rows })
     }
 
     fn stream(handle: &Handle, size: u64) -> Result<Self> {

@@ -866,3 +866,38 @@ fn files_of_a_largest_size() {
     got.sort_by(|a, b| a[0].order(&b[0]));
     assert_eq!(got, rows);
 }
+
+/// Asked for the old format, pyarrow marks the messages of a file as version 4 and its footer
+/// as version 5.
+#[test]
+fn a_footer_of_another_version_than_its_messages() {
+    use ::arrow::ipc::writer::{FileWriter, IpcWriteOptions};
+    use ::arrow::ipc::MetadataVersion;
+    let table = table(&[("id", T::Int64)]);
+    let rows: Vec<Row> = (0..10).map(|i| vec![int(i)]).collect();
+    let batch = elver_testkit::data::to_batch(&table.schema, &rows).unwrap();
+    let options = IpcWriteOptions::try_new(8, true, MetadataVersion::V4).unwrap();
+    let mut bytes = vec![];
+    let mut writer =
+        FileWriter::try_new_with_options(&mut bytes, &batch.schema(), options).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+
+    // The footer is a table of a flatbuffer, and its first field is the version.
+    let end = bytes.len() - 10;
+    let length = i32::from_le_bytes(bytes[end..end + 4].try_into().unwrap()) as usize;
+    let footer = end - length;
+    let number = |at: usize, n: usize| {
+        bytes[at..at + n].iter().rev().fold(0usize, |v, b| v << 8 | usize::from(*b))
+    };
+    let root = footer + number(footer, 4);
+    let fields = root - number(root, 4);
+    let version = root + number(fields + 4, 2);
+    assert_eq!(bytes[version], MetadataVersion::V4.0 as u8);
+    bytes[version] = MetadataVersion::V5.0 as u8;
+
+    let mut got = read_bytes(&bytes, "t.arrow").unwrap().rows;
+    got.sort_by(|a, b| a[0].order(&b[0]));
+    assert_eq!(got, rows);
+}
