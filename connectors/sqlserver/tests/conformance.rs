@@ -248,13 +248,21 @@ fn read_target(db: &mut Db, table: &TableDef) -> Result<Option<Vec<Row>>> {
          WHERE c.object_id = OBJECT_ID(N'{}') ORDER BY c.column_id",
         target.replace('\'', "''")
     );
+    let exists = format!(
+        "SELECT 1 FROM sys.tables WHERE schema_id = SCHEMA_ID() AND name = N'{}'",
+        table.name.replace('\'', "''")
+    );
     let select: Vec<_> = table.schema.fields.iter().map(shown).collect();
     // A replace may change the table between the two looks at it, so look again.
     let mut last = String::new();
     for _ in 0..20 {
         let columns = db.try_rows(&sql).map_err(Error::fatal)?;
         if columns.is_empty() {
-            return Ok(None);
+            // The number of a table that was dropped after it was looked up has no columns either.
+            if db.try_rows(&exists).map_err(Error::fatal)?.is_empty() {
+                return Ok(None);
+            }
+            continue;
         }
         let columns: Vec<_> =
             columns.iter().map(|c| (c[0].clone().unwrap(), c[1].clone().unwrap())).collect();

@@ -124,7 +124,7 @@ Append, replace, merge with deletes, schema changes, loads in chunks and several
 
 - One load at a time writes a target. The lock is one of `sp_getapplock`, so it also holds between machines and ends with the connection.
 - Rows are staged in tables whose names begin with `_elver_stage_`, next to the target. A dead run leaves them there, and the next one removes them. Texts go through `tempdb` first, as that costs the server less.
-- **A replace puts a new table in the place of the old one** if nothing would be lost: no indexes, keys, triggers, defaults, checks, grants, descriptions, compression or change tracking, and the same columns. Otherwise the table is emptied and filled in the same transaction, which is slower. To swap, the server waits for everybody who reads the table, and keeps new readers waiting for a moment.
+- **A replace gives the table all its new rows in one step** if nothing would be lost: no indexes, keys, triggers, defaults, checks, grants, descriptions, compression or change tracking, and the same columns. Otherwise the table is emptied and filled in the same transaction, which is slower. To swap, the server waits for everybody who reads the table, and keeps new readers waiting for a moment. A reader sees all old rows or all new ones.
 - With `READ_COMMITTED_SNAPSHOT`, others can read the old rows until the commit. Without it, they wait.
 - A replace is refused if a foreign key would delete or change rows of other tables. Use merge.
 - A value that does not fit your own column exactly is an error, never rounded, cut or replaced by a question mark.
@@ -160,7 +160,7 @@ GRANT CREATE TABLE TO loader;
 GRANT SELECT, INSERT, UPDATE, DELETE, ALTER ON SCHEMA::dbo TO loader;
 ```
 
-These are enough for every way of writing. With `CONTROL` on the table and `GRANT SELECT ON sys.sql_expression_dependencies TO loader` as well, `replace` can put a new table in the place of the old one if nothing else belongs to that, which is faster than exchanging its rows.
+These are enough for every way of writing. With `CONTROL` on the table and `GRANT SELECT ON sys.sql_expression_dependencies TO loader` as well, `replace` can give a table all its new rows in one step if nothing else belongs to it, which is faster than emptying and filling it.
 
 ## Not supported
 

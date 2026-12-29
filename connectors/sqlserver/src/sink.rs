@@ -463,6 +463,18 @@ impl Dialect for Db {
         self.connection.batch(&sql)
     }
 
+    /// The target gets the rows of the new table and stays the table it is. With another table under
+    /// its name, readers that come at this very moment would be told that there is none.
+    fn swap(&mut self, new: &Table, target: &Table) -> Result<()> {
+        if !self.exists(target)? {
+            return self.rename(new, target);
+        }
+        let (new, target) = (new.sql(), target.sql());
+        self.connection.batch(&format!("TRUNCATE TABLE {target}"))?;
+        self.connection.batch(&format!("ALTER TABLE {new} SWITCH TO {target}"))?;
+        self.connection.batch(&format!("DROP TABLE {new}"))
+    }
+
     fn alter(
         &mut self,
         table: &Table,

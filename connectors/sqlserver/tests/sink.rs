@@ -11,7 +11,7 @@ use elver_testkit::{lock, lookup};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::*;
@@ -60,9 +60,10 @@ fn shape(db: &Database, table: &str) -> Rows {
     ))
 }
 
-/// Another table that takes the place of one has another number.
+/// The number of what holds the rows, which is another one after a swap.
 fn number(db: &Database, table: &str) -> Option<String> {
-    db.value(&format!("SELECT OBJECT_ID('{table}')"))
+    let sql = "SELECT max(hobt_id) FROM sys.partitions WHERE object_id = OBJECT_ID";
+    db.value(&format!("{sql}('{table}')"))
 }
 
 fn leftovers(db: &Database) -> Vec<Option<String>> {
@@ -134,6 +135,33 @@ fn a_replace_swaps_tables_unless_one_thing_would_be_lost() {
         assert_eq!(number(&db, "t") == before.1, !what.is_empty(), "{what}");
         assert_eq!(leftovers(&db), [], "{what}");
     }
+}
+
+#[test]
+fn readers_do_not_notice_a_replace() {
+    let db = Database::new();
+    let (mut table, rows) = numbers("t", 0..100);
+    table.key.clear();
+    put(&db, &table, &rows, Replace, "first").unwrap();
+    let before = db.value("SELECT OBJECT_ID('t')");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _stop = Stop(&done);
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut reader = db.client();
+                while !done.load(SeqCst) {
+                    // Looks the table up each time.
+                    let found = reader.try_rows("SELECT id, v FROM t OPTION (RECOMPILE)").unwrap();
+                    assert_eq!(found.len(), 100);
+                }
+            });
+        }
+        for run in 0..60 {
+            put(&db, &table, &rows, Replace, &run.to_string()).unwrap();
+        }
+    });
+    assert_eq!(db.value("SELECT OBJECT_ID('t')"), before);
 }
 
 /// The rights that the README asks for. Nobody can see with them what depends on a table.
