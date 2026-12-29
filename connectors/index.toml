@@ -66,3 +66,16 @@ url = "mysql://root:secret@127.0.0.1:3306"
 ready = ["mariadb-admin", "ping", "-h", "127.0.0.1"]
 environment = { MARIADB_ROOT_PASSWORD = "secret" }
 args = ["--local-infile=ON", "--max-connections=500", "--log-bin", "--binlog-format=ROW", "--server-id=1"]
+
+[[connector]]
+name = "sqlserver"
+path = "connectors/sqlserver"
+
+[[connector.service]]
+image = "mcr.microsoft.com/mssql/server"
+versions = ["2019-CU32-GDR14-ubuntu-20.04", "2022-CU28-GDR1-ubuntu-22.04", "2025-CU11-GDR1-ubuntu-24.04"]
+port = 1433
+variable = "ELVER_TEST_SQLSERVER"
+url = "sqlserver://sa:Secret!123@127.0.0.1:1433"
+ready = ["sh", "-c", "/opt/mssql-tools*/bin/sqlcmd -C -S 127.0.0.1 -U sa -P 'Secret!123' -Q 'SELECT 1'"]
+environment = { ACCEPT_EULA = "Y", MSSQL_PID = "Developer", MSSQL_TELEMETRY_ENABLED = "FALSE", MSSQL_SA_PASSWORD = "Secret!123" }

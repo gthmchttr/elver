@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Postgres, MySQL (also for MariaDB), SQLite and DuckDB each have a connector that is both source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, Parquet, Postgres, MySQL (also for MariaDB), SQL Server, SQLite and DuckDB each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, Windows.
 
@@ -72,7 +72,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 
 | Sink | Replace | Append | Merge |
 |---|---|---|---|
-| Postgres, DuckDB, SQLite, MySQL | yes | yes | yes |
+| Postgres, DuckDB, SQLite, MySQL, SQL Server | yes | yes | yes |
 | CSV/JSON/Parquet directory | yes | yes, as new files | refused |
 | CSV/JSON/Parquet single file | yes | refused | refused |
 
@@ -101,6 +101,8 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **Postgres change capture:** logical replication with `pgoutput`; the slot advances on acknowledge. Needs `wal_level=logical`.
 - **MySQL and MariaDB:** `LOAD DATA LOCAL`, or many rows in one `INSERT` where the server does not allow it. DDL ends a transaction there, so tables are made and changed before it. Append and merge commit in one transaction; a new table and a replace commit with one `RENAME TABLE`, and a mark in the comment of the table says so. The connector speaks the protocol itself: the available client decodes each value on its own, and brings a second TLS.
 - **MySQL and MariaDB change capture:** the binary log, read as a replica would. The server keeps no slot for a reader, so the position proves itself: the time of the log file and the checksum of the last event must be the same. Rows are decoded with the columns they had when they were written; what the log leaves open is a lost position. Needs `binlog_format=ROW`.
+- **SQL Server:** bulk load into staging tables, then one transaction for tables, rows and receipts, as DDL can be rolled back there. Values go through a temporary table with limited columns, because the server loads and indexes `(max)` columns several times slower. Merge is `DELETE`, `UPDATE` and `INSERT`, not `MERGE`. The library `tiberius` runs without its runtime and its encryption: both sides agree on TLS inside the protocol's own packets, which `wire.rs` does with core's TLS, so that `sslmode` means the same as everywhere.
+- **SQL Server change capture:** Change Tracking, which knows the keys that changed, joined to the table in one snapshot. The position holds what the table looked like, because the server does not log `TRUNCATE`, new columns with values or a restored backup. It needs no job, unlike Change Data Capture.
 - **SQLite:** one writer, one transaction.
 - **SQLite and DuckDB** keep no change log, so resuming is a declared limit there; use a cursor.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.

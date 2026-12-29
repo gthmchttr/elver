@@ -63,7 +63,7 @@ streams:
   - public.orders:
       from: { where: "status = 'paid' AND total > 100" }
 ```
-- It is written in the SQL of the source, which must be a database: `postgres`, `mysql`, `sqlite` or `duckdb`.
+- It is written in the SQL of the source, which must be a database: `postgres`, `mysql`, `sqlserver`, `sqlite` or `duckdb`.
   The database itself applies it. A row for which it gives null is left out, as in any SQL.
 - At the top it applies to every stream, and each of them needs the columns it names. A stream takes
   its own in place of that, or `where: null` to load all rows.
@@ -101,7 +101,7 @@ A table's schema can be left out if only one table in the source has that name: 
 | `sales.orders` | `sales.orders` | `sales.orders` | `sales_orders` | `sales.orders` |
 
 - **The default schema** of the source becomes the default schema of the destination: `public` in
-  Postgres, `main` in DuckDB.
+  Postgres, `main` in DuckDB, `dbo` in SQL Server.
 - **MySQL and MariaDB** call a schema a database. The default one is the one in the URL.
 - **SQLite has no schemas**, so any other schema becomes the start of the name.
 - **Files** keep the full name, which `{stream}`, `{schema}` and `{table}` in a `path` can use.

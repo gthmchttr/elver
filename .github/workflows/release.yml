@@ -19,6 +19,7 @@ on:
           - parquet
           - postgres
           - sqlite
+          - sqlserver
           - all
   pull_request:
     paths: [.github/workflows/release.yml, install.sh, docker/**, tools/**]
