@@ -134,6 +134,18 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 
 **Tested** on RustFS, MinIO, Azurite, Cloudflare's local R2 and Google's test bench (which lacks some requests, so the tests translate them), also with breaking connections, crashes and competing loads. The file connectors run the whole conformance suite there. RustFS and MinIO are the real servers; nothing has run in a real cloud yet, so the clouds are beta.
 
+## Web APIs
+`core/web` reads an API that answers in JSON from a description. A connector such as `frankfurter` is a small program with a description in it, and `rest` takes one from the pipeline file. So a new API needs no code for requests, limits or positions.
+
+- **The position is one value for each part,** such as each place: `{"daily": {"berlin": "2026-12-20"}}`. One value for a whole stream would leave a place that is added later without its history.
+- **Only days that are over are loaded,** after a delay, because values of the last days still change. The runner says in `StreamOpen.repeats` whether rows are merged; only then are days read again for corrections.
+- **Everything is fetched into a temporary file when a read is opened.** All rows are then from one time, a broken page is known before anything is loaded, and a run that is killed makes the same requests again. It costs disk, and the first row comes late.
+- **A login never leaves its server.** A redirect or a next page on another one is an error, and so is a page that comes twice.
+- **`Retry-After` is obeyed,** for all requests to that server. A wait of more than five minutes ends the run and says when to try again.
+- **They are sources only,** as such APIs take no data.
+
+**Tested** only against servers on this machine that answer as the documents of each API say, so all of them are beta.
+
 ## Beyond plain tables
 - **Change data capture.** A change lane has two extra columns: `_elver_deleted` and `_elver_seq`. The sequence orders changes across lanes, so reading stays parallel. Merge applies changes; append keeps them as a history.
 - **Positions.** `Resume` continues from an opaque value only the source understands: a log offset, page token or list of files already loaded. It is stored with the data it follows. The SDK withholds it until every planned partition was read.
@@ -148,14 +160,14 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 **Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), endless streaming (use repeated bounded reads), and nested types other than JSON text.
 
 ## Versions
-Elver (`core/cli`) and each connector have their own. The crates of `core` stay at 0.1.0, and `core/cloud` at 0.0.1 as long as it is beta, because their version is in the lock file of every connector. A connector works with an Elver that speaks the same protocol, whatever their versions are; before protocol 1.0 that means exactly the same. Any change that an older side would misunderstand must raise `PROTOCOL`.
+Elver (`core/cli`) and each connector have their own. The crates of `core` stay at 0.1.0, and `core/cloud`, `core/web` and the connectors for web APIs at 0.0.1 as long as they are beta, because their version is in the lock file of every connector. A connector works with an Elver that speaks the same protocol, whatever their versions are; before protocol 1.0 that means exactly the same. Any change that an older side would misunderstand must raise `PROTOCOL`.
 
 Before 1.0 nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides every change of version.
 
 ## State of the work
 | Exists | Next |
 |---|---|
-| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, lines, Parquet, Arrow, Avro, Excel, Postgres (with change capture), SQLite and DuckDB, release workflow | First release; cloud storage tested in real clouds |
+| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, lines, Parquet, Arrow, Avro, Excel, Postgres (with change capture), SQLite and DuckDB, web APIs (beta), release workflow | First release; cloud storage tested in real clouds, and web APIs on the real services |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; process overhead under 5%.
 

@@ -112,3 +112,19 @@ stores = true
 name = "excel"
 path = "connectors/excel"
 stores = true
+
+[[connector]]
+name = "rest"
+path = "connectors/rest"
+
+[[connector]]
+name = "frankfurter"
+path = "connectors/frankfurter"
+
+[[connector]]
+name = "nager"
+path = "connectors/nager"
+
+[[connector]]
+name = "open-meteo"
+path = "connectors/open-meteo"

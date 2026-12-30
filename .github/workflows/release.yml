@@ -18,11 +18,15 @@ on:
           - csv
           - duckdb
           - excel
+          - frankfurter
           - json
           - lines
           - mysql
+          - nager
+          - open-meteo
           - parquet
           - postgres
+          - rest
           - sqlite
           - sqlserver
           - all

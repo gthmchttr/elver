@@ -3,11 +3,12 @@
 Written for AI agents, and useful to people. Read `core/sdk/src/traits.rs` first: it is the contract. `core/testkit/src/bin/elver-connector-ledger.rs` is a small working example of nearly everything.
 
 ## Rules
-1. **One project per system** in `connectors/<name>/`, with its own `Cargo.lock`, building one program, `elver-connector-<name>`, that is both source and sink.
+1. **One project per system** in `connectors/<name>/`, with its own `Cargo.lock`, building one program, `elver-connector-<name>`, that is both source and sink. Only where a system cannot be written to at all, as a web API that only gives data, it is a source, and declares `Feature::Sink` as a limit.
 2. **Support every `Feature`.** If the system makes one impossible, declare it with `Capabilities::limit` and a reason a user would understand. Being hard, slow or unfinished is not a reason.
 3. **Describe every setting** with a type, a default where a sensible one exists, and one line of help. Mark passwords, tokens and URLs containing them `secret()`. Give numbers their limits with `between` or `at_least`, so that wrong ones are refused the same way everywhere. Users can set each of them for single streams, unless it is marked `shared()`: do that only for what belongs to the connection or the whole database. Read shared settings with `config.all()` and all others with `config.each(…)`, which gives the right ones for a stream with `of(stream)`. File connectors get this from `elver-files`.
 4. **Say what the system calls its tables.** `default_namespace` is the one meant where none is given, as `public` in Postgres. If the settings name it, as the database in a URL, set `default_in_settings`, and give and take streams in it without a namespace. A sink without namespaces sets `flat`, and gets `sales_orders` for `sales.orders`.
-5. **Never write to stdout.** It carries the protocol. Log to stderr, without secrets or row contents.
+5. **Say what users must know first** in `Capabilities.notice`, such as that it is beta or terms of use. `elver plan` and `elver connectors` show it.
+6. **Never write to stdout.** It carries the protocol. Log to stderr, without secrets or row contents.
 
 ## What is already there
 Look here before writing any of it again. What two connectors need belongs in one of these places.
@@ -25,6 +26,8 @@ Look here before writing any of it again. What two connectors need belongs in on
 | Files in a cloud or on the web | Nothing to do with `elver_files`: read through `handle::Handle`, write through `out::Out`. Otherwise `elver_cloud`: `Stores` for the objects at an address, `Target` for commits, `ReadAhead` for reading. Declare it with `Capabilities.storage`, and read the settings with `config.storage()` |
 | Standard input and output | Nothing to do with `elver_files`. Otherwise the feature `stdio` of the SDK and `Capabilities.stdio`: `config.stdio()` is the open file if a setting `path` is `STDIO`. There is none from an older elver, so refuse then |
 | Any connector for files | `elver_files::capabilities` with the limits all of them have and the settings `run`, `env` and `timeout`. `elver_files::serve` in `main`, so that no program outlives a killed connector |
+| A web API | `elver_web`: a description is the whole connector, see [below](#a-new-web-api). For requests alone, `elver_cloud::http` has retries, `Retry-After` and limits |
+| JSON | `elver_files::json`: a parser that checks and copies nothing, types from values, and values into columns |
 | Testing any connector | `elver_testkit::driver`: start it, read and load step by step (`Loader`), `copy`. `data` for rows, `text` to write and read values as systems do |
 | Testing a connector for files | `elver_testkit::files`: implement `Format`, and `FileHarness` is the whole conformance harness and sandbox. Also shared tests, `put`, `visible`, `below`, `content` |
 | The same in object stores and on the web | `elver_testkit_cloud`: `buckets`, `everything`, `web`. See `connectors/csv/tests/cloud.rs`, and `stores = true` in `connectors/index.toml` |
@@ -97,6 +100,17 @@ fn conformance() {
 - A failure prints a seed. Repeat it with `ELVER_CONFORMANCE_SEED=<seed>`; `Options::only` runs single checks.
 - `ELVER_CONFORMANCE_ROUNDS` sets how often each crash test kills the connector: 12 by default, 1,000 before a release.
 - The suite tests what all systems share. Add your own tests for what only yours has: its types, its odd file formats, its locks.
+
+## A new web API
+`core/web` reads an API from a description: requests, limits, the login, pages, days and positions are done there. The same format is in a pipeline file for the connector `rest`, so begin with that.
+
+1. **Describe it with `rest`** in a pipeline file, see [web APIs](pipeline-file.md#web-apis), and load a little.
+2. **Make the project:** copy `connectors/nager`. `main.rs` lists the settings and turns them into the description. Give every column its type, from the API's own documents: numbers that must be exact are `numeric`. Fields that are not described are reported to the user, or named in `ignore`.
+3. **Decide what is new.** Rows of days: `days`, where `delay` is how long values of a day still change much, and `again` how long they are corrected. An id that only grows: `since`. Otherwise say in `no_resume` why it is read in full.
+4. **Write the limits of the API into it,** `limit` and `at_once`, and its terms of use into `notice` and the README.
+5. **Test it** against `elver_cloud::testing::serve` with answers in the documented shape, and with one ignored test that asks the real API at most three times. The conformance suite runs on `rest`, for all of them.
+
+If an API does not fit, add to `core/web` what others need too.
 
 ## Releasing it
 A connector has its own version in `Cargo.toml` and its own releases, and `tools/new-connector.sh` adds it to the choices of the Release button. See [releasing](releasing.md).

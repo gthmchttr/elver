@@ -733,6 +733,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "elver-web"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "chrono",
+ "elver-cloud",
+ "elver-files",
+ "elver-sdk",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
