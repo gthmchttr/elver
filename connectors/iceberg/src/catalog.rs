@@ -516,7 +516,15 @@ impl Catalog {
         });
         let url = self.url(Some(&table.space), &["tables", &table.name], cancel)?;
         let named = |e: Error| e.context(format!("table {table}"));
-        match self.send(What::Write, (Method::POST, url, Some(&body)), cancel) {
+        let send = || self.send(What::Write, (Method::POST, url.clone(), Some(&body)), cancel);
+        let mut answer = send();
+        let creates = requirements.iter().any(|r| r["type"] == "assert-create");
+        if creates && matches!(answer, Err(Problem::Missing)) {
+            // Some catalogs look for the namespace only now.
+            self.make(&table.space, cancel)?;
+            answer = send();
+        }
+        match answer {
             Ok(_) => Ok(true),
             Err(Problem::Changed) => Ok(false),
             Err(Problem::Missing) => {

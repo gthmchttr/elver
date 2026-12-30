@@ -32,6 +32,7 @@ struct Place {
     /// `None` if the table had no rows yet.
     snapshot: Option<i64>,
 }
+type Looked = (Table, Vec<Field>, Vec<String>);
 type Position = BTreeMap<String, Place>;
 
 struct View {
@@ -134,21 +135,26 @@ impl Source {
         Ok(out)
     }
 
-    fn look(&self, stream: &StreamId, cancel: &Cancel) -> Result<(Table, Vec<Field>, Vec<String>)> {
+    /// A table, its columns and its key. `None` if there is none.
+    fn look(&self, stream: &StreamId, cancel: &Cancel) -> Result<Option<Looked>> {
         let reading = self.0.of(stream)?;
         let ident = reading.place.ident(stream)?;
         let named = |e: Error| e.context(format!("table {ident}"));
-        let Some(table) = reading.load(&ident, cancel).map_err(named)? else {
-            let known = reading.place.catalog.tables(&ident.space, cancel)?;
-            let known: Vec<_> = known.iter().take(10).map(String::as_str).collect();
-            let why = format!("there is no table {ident}; there are {}", known.join(", "));
-            return Err(Error::config(why));
-        };
+        let Some(table) = reading.load(&ident, cancel).map_err(named)? else { return Ok(None) };
         let key = reading.key(stream, &table)?;
         let mut fields = table.columns().map_err(named)?;
         // A null in a key is a bad row.
         fields.iter_mut().filter(|f| key.contains(&f.name)).for_each(|f| f.nullable = false);
-        Ok((table, fields, key))
+        Ok(Some((table, fields, key)))
+    }
+
+    fn missing(&self, stream: &StreamId, cancel: &Cancel) -> Result<Error> {
+        let place = &self.0.of(stream)?.place;
+        let ident = place.ident(stream)?;
+        let known = place.catalog.tables(&ident.space, cancel)?;
+        let known: Vec<_> = known.iter().take(10).map(String::as_str).collect();
+        let why = format!("there is no table {ident}; there are {}", known.join(", "));
+        Ok(Error::config(why))
     }
 
     fn opened(
@@ -158,7 +164,9 @@ impl Source {
         left: &mut u64,
         cancel: &Cancel,
     ) -> Result<(Opened<Table>, Place, bool)> {
-        let (table, columns, key) = self.look(stream, cancel)?;
+        let Some((table, columns, key)) = self.look(stream, cancel)? else {
+            return Err(self.missing(stream, cancel)?);
+        };
         let now = table.meta.current()?.map(|s| s.snapshot_id);
         let mut place = Place { id: table.id().into(), snapshot: now };
         let mut more = false;
@@ -240,9 +248,11 @@ fn added(
     let mut at = table.meta.current()?.map(|s| s.snapshot_id);
     while at != from {
         let Some(snapshot) = at.and_then(|id| table.meta.snapshot(id)) else {
-            let why = match at {
-                Some(_) => "snapshots have expired that were not loaded yet",
-                None => "the snapshot loaded last is no longer one of the table",
+            // It is still known, but the table went back to an older one.
+            let known = from.is_some_and(|id| table.meta.snapshot(id).is_some());
+            let why = match at.is_none() || known {
+                true => "the snapshot loaded last is no longer one of the table",
+                false => "snapshots have expired that were not loaded yet",
             };
             return Err(lost(name, why));
         };
@@ -315,9 +325,10 @@ impl elver_sdk::Source for Source {
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {
-        each(&self.tables(cancel)?, AT_ONCE, |stream| {
+        let all = each(&self.tables(cancel)?, AT_ONCE, |stream| {
             cancel.check()?;
-            let (table, fields, key) = self.look(stream, cancel)?;
+            // It may be gone since the catalog named it.
+            let Some((table, fields, key)) = self.look(stream, cancel)? else { return Ok(None) };
             let now = table.meta.current()?;
             // Some programs do not say how many there are.
             let count = |what: &str| match now {
@@ -326,7 +337,7 @@ impl elver_sdk::Source for Source {
             };
             let gone = count("total-position-deletes").unwrap_or(0);
             let note = "loads added rows only, and fails if older ones were changed or deleted";
-            Ok(StreamInfo {
+            Ok::<_, Error>(Some(StreamInfo {
                 id: stream.clone(),
                 schema: Schema { fields },
                 primary_key: key,
@@ -335,8 +346,9 @@ impl elver_sdk::Source for Source {
                 filter: None,
                 resume: Resume { refused: None, note: Some(note.into()) },
                 loses: None,
-            })
-        })
+            }))
+        })?;
+        Ok(all.into_iter().flatten().collect())
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
