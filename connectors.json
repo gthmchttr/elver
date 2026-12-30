@@ -4,19 +4,27 @@
   "csv": [
    {
     "version": "0.1.0",
-    "tag": "v0.1.0",
+    "tag": "csv-v0.1.0",
     "protocol": {
      "major": 0,
-     "minor": 0
+     "minor": 2
     },
     "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-csv-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "5a9948cbb441af93cfb9b0e0f6312b59ad96ab3bfa65564b8a75a6ce7ff341f1"
+     },
      "aarch64-unknown-linux-gnu": {
       "name": "elver-connector-csv-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "6202a2ff6d1f3f17debaf5fc8c83b0c410aece1b759c7d96d2c2bd849804bbe6"
+      "sha256": "303cbc5bfb713ca05eab40af902e9ebbccfad0274cee56172619b9a67272465b"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-csv-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "bb5e4355e09fee511fabc82f2f4512c32b614da10e8ece6558809b3610b7361c"
      },
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-csv-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "a6bd22ebd0e7d9c71b161ba52031e8eaed3d8885f1450f94caaee8c913da0225"
+      "sha256": "758c4f2a2843edc4b644be3130f09fa3ebcd2d7c4b26dc7ad988cc8c4b3a68b7"
      }
     }
    }
@@ -24,19 +32,27 @@
   "duckdb": [
    {
     "version": "0.1.0",
-    "tag": "v0.1.0",
+    "tag": "duckdb-v0.1.0",
     "protocol": {
      "major": 0,
-     "minor": 0
+     "minor": 2
     },
     "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-duckdb-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "5421fb0ed32957fb4149c4576caf39b77ed4288c25ce5bc2d7cdf731759dcc09"
+     },
      "aarch64-unknown-linux-gnu": {
       "name": "elver-connector-duckdb-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "715539a94cd80d0650dc0ede90e43f615960e206598a3640be9d7e95ff48d349"
+      "sha256": "a32249033364a47cabb30e8028b67b98bb48191131a65f771a25d029d9aaba91"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-duckdb-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "608674ba9d1269172ace0fb0a54739fd8df7ad92032a01002505c0381601e9c0"
      },
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-duckdb-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "7023e6ddbe1bbdcdbc6595c3529f8a2694979cd21bdb9a6c61397214c1ad6cea"
+      "sha256": "79606776af67cb1a915322a3b42fb104146b2bf0ecdd2571641717bb9a5d34c1"
      }
     }
    }
@@ -47,16 +63,24 @@
     "tag": "v0.1.0",
     "protocol": {
      "major": 0,
-     "minor": 0
+     "minor": 2
     },
     "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "26ef30a8edeb1dd8a206afafdbbbda61d9c441cd1a7aa861562860811bdc60dc"
+     },
      "aarch64-unknown-linux-gnu": {
       "name": "elver-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "c57deca6b3a1bf96569a97eb214a91d2e426fc9bc5c92722e0a2e1ed33b737ef"
+      "sha256": "49de9d72f8706a6d191e0c6b639be92484ce94c74bed47ec8b6132e47eb518be"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "5c07fd3c12c1ecf0858c29f33a9f75967e24b1d6746c6b8158ac93dcd19b676b"
      },
      "x86_64-unknown-linux-gnu": {
       "name": "elver-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "c045669e110bc98ec738afeaf3dda82ac31ee144075c0f15905c2aa034e44b8d"
+      "sha256": "a42159c50284bf589289afda6b642e5f3f3fdf8f7fdf90e445e86548384a050e"
      }
     }
    }
@@ -64,19 +88,55 @@
   "json": [
    {
     "version": "0.1.0",
-    "tag": "v0.1.0",
+    "tag": "json-v0.1.0",
     "protocol": {
      "major": 0,
-     "minor": 0
+     "minor": 2
     },
     "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-json-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "ac6c323b81acf2f37202f6f6e9b1cbb7613bab755ff5df31a37159f7f7b806e0"
+     },
      "aarch64-unknown-linux-gnu": {
       "name": "elver-connector-json-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "8334c0185789c77ed613d3df6cbe779047975d747def3b53ddccee9909a5449d"
+      "sha256": "a9f4a727a7e2eee478a4484b417f851a846b95e993e0f08539d0beeb4581c118"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-json-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "f1adebeeea7bd8f1cf727c3a70aeb11e625143ba065b845679d9ab10b196327c"
      },
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-json-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "262132cbe5748e24cae148870ced62d3db940bdbca5f8a8afbdeeea5d2a0e1b2"
+      "sha256": "b8cad4abc82ba332b6e92692ad9c4d177839298cf502f79523b7f44fdfb3b882"
+     }
+    }
+   }
+  ],
+  "mysql": [
+   {
+    "version": "0.1.0",
+    "tag": "mysql-v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-mysql-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "b0f63c7652f7cd7254538dd5c0606ca94222a355c94ded93d9df8cf9d756b811"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-mysql-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fa7a80c840481cedfeaefd7542cedce0c3a73b40328afba1675d5773508de1dd"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-mysql-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "fbe69bf069d3bff074001a7338f5e5c16d5f4b8f9d63ac443578d2cc32e67607"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-mysql-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "540a5001b85ed0a3c7ac26d35b8d56046fbf4c40d7a84765fb8e2f67ccdebb26"
      }
     }
    }
@@ -84,19 +144,27 @@
   "parquet": [
    {
     "version": "0.1.0",
-    "tag": "v0.1.0",
+    "tag": "parquet-v0.1.0",
     "protocol": {
      "major": 0,
-     "minor": 0
+     "minor": 2
     },
     "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-parquet-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "a880a8e7b44cbee5b4bdcf0fe5ee0215eba0c73115fab19722bb11da5bab671b"
+     },
      "aarch64-unknown-linux-gnu": {
       "name": "elver-connector-parquet-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "6e634ec1ad4663fb44daf5b84a94bfee8c93c3935d34c68fb52d404725f4b932"
+      "sha256": "f4b909186f1cc5049df7b0f44bf1751c8a4d2881284acf452dd398ff12193e47"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-parquet-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "020abbdf717b5013c11e930f43da2dc3be2acf6b1651d7e6b1896c9671e266e1"
      },
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-parquet-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "dd1b2a884529a66d681afac3b5cd476d06d9e4a3742a04efa638969c3165cf82"
+      "sha256": "dd835d9f6f7eb52ba374b0a51090b87edf3b96920f4aaaeb6c1d29f72bd7916a"
      }
     }
    }
@@ -104,19 +172,27 @@
   "postgres": [
    {
     "version": "0.1.0",
-    "tag": "v0.1.0",
+    "tag": "postgres-v0.1.0",
     "protocol": {
      "major": 0,
-     "minor": 0
+     "minor": 2
     },
     "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-postgres-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "7a91992511d1acc2af553c88dd35b6b677f9ceb128f993ace678b07b9b07fa58"
+     },
      "aarch64-unknown-linux-gnu": {
       "name": "elver-connector-postgres-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "e6de39581c40fac2364cd45770b8839f3eccff8afaa4cfa8454ab92223a32415"
+      "sha256": "4ab513dc2b1cf3d97cff1337ad94933662a77641db729dc616648d0794f3c743"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-postgres-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "9115d6548970f764adad532422bee7512f52698cef53f1a0818ea90d1345ca00"
      },
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-postgres-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "1728a398c607882ff1a468a66cfe4139d560c4d8e4238903431c471ef03ed25c"
+      "sha256": "3de920cdbf1f8b7c9b7d6dc5fec440fe88419f566fdc5713b5eccc1bbf8e6a3b"
      }
     }
    }
@@ -124,19 +200,27 @@
   "sqlite": [
    {
     "version": "0.1.0",
-    "tag": "v0.1.0",
+    "tag": "sqlite-v0.1.0",
     "protocol": {
      "major": 0,
-     "minor": 0
+     "minor": 2
     },
     "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-sqlite-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "7b01e8a72656c5a66e6ccd6bede147c249abf7d5f8d49380932eea7f559693c4"
+     },
      "aarch64-unknown-linux-gnu": {
       "name": "elver-connector-sqlite-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "456865725cb1e01e0bcd82882a6f628bed96e499bda8c6f73879acc1452fb057"
+      "sha256": "eb688b44141bb611966ead531c109335f1f8250ad2c315fde053ba53bf9381be"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-sqlite-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "149e5df0569b4d3ee8fe1444824585e6c42d35573938ec47461f39ddf3c94781"
      },
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-sqlite-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "b0285b2807abbe3453a7a82365868c60d3232dac9afa3f9923ad02201f18fa6a"
+      "sha256": "e9fd0dad7b6d244a80c15383e6db42ca262cdfe86dc398ae191530274a076cb2"
      }
     }
    }
