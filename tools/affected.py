@@ -5,8 +5,8 @@ Usage: affected.py BASE HEAD
 
 Rules:
 - A file under connectors/<name>/ selects that connector, if it still exists at HEAD.
-- Anything under core/protocol, core/sdk, core/cloud, core/files, core/testkit, core/testkit-cloud,
-  tools/ or .github/, or a change to connectors/index.toml (which says what servers the tests get), selects every connector.
+- Anything under core/protocol, core/sdk, core/cloud, core/files, core/lake, core/testkit,
+  core/testkit-cloud, tools/ or .github/, or a change to connectors/index.toml (which says what servers the tests get), selects every connector.
 - Anything else selects nothing.
 - A connector is a directory directly in connectors/ that has a Cargo.toml at HEAD, and whose name
   does not start with "_".
@@ -18,8 +18,8 @@ import json
 import subprocess
 import sys
 
-ALL_TRIGGERS = ("core/protocol/", "core/sdk/", "core/cloud/", "core/files/", "core/testkit/",
-                "core/testkit-cloud/", "tools/", ".github/", "connectors/index.toml")
+ALL_TRIGGERS = ("core/protocol/", "core/sdk/", "core/cloud/", "core/files/", "core/lake/",
+                "core/testkit/", "core/testkit-cloud/", "tools/", ".github/", "connectors/index.toml")
 ZEROS = "0" * 40, "0" * 64
 
 

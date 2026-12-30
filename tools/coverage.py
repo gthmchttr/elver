@@ -35,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS = os.path.join("target", "coverage")
 FLOOR = 90
 # The crates of core that connectors are built from.
-SHARED = "elver-cloud,elver-files,elver-protocol,elver-sdk,elver-web"
+SHARED = "elver-cloud,elver-files,elver-lake,elver-protocol,elver-sdk,elver-web"
 # Those that run most of core, without a server. The shared code for files and web APIs is most of it.
 WITH_CORE = ("csv", "json", "rest")
 # A change of how it is measured asks for everything.

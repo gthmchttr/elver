@@ -328,8 +328,9 @@ pub fn uncompressed(name: &str) -> &str {
     name.strip_suffix(".gz").or(name.strip_suffix(".zst")).unwrap_or(name)
 }
 
-/// `256MB`, or a number of bytes. Units are powers of 1000, those with an i of 1024.
-fn size(value: &Value) -> Result<u64> {
+/// `256MB`, or a number of bytes. Units are powers of 1000, those with an i of 1024. The
+/// setting is `max_file_size`.
+pub fn size(value: &Value) -> Result<u64> {
     let wrong = || Error::config("max_file_size must be a size like 256MB");
     if let Some(n) = value.as_u64() {
         return if n > 0 { Ok(n) } else { Err(wrong()) };

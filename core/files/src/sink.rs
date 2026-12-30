@@ -377,7 +377,7 @@ impl<T> Context<T> for std::io::Result<T> {
 }
 
 /// Makes a file, or the names in a folder, survive a power failure.
-pub(crate) fn flush(file: &File) -> std::io::Result<()> {
+pub fn flush(file: &File) -> std::io::Result<()> {
     match file.sync_all() {
         // On macOS that also empties the cache of the disk, which network drives cannot do.
         Err(e) if Errno::from_io_error(&e) == Some(Errno::NOTSUP) => Ok(rustix::fs::fsync(file)?),
@@ -427,7 +427,8 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
-fn can_write(target: &Path) -> Result<()> {
+/// Fails if nothing can be written at a path, of which not even the folder needs to be there.
+pub fn can_write(target: &Path) -> Result<()> {
     let mut folder = parent(target);
     while !folder.exists() {
         folder = parent(folder);

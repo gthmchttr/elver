@@ -82,7 +82,7 @@ pub struct Stream<F> {
     pub bounds: Option<CursorBounds>,
 }
 
-impl<F: Looked> Stream<F> {
+impl<F> Stream<F> {
     pub fn new(
         name: &str,
         files: Vec<F>,

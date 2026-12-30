@@ -1,13 +1,13 @@
 //! Writing. Each lane encodes whole row groups by itself, and all lanes put theirs into one file.
 
 use crate::config::ENDINGS;
-use crate::failed;
 use crate::geo::{self, Geometry, Seen};
-use crate::input::Input;
 use elver_files::out::Out;
 use elver_files::sink::{self, Input as From, Part};
 use elver_files::typed::{arrow_schema, filled};
 use elver_files::write::Target;
+use elver_lake::failed;
+use elver_lake::input::Input;
 use elver_sdk::arrow::array::{Array, AsArray};
 use elver_sdk::arrow::datatypes::{DataType, SchemaRef};
 use elver_sdk::arrow::record_batch::RecordBatch;

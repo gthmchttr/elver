@@ -409,8 +409,17 @@ impl Held {
     /// Finishes a [`private`](Self::private) file at once.
     pub fn finish(&self, file: &Ready, cancel: &Cancel) -> Result<()> {
         assert!(file.upload.key.starts_with(&self.shared.home), "others would see it");
+        self.show(file, cancel)
+    }
+
+    /// Finishes a file at once that nobody looks at until something else names it, such as the log of
+    /// a table. It is not part of any [`commit`](Self::commit).
+    pub fn show(&self, file: &Ready, cancel: &Cancel) -> Result<()> {
         match self.shared.finish(file, cancel) {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                self.shared.begun.lock().unwrap().all.retain(|(_, id)| *id != file.upload.id);
+                Ok(())
+            }
             Ok(false) => Err(self.shared.expired()),
             Err(e) => Err(e.unexpected(&self.shared.address)),
         }

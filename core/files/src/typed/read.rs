@@ -2,6 +2,7 @@
 
 use super::{convert, Converted, File, Nanoseconds, Stream};
 use crate::cursor::Key;
+use crate::open;
 use crate::value::{Number, NULL_KEY};
 use elver_sdk::arrow::array::*;
 use elver_sdk::arrow::compute::{cast, filter_record_batch};
@@ -68,12 +69,16 @@ pub struct Found<'a> {
     name: &'a str,
     /// The number of the first row in its file, from 0.
     first: u64,
+    /// Of every row, if some between them are left out.
+    numbers: Option<Vec<u64>>,
     rows: usize,
     columns: Vec<ArrayRef>,
     /// What the file has for each of them, if it has the column.
     raw: Vec<Option<ArrayRef>>,
     /// By row: the column, and why its value cannot be loaded.
     bad: BTreeMap<usize, (usize, &'static str)>,
+    /// Columns of the lane that are not of the stream.
+    more: Vec<ArrayRef>,
 }
 
 impl<M> File<M> {
@@ -101,10 +106,12 @@ impl<M> File<M> {
         let mut out = Found {
             name: &self.entry.name,
             first,
+            numbers: None,
             rows: batch.num_rows(),
             columns: Vec::with_capacity(columns.len()),
             raw: Vec::with_capacity(columns.len()),
             bad: BTreeMap::new(),
+            more: vec![],
         };
         for &column in columns {
             let to = stream.lane.field(column);
@@ -143,6 +150,36 @@ impl<M> File<M> {
     }
 }
 
+impl<'a> Found<'a> {
+    /// Rows of a table with `wanted` columns of the stream, as the lanes carry them. `numbers` are
+    /// those of the rows in the file `name`, and `more` columns that come after those of the stream.
+    pub fn table<F>(
+        stream: &open::Stream<F>,
+        name: &'a str,
+        numbers: Vec<u64>,
+        wanted: &[usize],
+        columns: Vec<ArrayRef>,
+        more: Vec<ArrayRef>,
+    ) -> Self {
+        let (rows, raw) = (numbers.len(), vec![None; columns.len()]);
+        let mut bad = BTreeMap::new();
+        for (column, array) in wanted.iter().zip(&columns) {
+            let field = stream.lane.field(*column);
+            let why = match stream.key.contains(field.name()) {
+                true => NULL_KEY,
+                // A deleted row has nothing but its key.
+                false if field.is_nullable() || !more.is_empty() => continue,
+                false => "null, though the table forbids it",
+            };
+            for row in (0..rows).filter(|i| array.is_null(*i)) {
+                bad.entry(row).or_insert((*column, why));
+            }
+        }
+        let numbers = Some(numbers);
+        Self { name, first: 0, numbers, rows, columns, raw, bad, more }
+    }
+}
+
 impl Found<'_> {
     pub fn rows(&self) -> usize {
         self.rows
@@ -176,8 +213,8 @@ impl Found<'_> {
 
 /// Sends the rows that are in the window, with `columns` of the stream, and rejects those that
 /// cannot be loaded. `rows` reads the rows, with the columns it is given.
-pub fn send<M>(
-    stream: &Stream<M>,
+pub fn send<F>(
+    stream: &open::Stream<F>,
     columns: Vec<usize>,
     window: Option<&Window>,
     schema: SchemaRef,
@@ -222,10 +259,11 @@ pub fn send<M>(
             let reject = Reject::value(out, name(column), why, || {
                 json_object(wanted.iter().map(|c| name(*c)).zip(found.values(row)))
             });
-            let at = found.first + row as u64 + 1;
+            let at = found.numbers.as_ref().map_or(found.first + row as u64, |n| n[row]) + 1;
             out.reject(reject.of(found.name).at("row", at))?;
         }
         found.columns.truncate(columns.len());
+        found.columns.append(&mut found.more);
         let all = keep.iter().all(|k| *k);
         let options = RecordBatchOptions::new().with_row_count(Some(found.rows));
         let batch = if all {

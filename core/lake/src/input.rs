@@ -1,9 +1,13 @@
 //! Hands the bytes of a file to the Parquet library, which wants to jump around in it. Far away
 //! each jump would be a request, so there larger parts are fetched before they are asked for.
 
+use crate::broken;
 use bytes::{Bytes, BytesMut};
 use elver_files::handle::Handle;
+use elver_sdk::arrow::datatypes::{DataType, Schema, TimeUnit};
 use elver_sdk::Error;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::basic::Type as Physical;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::{ChunkReader, Length};
@@ -149,6 +153,34 @@ impl Input {
             part.bytes = bytes;
         }
         Ok(())
+    }
+
+    /// What the file says about itself.
+    pub fn metadata(
+        &self,
+        options: impl Fn() -> ArrowReaderOptions,
+    ) -> elver_sdk::Result<ArrowReaderMetadata> {
+        self.fetch()?;
+        let load = |options| {
+            ArrowReaderMetadata::load(self, options)
+                .map_err(|e| self.failed().unwrap_or_else(|| broken(e)))
+        };
+        let found = load(options())?;
+        // Old programs have times that nanoseconds cannot hold in this type.
+        let roots = found.parquet_schema().root_schema().get_fields();
+        let old =
+            |i: usize| roots[i].is_primitive() && roots[i].get_physical_type() == Physical::INT96;
+        if !(0..roots.len()).any(old) {
+            return Ok(found);
+        }
+        let fields = found.schema().fields().iter().enumerate().map(|(i, f)| match f.data_type() {
+            DataType::Timestamp(_, zone) if old(i) => {
+                let ty = DataType::Timestamp(TimeUnit::Microsecond, zone.clone());
+                f.as_ref().clone().with_data_type(ty)
+            }
+            _ => f.as_ref().clone(),
+        });
+        load(options().with_schema(Arc::new(Schema::new(fields.collect::<Vec<_>>()))))
     }
 
     /// Why reading failed, if it did.

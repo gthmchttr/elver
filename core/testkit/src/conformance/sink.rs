@@ -527,7 +527,7 @@ fn alter(ctx: &Ctx) -> CheckResult {
 
     // `id` and `n` widen, `d` gains places, `f` widens, `gone` leaves, `added` arrives, and `n`
     // starts allowing null in a new row.
-    let after = TableDef::new(
+    let mut after = TableDef::new(
         "evolving",
         &[
             ("id", T::Int64),
@@ -538,13 +538,20 @@ fn alter(ctx: &Ctx) -> CheckResult {
         ],
         &["id"],
     );
-    let new = vec![vec![
+    let mut new = vec![vec![
         Cell::Int(i64::MAX),
         Cell::Null,
         Cell::decimal(1),
         Cell::float(0.1),
         Cell::text("new"),
     ]];
+    let mut kept = -1_234_500;
+    if !ctx.harness.widens() {
+        for (new, old) in after.schema.fields.iter_mut().zip(&before.schema.fields).take(4) {
+            new.ty = old.ty.clone();
+        }
+        (new[0][0], new[0][3], kept) = (Cell::Int(i32::MAX.into()), Cell::float(0.5), -12_345);
+    }
     drive::load(ctx, "after", &[Put::new(&after, mode, new.clone())])?;
 
     let mut fields = after.schema.fields.clone();
@@ -555,7 +562,7 @@ fn alter(ctx: &Ctx) -> CheckResult {
         expected.push(vec![
             Cell::Int(1),
             Cell::Int(-2),
-            Cell::decimal(-1_234_500),
+            Cell::decimal(kept),
             Cell::float(1.5),
             Cell::Null,
             Cell::text("g"),

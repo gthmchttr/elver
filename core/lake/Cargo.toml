@@ -1,0 +1,24 @@
+[package]
+name = "elver-lake"
+description = "What connectors for tables made of Parquet files share: their folders, locks, keys and statistics"
+version.workspace = true
+edition.workspace = true
+# As core/cloud.
+rust-version = "1.95"
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+elver-cloud = { path = "../cloud", version = "0.0.1" }
+elver-files = { path = "../files", version = "0.1.0", features = ["typed"] }
+elver-sdk = { path = "../sdk", version = "0.1.0" }
+hashbrown = "0.17"
+# The same version as Arrow in the SDK.
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "brotli", "crc", "flate2-zlib-rs", "lz4", "simdutf8", "snap", "zstd"] }
+
+[dev-dependencies]
+tempfile = "3"

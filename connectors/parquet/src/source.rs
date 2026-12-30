@@ -1,7 +1,6 @@
 //! Reading. The end of a file says what is in it, so only the rows that are wanted are read.
 
 use crate::config::ENDINGS;
-use crate::input::Input;
 use elver_files::cursor::{self, Key};
 use elver_files::handle::Handle;
 use elver_files::list::Entry;
@@ -9,20 +8,18 @@ use elver_files::open::{self, Looked as _};
 use elver_files::typed::{
     self, column_type, convert, send, File, Found, Keys, Nanoseconds, MIN_PIECE,
 };
+use elver_lake::input::Input;
+use elver_lake::{broken, statistics::bounds};
 use elver_sdk::arrow::array::*;
 use elver_sdk::arrow::datatypes::*;
 use elver_sdk::protocol::{self, *};
 use elver_sdk::{Cancel, Error, ErrorClass, LaneWriter, Result};
-use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
 use parquet::arrow::ProjectionMask;
-use parquet::basic::Type as Physical;
-use parquet::errors::ParquetError;
 use parquet::file::metadata::PageIndexPolicy;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 /// About what one batch holds, before anything is known about its compression.
 const BATCH_BYTES: u64 = 4 << 20;
@@ -33,36 +30,11 @@ pub struct Parquet;
 type Work<'a> = typed::Work<'a, ArrowReaderMetadata>;
 type ViewFile = File<ArrowReaderMetadata>;
 
-/// What the library cannot read is not a good Parquet file, unless the system says otherwise.
-fn broken(e: ParquetError) -> Error {
-    match e {
-        ParquetError::External(_) => crate::failed(e),
-        other => Error::new(ErrorClass::BadData, other.to_string()),
-    }
-}
-
 fn look(entry: &Entry, file: &Handle) -> Result<ArrowReaderMetadata> {
     file.in_parts("Parquet")?;
     let input = Input::look(file.clone(), file.size(entry.size));
-    input.fetch()?;
     let options = || ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
-    let load = |options| ArrowReaderMetadata::load(&input, options);
-    let found = load(options()).map_err(|e| broken(e).context(&entry.name))?;
-    // Old programs have times that nanoseconds cannot hold in this type.
-    let roots = found.parquet_schema().root_schema().get_fields();
-    let old = |i: usize| roots[i].is_primitive() && roots[i].get_physical_type() == Physical::INT96;
-    if !(0..roots.len()).any(old) {
-        return Ok(found);
-    }
-    let fields = found.schema().fields().iter().enumerate().map(|(i, f)| match f.data_type() {
-        DataType::Timestamp(_, zone) if old(i) => {
-            let ty = DataType::Timestamp(TimeUnit::Microsecond, zone.clone());
-            f.as_ref().clone().with_data_type(ty)
-        }
-        _ => f.as_ref().clone(),
-    });
-    let schema = Arc::new(elver_sdk::arrow::datatypes::Schema::new(fields.collect::<Vec<_>>()));
-    load(options().with_schema(schema)).map_err(|e| broken(e).context(&entry.name))
+    input.metadata(options).map_err(|e| e.context(&entry.name))
 }
 
 /// Rows of a row group: file, group, first row, how many.
@@ -277,41 +249,20 @@ fn statistics(work: &Work, file: &ViewFile, column: usize) -> Result<Option<Stat
         ColumnType::Text => text,
         _ => !text,
     };
-    let descr = file.meta.parquet_schema();
-    if !ordered || !descr.root_schema().get_fields()[root].is_primitive() {
+    if !ordered {
         return Ok(None);
     }
-    let leaf = (0..descr.num_columns()).find(|i| descr.get_column_root_idx(*i) == root);
-    let Some(leaf) = leaf else { return Ok(None) };
-    let groups = file.meta.metadata().row_groups();
-    let of = |g: usize| groups[g].column(leaf).statistics();
-    // Those of old programs may be in the wrong order. Without any value, all look like that.
-    let old = |s: &parquet::file::statistics::Statistics| {
-        s.is_min_max_deprecated() && (s.min_bytes_opt().is_some() || s.max_bytes_opt().is_some())
-    };
-    if descr.column(leaf).physical_type() == Physical::INT96
-        || (0..groups.len()).any(|g| of(g).is_some_and(old))
-    {
-        return Ok(None);
-    }
-    let converter = StatisticsConverter::try_new(field.name(), file.meta.schema(), descr);
+    let Some(found) = bounds(&file.meta, root) else { return Ok(None) };
     let lane = work.stream.lane.field(column).data_type();
     let keys = |array: ArrayRef| {
         // One that cannot be loaded is null, which is no statement.
         Keys::new(ty, &convert(&array, field, lane, work.nanoseconds)?.array)
     };
-    let Ok(converter) = converter else { return Ok(None) };
-    let (Ok(min), Ok(max)) = (converter.row_group_mins(groups), converter.row_group_maxes(groups))
-    else {
-        return Ok(None);
-    };
     Ok(Some(Statistics {
-        min: keys(min)?,
-        max: keys(max)?,
-        exact: (0..groups.len())
-            .map(|g| !text || of(g).is_some_and(|s| s.max_is_exact()))
-            .collect(),
-        nulls: (0..groups.len()).map(|g| of(g).and_then(|s| s.null_count_opt())).collect(),
+        min: keys(found.min)?,
+        max: keys(found.max)?,
+        exact: found.exact,
+        nulls: found.nulls,
     }))
 }
 

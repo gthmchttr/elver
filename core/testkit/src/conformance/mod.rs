@@ -46,6 +46,11 @@ pub trait Harness: Sync {
     fn reads_as(&self, ty: &ColumnType, value: &Cell) -> (ColumnType, Cell) {
         (ty.clone(), value.clone())
     }
+    /// Whether the sink can change the type of a column. Otherwise it must refuse to, which its own
+    /// tests check, and only the other changes of a schema are tested here.
+    fn widens(&self) -> bool {
+        true
+    }
 }
 
 /// One change to a source table. Rows are complete; a delete only needs its key columns to match.

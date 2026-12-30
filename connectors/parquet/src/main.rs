@@ -2,15 +2,13 @@
 
 mod config;
 mod geo;
-mod input;
 mod sink;
 mod source;
 
 use elver_files::settings::{Find, Place, Writing};
 use elver_files::typed::{Files, Nanoseconds};
 use elver_sdk::protocol::Capabilities;
-use elver_sdk::{Config, Connector, Error, Result, Sink, Source};
-use parquet::errors::ParquetError;
+use elver_sdk::{Config, Connector, Result, Sink, Source};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -45,16 +43,5 @@ impl Connector for Parquet {
     }
     fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
         self.source(&Place::saved(config, &config::ENDINGS)?)
-    }
-}
-
-/// An error of the Parquet library, which hides those of the system in it.
-fn failed(e: ParquetError) -> Error {
-    match e {
-        ParquetError::External(inner) => match inner.downcast::<std::io::Error>() {
-            Ok(io) => Error::from(*io),
-            Err(other) => Error::fatal(other.to_string()),
-        },
-        other => Error::fatal(other.to_string()),
     }
 }

@@ -94,7 +94,8 @@ class AffectedTests(unittest.TestCase):
 
     def test_shared_trigger_paths_select_every_connector(self):
         for trigger in ["core/protocol/src/lib.rs", "core/sdk/src/lib.rs",
-                        "core/files/src/lib.rs", "core/testkit/src/lib.rs", "tools/affected.py",
+                        "core/files/src/lib.rs", "core/lake/src/lib.rs",
+                        "core/testkit/src/lib.rs", "tools/affected.py",
                         ".github/workflows/ci.yml", "connectors/index.toml"]:
             with self.subTest(trigger=trigger):
                 base = self.base_with("alpha", "beta", "gamma")
