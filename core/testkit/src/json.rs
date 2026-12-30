@@ -59,11 +59,8 @@ pub fn read_cell(ty: &T, raw: &str) -> Result<Cell> {
 }
 
 pub fn to_line(table: &TableDef, row: &Row) -> String {
-    let pair = |(f, c): (&Field, &Cell)| {
-        format!("{}: {}", json!(f.name), write_cell(&f.ty, c))
-    };
-    let there =
-        |(f, c): &(&Field, &Cell)| f.ty != T::Json || **c != Cell::Null;
+    let pair = |(f, c): (&Field, &Cell)| format!("{}: {}", json!(f.name), write_cell(&f.ty, c));
+    let there = |(f, c): &(&Field, &Cell)| f.ty != T::Json || **c != Cell::Null;
     let pairs: Vec<_> = table.schema.fields.iter().zip(row).filter(there).map(pair).collect();
     format!("{{{}}}\n", pairs.join(", "))
 }

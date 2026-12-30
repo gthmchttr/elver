@@ -39,7 +39,7 @@ fn grows(table: &TableDef) -> bool {
 
 fn line(table: &TableDef, row: &Row) -> (i64, String) {
     let id = if let Cell::Int(id) = row[0] { id } else { 0 };
-    (id, json::to_line(table, row))
+    (id, elver_testkit::json::to_line(table, row))
 }
 
 /// `/tables/3?after=7&skip=60`, where 3 is the place of a table.
