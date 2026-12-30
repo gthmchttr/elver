@@ -36,7 +36,7 @@ elver status orders.yaml    # past runs, and how far each stream is loaded
 `elver run orders.yaml --follow` stays, and loads what is new in rounds until it is stopped. A round is a run
 like any other: it has the same commits and the same guarantees, and if `elver` is killed at any moment, the
 next start carries on correctly. Only the two connectors stay between rounds, without a lock or a view of the
-data. A new column, or a new table with `streams: all`, is taken up by the next round.
+data, and are started anew every hour. A new column, or a new table with `streams: all`, is taken up by the next round.
 
 - **`--every 10s`** is the least time from the beginning of one round to that of the next (`s`, `m` or `h`, at
   least `1s`). If a round took longer, or a source has more, the next one begins at once. A stream with much to

@@ -110,6 +110,19 @@ fn rounds_load_what_is_new_with_the_same_processes() {
 }
 
 #[test]
+fn connectors_are_started_anew_after_a_while() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    set_source(dir, &rows(0..5));
+    let p = table(dir, Some(cursor("at")), Some(WriteMode::Append));
+    let mut runner = runner(dir);
+    runner.tuning.renewal = Duration::ZERO;
+    let done = follow(runner, &p, EVERY, &[&|| set_source(dir, &rows(0..8))]).stopped();
+    assert_eq!(done.rounds(), [Some(5), Some(3)]);
+    assert_eq!((target(dir), done.started), (rows(0..8), 4));
+}
+
+#[test]
 fn a_merge_reads_the_newest_rows_once_more_and_then_is_quiet() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();

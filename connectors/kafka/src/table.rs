@@ -18,8 +18,8 @@ use elver_sdk::rows::{Column, Rows};
 use elver_sdk::{Cancel, Error, ErrorClass, Reject, Result};
 use rdkafka::message::{BorrowedMessage, Headers, Message};
 use serde_json::Value as Json;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -151,7 +151,28 @@ struct Found {
     wrong: Option<String>,
 }
 
+/// What was found in each topic when it had these rows, as a run that follows asks again and again.
+type Looked = Mutex<BTreeMap<String, (Vec<Range>, Arc<Found>)>>;
+
 impl Options {
+    fn looked(
+        &self,
+        topics: &Topics,
+        topic: &str,
+        ranges: &[Range],
+        rows: u64,
+        cancel: &Cancel,
+    ) -> Result<Arc<Found>> {
+        static LOOKED: Looked = Mutex::new(BTreeMap::new());
+        let known = || LOOKED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, found)) = known().get(topic).filter(|(then, _)| then == ranges) {
+            return Ok(found.clone());
+        }
+        let found = Arc::new(self.found(topics, topic, ranges, rows, cancel)?);
+        known().insert(topic.into(), (ranges.into(), found.clone()));
+        Ok(found)
+    }
+
     fn found(
         &self,
         topics: &Topics,
@@ -234,18 +255,18 @@ impl Options {
             fields.iter().any(|f| f.name == *key) || types.iter().any(|(name, _)| name == key)
         };
         let keys_known = !own_key.is_empty() && own_key.iter().all(|k| known(k, &fields));
-        let mut found = Found::default();
+        let mut found = Arc::<Found>::default();
         if json || (self.changes && !keys_known) {
             // Keys all look the same, unlike values.
             let rows = if json { self.sample } else { 100 };
-            found = self.found(topics, topic, ranges, rows, cancel)?;
+            found = self.looked(topics, topic, ranges, rows, cancel)?;
         }
         let nothing = found.good == 0 && fields.is_empty() && types.is_empty();
         if let Some(before) = before.filter(|_| found.rows == 0 && !keys_known) {
             return Table::new(topic, before.fields.clone(), vec![], before.key.clone(), true);
         }
         if nothing {
-            return Err(Error::config(match found.wrong {
+            return Err(Error::config(match &found.wrong {
                 Some(why) => format!(
                     "topic {topic:?}, {why}. Set value to what the values are written in; raw \
                      loads them as they are"
@@ -257,9 +278,9 @@ impl Options {
             }));
         }
         let mut guessed: Vec<String> = vec![];
-        for (name, seen) in found.fields {
+        for (name, seen) in &found.fields {
             guessed.push(name.clone());
-            fields.push(Field::new(name, seen.ty(), true));
+            fields.push(Field::new(name.clone(), seen.ty(), true));
         }
         let guessed_key = self.changes && own_key.is_empty();
         let mut key = own_key;

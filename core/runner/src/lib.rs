@@ -58,6 +58,9 @@ pub struct Tuning {
     pub large_bytes: u64,
     /// How far merges look back on a timestamp cursor, to catch rows committed late.
     pub lookback: Duration,
+    /// How long a run that follows keeps the same connector processes, so that memory that a library
+    /// does not give back cannot add up.
+    pub renewal: Duration,
 }
 
 impl Default for Tuning {
@@ -68,6 +71,7 @@ impl Default for Tuning {
             chunk_rows: 5_000_000,
             large_bytes: 10_000_000_000,
             lookback: cursor::LOOKBACK,
+            renewal: Duration::from_secs(60 * 60),
         }
     }
 }

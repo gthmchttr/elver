@@ -104,7 +104,8 @@ fn passing(f: &Failure) -> bool {
 
 impl Runner {
     /// Loads what is new again and again, with at least `every` between the beginnings of two
-    /// rounds, until `cancel` or a failure that waiting does not help. The connectors stay.
+    /// rounds, until `cancel` or a failure that waiting does not help. The connectors stay for as
+    /// long as [`Tuning::renewal`](crate::Tuning::renewal).
     ///
     /// `None` if it was stopped, or else the round in which a stream failed.
     pub fn follow(
@@ -122,6 +123,7 @@ impl Runner {
         let (mut pair, mut memory) = (None, Some(Memory::default()));
         let (mut counter, mut moved, mut failed) = (0, 0, 0);
         let mut due = HashMap::<String, Due>::new();
+        let mut renewed = Instant::now();
         loop {
             let began = Instant::now();
             let ready = LaneDir::new().map_err(whole).and_then(|lanes| {
@@ -271,7 +273,15 @@ impl Runner {
             }
             // Nobody else should wait for a lock or a view that is not in use.
             let patience = Patience::UntilCancelled(cancel.clone());
-            pair = old.and_then(|pair| pair.renew(pipeline, &plan.names, &patience).ok());
+            pair = if renewed.elapsed() < self.tuning.renewal {
+                old.and_then(|pair| pair.renew(pipeline, &plan.names, &patience).ok())
+            } else {
+                renewed = Instant::now();
+                if let Some(pair) = old {
+                    pair.close();
+                }
+                None
+            };
             drop(lanes);
 
             let at = due.values().map(|d| d.at).min().unwrap_or(began + every);

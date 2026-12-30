@@ -26,10 +26,7 @@ streams:
 ```
 
 A run reads what is there when it begins, and ends. Run it as often as you need new rows, or let
-[`elver run --follow`](../../docs/cli.md#following) go on. Each of its rounds takes the sample
-again, and leaves about 4 KB of memory behind for a topic with 3 partitions, as the `rdkafka` library
-does not free a little of each client. With `--every 10s` that is some 35 MB a day for such a topic, so
-follow many of them with a longer time, or start it again now and then.
+[`elver run --follow`](../../docs/cli.md#following) go on.
 
 ## Connection
 
