@@ -59,6 +59,32 @@
   ],
   "elver": [
    {
+    "version": "0.2.0",
+    "tag": "v0.2.0",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-0.2.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "b68aa39f5deee1bb4db92d3cf7b700b2126909972ec36ca1572d8dbc48bcc665"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-0.2.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "090ac9b7c21a39ede7396890fb1389de97d1d1b2b24e09f16c64daa7a73ccb6e"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-0.2.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "8b1a854954986e901f8084cef1d26abc4f8af4f3a7211dee1333c1768377c720"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "723a8f6470a62703dc826855886a79856c9fc3e2096bf2696f6a5e43e950fe8a"
+     }
+    }
+   },
+   {
     "version": "0.1.0",
     "tag": "v0.1.0",
     "protocol": {
