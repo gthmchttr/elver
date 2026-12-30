@@ -137,6 +137,7 @@ jobs:
   build:
     needs: [gate, licences]
     strategy:
+      fail-fast: false # so that one attempt shows everything that is wrong
       matrix:
         name: ${{ fromJSON(needs.gate.outputs.names) }}
         machine: ${{ fromJSON(needs.gate.outputs.machines) }}

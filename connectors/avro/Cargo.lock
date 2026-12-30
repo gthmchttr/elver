@@ -600,6 +600,7 @@ dependencies = [
  "elver-testkit",
  "elver-testkit-cloud",
  "flate2",
+ "liblzma",
  "serde",
  "serde_json",
  "tempfile",

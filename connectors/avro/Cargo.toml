@@ -19,6 +19,8 @@ elver-avro = { path = "../../core/avro" }
 elver-files = { path = "../../core/files", features = ["typed"] }
 elver-sdk = { path = "../../core/sdk" }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# Built into the program: a Mac has no liblzma, unless Homebrew put it there.
+liblzma = { version = "0.4.9", default-features = false, features = ["static"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
 zstd = "0.14.6"
