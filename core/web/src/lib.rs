@@ -32,7 +32,7 @@ pub fn this_year() -> i32 {
 pub struct Named {
     pub name: &'static str,
     pub version: &'static str,
-    /// What a user should know first, such as terms of use.
+    /// What a user should know first, such as terms of use. It may be empty.
     pub notice: &'static str,
     pub settings: fn() -> Vec<Setting>,
     /// Makes the description from the settings, in the format of [`api::Api`].
@@ -58,7 +58,7 @@ impl Connector for Named {
         );
         let settings = (self.settings)().into_iter().chain([http]);
         let source_settings = settings.map(Setting::shared).collect();
-        let notice = Some(self.notice.to_owned());
+        let notice = Some(self.notice.to_owned()).filter(|n| !n.is_empty());
         Capabilities { source_settings, notice, ..Capabilities::default() }
             .limit(Feature::Sink, NO_SINK)
             .limit(

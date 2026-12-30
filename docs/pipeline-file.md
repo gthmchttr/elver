@@ -286,7 +286,7 @@ from:
 `storage` without a connector that uses it is an error.
 
 ## Web APIs
-In beta, and only as a source: [`frankfurter`](../connectors/frankfurter/README.md) for exchange rates, [`nager`](../connectors/nager/README.md) for public holidays, [`open-meteo`](../connectors/open-meteo/README.md) for weather, and [`rest`](../connectors/rest/README.md) for any other API that answers in JSON, which is experimental:
+Only as a source: [`frankfurter`](../connectors/frankfurter/README.md) for exchange rates, [`nager`](../connectors/nager/README.md) for public holidays, [`open-meteo`](../connectors/open-meteo/README.md) for weather (beta), and [`rest`](../connectors/rest/README.md) for any other API that answers in JSON, which is experimental:
 ```yaml
 from:
   rest:

@@ -156,18 +156,27 @@ fn wrong_settings_say_what_is_wrong() {
     assert!(driver::start(PROGRAM, Role::Source, &config, &[]).is_err());
 }
 
-/// Three requests.
-#[test]
-#[ignore = "asks the real API"]
-fn the_real_api() {
+fn real(streams: &[(&str, usize)]) {
     let config = json!({
         "places": {"berlin": [52.52, 13.41]}, "daily": ["temperature_2m_max", "sunrise"],
         "hourly": ["temperature_2m"], "from": "2024-01-01", "to": "2024-01-02",
     });
     let source = driver::start(PROGRAM, Role::Source, &config, &[]).unwrap();
-    for (stream, rows) in [("daily", 2), ("hourly", 48), ("forecast_daily", 7)] {
+    for (stream, rows) in streams {
         let got = read_table(&source, stream, 1, 0).unwrap();
-        assert_eq!(got.rows.len(), rows, "{stream}");
+        assert_eq!(got.rows.len(), *rows, "{stream}");
         assert!(got.rows.iter().any(|r| matches!(r[r.len() - 1], Cell::Float(_) | Cell::Int(_))));
     }
+}
+
+#[test]
+#[ignore = "asks the real API"]
+fn the_real_archive() {
+    real(&[("daily", 2), ("hourly", 48)]);
+}
+
+#[test]
+#[ignore = "asks the real API"]
+fn the_real_forecast() {
+    real(&[("forecast_daily", 7)]);
 }

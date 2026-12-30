@@ -1,7 +1,7 @@
 # elver-connector-frankfurter
 
-Reads exchange rates of central banks from [Frankfurter](https://frankfurter.dev). **Beta**: tested with
-answers as its documents describe them, not yet on the real service. It needs no key, and only reads.
+Reads exchange rates of central banks from [Frankfurter](https://frankfurter.dev). It
+needs no key, and only reads.
 
 ```yaml
 from: { frankfurter: { base: EUR, currencies: [USD, GBP], from: 2020-01-01 } }

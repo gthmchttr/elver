@@ -43,6 +43,6 @@ fn describe(config: &Value) -> Result<Value> {
 
 fn main() -> ExitCode {
     let (name, version) = ("nager", env!("CARGO_PKG_VERSION"));
-    let notice = "beta: not yet tried on the real service. Read its terms before commercial use";
+    let notice = "read the terms of Nager.Date before commercial use";
     serve(Named { name, version, notice, settings, describe })
 }

@@ -119,6 +119,6 @@ fn describe(config: &Value) -> Result<Value> {
 
 fn main() -> ExitCode {
     let (name, version) = ("open-meteo", env!("CARGO_PKG_VERSION"));
-    let notice = "beta: not yet tried on the real service. Without a key it is only for non-commercial use, and its data needs attribution (CC BY 4.0)";
+    let notice = "beta: forecasts are not yet tried on the real service. Without a key it is only for non-commercial use, and its data needs attribution (CC BY 4.0)";
     serve(Named { name, version, notice, settings, describe })
 }

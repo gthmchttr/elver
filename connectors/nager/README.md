@@ -1,8 +1,7 @@
 # elver-connector-nager
 
-Reads public holidays from version 4 of the [Nager.Date](https://nagerholidays.com) API. **Beta**:
-tested with answers as its documents describe them, not yet on the real service. It needs no key, and
-only reads.
+Reads public holidays from version 4 of the [Nager.Date](https://nagerholidays.com) API. It
+needs no key, and only reads.
 
 **Read its [terms](https://date.nager.at/Legal/TermsOfService) before commercial use.**
 

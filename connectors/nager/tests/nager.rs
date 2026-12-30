@@ -76,7 +76,8 @@ fn an_unknown_country_is_named_and_two_years_are_usual() {
 #[test]
 #[ignore = "asks the real API"]
 fn the_real_api() {
-    let config = json!({"countries": ["DE"], "years": [2025]});
+    let url = "https://date.nager.at/api/v4";
+    let config = json!({"countries": ["DE"], "years": [2025], "url": url});
     let source = driver::start(PROGRAM, Role::Source, &config, &[]).unwrap();
     let rows = read_table(&source, "holidays", 1, 0).unwrap().rows;
     let new_year = parse_date("2025-01-01").unwrap();

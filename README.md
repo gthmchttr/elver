@@ -49,10 +49,10 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/avro` | Rows of Avro, for its files and for Kafka |
 | `core/cloud` | RustFS and MinIO; in beta: S3, Google Cloud Storage, Azure and web addresses |
 | `core/lake` | What connectors for tables made of Parquet files have in common |
-| `core/web` | Web APIs, each read from a description (beta) |
+| `core/web` | Web APIs, each read from a description |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
 | `core/testkit-cloud` | Tests of the file connectors in object stores and on the web |
-| `connectors/` | One independent project per connector: `csv`, `json`, `lines`, `parquet`, `delta`, `arrow`, `avro`, `excel`, `clickhouse`, `duckdb`, `kafka`, `mysql`, `postgres`, `sqlite`, `sqlserver`; in beta, only to read: `rest`, `frankfurter`, `nager`, `open-meteo` |
+| `connectors/` | One independent project per connector: `csv`, `json`, `lines`, `parquet`, `delta`, `arrow`, `avro`, `excel`, `clickhouse`, `duckdb`, `kafka`, `mysql`, `postgres`, `sqlite`, `sqlserver`; only to read: `frankfurter`, `nager`, and in beta `rest`, `open-meteo` |
 | `docker/` | The Docker images and their test |
 | `docs/cli.md` | The command, its output and exit codes |
 | `docs/pipeline-file.md` | Everything a pipeline file can say |

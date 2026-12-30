@@ -21,7 +21,7 @@ fn rates(request: &Request) -> Reply {
     if request.target.starts_with("/v2/currencies?scope=all") {
         let usd = json!({
             "iso_code": "USD", "iso_numeric": "840", "name": "United States Dollar", "symbol": "$",
-            "subunit_to_unit": 100, "type": "currency", "start_date": "1948-01-01",
+            "subunit_to_unit": 1_000_000_000_000_000_000i64, "type": "currency", "start_date": "1948-01-01",
             "end_date": "2026-12-29",
         });
         let bitcoin =

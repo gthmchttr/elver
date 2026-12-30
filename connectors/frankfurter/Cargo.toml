@@ -3,7 +3,7 @@
 
 [package]
 name = "elver-connector-frankfurter"
-description = "Reads exchange rates of central banks from Frankfurter (beta)"
+description = "Reads exchange rates of central banks from Frankfurter"
 version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"

@@ -3,7 +3,7 @@
 
 [package]
 name = "elver-connector-nager"
-description = "Reads public holidays from Nager.Date (beta)"
+description = "Reads public holidays from Nager.Date"
 version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"

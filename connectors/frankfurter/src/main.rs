@@ -57,7 +57,7 @@ fn describe(config: &Value) -> Result<Value> {
         "params": {"scope": "all"},
         "columns": [
             {"currency": {"type": "text", "at": "iso_code"}}, {"iso_numeric": "text"},
-            {"name": "text"}, {"symbol": "text"}, {"subunit_to_unit": "int"}, {"type": "text"},
+            {"name": "text"}, {"symbol": "text"}, {"subunit_to_unit": "decimal(38,0)"}, {"type": "text"},
             {"start_date": "date"}, {"end_date": "date"},
         ],
         "key": "currency",
@@ -69,6 +69,6 @@ fn describe(config: &Value) -> Result<Value> {
 
 fn main() -> ExitCode {
     let (name, version) = ("frankfurter", env!("CARGO_PKG_VERSION"));
-    let notice = "beta: not yet tried on the real service";
+    let notice = "";
     serve(Named { name, version, notice, settings, describe })
 }

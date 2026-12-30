@@ -153,7 +153,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **`Retry-After` is obeyed,** for all requests to that server. A wait of more than five minutes ends the run and says when to try again.
 - **They are sources only,** as such APIs take no data.
 
-**Tested** only against servers on this machine that answer as the documents of each API say, so all of them are beta.
+**Tested** against servers on this machine that answer as the documents of each API say. The real services are asked by tests that only run by hand: Frankfurter, Nager.Date and Open-Meteo's history work. Open-Meteo's forecasts and `rest` are beta.
 
 ## Beyond plain tables
 - **Change data capture.** A change lane has two extra columns: `_elver_deleted` and `_elver_seq`. The sequence orders changes across lanes, so reading stays parallel. Merge applies changes; append keeps them as a history.
@@ -169,7 +169,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 **Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), endless streaming (use repeated bounded reads), and nested types other than JSON text.
 
 ## Versions
-Elver (`core/cli`) and each connector have their own. The crates of `core` stay at 0.1.0, and `core/cloud`, `core/web` and the connectors for web APIs at 0.0.1 as long as they are beta, because their version is in the lock file of every connector. A connector works with an Elver that speaks the same protocol, whatever their versions are; before protocol 1.0 that means exactly the same. Any change that an older side would misunderstand must raise `PROTOCOL`.
+Elver (`core/cli`) and each connector have their own. The crates of `core` stay at 0.1.0, and `core/cloud`, `core/web` and the connectors for web APIs at 0.0.1, because their version is in the lock file of every connector. A connector works with an Elver that speaks the same protocol, whatever their versions are; before protocol 1.0 that means exactly the same. Any change that an older side would misunderstand must raise `PROTOCOL`.
 
 Before 1.0 nothing promises compatibility: change whatever is wrong, with no shims or migrations. The project owner decides every change of version.
 
