@@ -4,7 +4,7 @@
 
 use crate::catalog::Ident;
 use crate::config::Settings;
-use crate::deletes::{PATH, POS};
+use crate::deletes::{about, PATH, POS};
 use crate::files::Files;
 use crate::manifest::{self, Entry, File, Manifest, Part, Writer, POSITIONS};
 use crate::plan::{Old, Plan};
@@ -377,7 +377,13 @@ impl Work<'_> {
             if change.replace || !change.removed.is_empty() {
                 let live = table.live()?;
                 old.resize_with(live.manifests.len(), manifest::Files::default);
-                let gone = |e: &Entry| change.replace || change.removed.contains(&e.file.path);
+                // What was deleted from a file goes with it.
+                let with = |e: &Entry| {
+                    e.file.content == POSITIONS
+                        && about(&e.file).is_some_and(|path| change.removed.contains(&path))
+                };
+                let gone =
+                    |e: &Entry| change.replace || change.removed.contains(&e.file.path) || with(e);
                 for (i, entry) in &live.entries {
                     let files: &mut manifest::Files = &mut old[*i];
                     let to = if gone(entry) { &mut files.gone } else { &mut files.stay };

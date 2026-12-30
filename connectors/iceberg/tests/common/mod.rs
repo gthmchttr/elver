@@ -32,7 +32,7 @@ use uuid::Uuid;
 pub const PROGRAM: &str = env!("CARGO_BIN_EXE_elver-connector-iceberg");
 /// Where the catalog puts tables, as `connectors/index.toml` tells it.
 const WAREHOUSE: &str = "/tmp/elver-iceberg";
-const ID: &str = "PARQUET:field_id";
+pub const ID: &str = "PARQUET:field_id";
 
 /// The address of a catalog, or nothing to test with.
 pub fn catalog() -> Option<String> {
@@ -313,7 +313,12 @@ impl Place {
             }
             total += first;
         }
-        assert!(gone.is_empty(), "deletes of files that are not there: {gone:?}");
+        // One file can have deletes for several, of which some are gone.
+        let alone = |(_, f): &(i64, Value)| f["referenced_data_file"].is_string();
+        let named = |path: &str| live.iter().any(|(_, f)| f["file_path"] == *path);
+        for (_, file) in live.iter().filter(|f| alone(f)) {
+            assert!(named(file["referenced_data_file"].as_str().unwrap()), "{file}");
+        }
         if let Some(now) = current(&meta) {
             assert_eq!(now["summary"]["total-records"], total.to_string());
         }
@@ -663,6 +668,13 @@ impl Maker {
 
     pub fn append(&mut self, rows: &[Row]) -> Result<()> {
         let file = self.add(rows)?;
+        self.commit("append", |_| true, [&[file], &[]])
+    }
+
+    /// Adds a file with any columns.
+    pub fn append_file(&mut self, schema: ArrowSchema, arrays: Vec<ArrayRef>) -> Result<()> {
+        let rows = arrays[0].len();
+        let file = self.write(schema, arrays, rows)?;
         self.commit("append", |_| true, [&[file], &[]])
     }
 

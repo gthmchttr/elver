@@ -2,7 +2,10 @@
 
 mod common;
 
-use common::{catalog, current, serve, Call, Kind, Maker, Place, PROGRAM};
+use common::{catalog, current, serve, Call, Kind, Maker, Place, ID, PROGRAM};
+use elver_sdk::arrow::array::*;
+use elver_sdk::arrow::buffer::OffsetBuffer;
+use elver_sdk::arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use elver_sdk::protocol::{client::Client, *};
 use elver_testkit::data::{Cell, Row, TableDef};
 use elver_testkit::driver::{self, spec, stream as id, Got, Loader};
@@ -412,6 +415,73 @@ fn files_of_older_columns_are_read() {
     let row = |i| vec![t("a"), int(i), Cell::Null, Cell::Null];
     assert_eq!(sorted(got.rows), [row(0), row(2)]);
     assert_eq!(got.schema.fields[3].ty, T::Json);
+}
+
+#[test]
+fn columns_within_others_are_found_by_id() {
+    let Some(lake) = Lake::new("in", json!({})) else { return };
+    let mut maker = Maker::new(&lake.place, &pairs(), 3).unwrap();
+    // As the file has them: a list of structs, and a map.
+    let field = |name: &str, ty, id: i32| {
+        let id = std::collections::HashMap::from([(ID.to_string(), id.to_string())]);
+        Arc::new(ArrowField::new(name, ty, true).with_metadata(id))
+    };
+    let (x, y) = (field("x", DataType::Int32, 7), field("y", DataType::Utf8, 8));
+    let ints = |v: Vec<i32>| Arc::new(Int32Array::from(v)) as ArrayRef;
+    let texts = |v: Vec<&str>| Arc::new(StringArray::from(v)) as ArrayRef;
+    let pairs = [(x, ints(vec![1, 2, 3])), (y, texts(vec!["a", "b", "c"]))];
+    let structs = StructArray::from(pairs.to_vec());
+    let element = field("element", structs.data_type().clone(), 6);
+    let ends = OffsetBuffer::new(vec![0, 2, 3].into());
+    let list = ListArray::new(element, ends.clone(), Arc::new(structs), None);
+    let key = Arc::new(ArrowField::clone(&field("key", DataType::Utf8, 10)).with_nullable(false));
+    let value = field("value", DataType::Int32, 11);
+    let entries =
+        StructArray::from(vec![(key, texts(vec!["k", "l", "m"])), (value, ints(vec![7, 8, 9]))]);
+    let inner = Arc::new(ArrowField::new("entries", entries.data_type().clone(), false));
+    let map = MapArray::new(inner, ends, entries, None, false);
+    let schema = ArrowSchema::new(vec![
+        field("id", DataType::Int64, 1),
+        field("list", list.data_type().clone(), 5),
+        field("map", map.data_type().clone(), 9),
+    ]);
+    let ids = Arc::new(Int64Array::from(vec![1, 2]));
+    maker.append_file(schema, vec![ids, Arc::new(list), Arc::new(map)]).unwrap();
+    // As the table has them now: wider, renamed, in another order, and with one more.
+    let with = |default: Value| {
+        let mut new = json!({"id": 12, "name": "z", "required": false, "type": "string"});
+        if !default.is_null() {
+            new["initial-default"] = default;
+        }
+        let element = json!({"type": "struct", "fields": [
+            {"id": 8, "name": "why", "required": false, "type": "string"}, new,
+            {"id": 7, "name": "x", "required": false, "type": "long"}]});
+        let fields = json!([
+            {"id": 1, "name": "id", "required": false, "type": "long"},
+            {"id": 5, "name": "l", "required": false, "type": {"type": "list", "element-id": 6,
+                "element": element, "element-required": false}},
+            {"id": 9, "name": "m", "required": false, "type": {"type": "map", "key-id": 10,
+                "key": "string", "value-id": 11, "value": "long", "value-required": false}}]);
+        let schema = json!({"type": "struct", "schema-id": 1, "fields": fields});
+        json!([{"action": "add-schema", "schema": schema, "last-column-id": 12},
+               {"action": "set-current-schema", "schema-id": -1}])
+    };
+    maker.update(with(Value::Null)).unwrap();
+    let json = |cell: &Cell| -> Value {
+        let Cell::Text(text) = cell else { panic!("{cell:?}") };
+        serde_json::from_str(text).unwrap()
+    };
+    let rows = sorted(lake.read(json!({})).unwrap().rows);
+    let one = |x: i64, why: &str| json!({"why": why, "z": null, "x": x});
+    let got: Vec<_> = rows.iter().map(|r| (json(&r[1]), json(&r[2]))).collect();
+    let expected = [
+        (json!([one(1, "a"), one(2, "b")]), json!({"k": 7, "l": 8})),
+        (json!([one(3, "c")]), json!({"m": 9})),
+    ];
+    assert_eq!(got, expected);
+    // Rows without it would have the default.
+    maker.update(with("d".into())).unwrap();
+    refused(lake.read(json!({})), ErrorClass::Config, "\"z\" has a default");
 }
 
 #[test]

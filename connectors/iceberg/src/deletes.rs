@@ -1,7 +1,7 @@
 //! Which rows of a file are gone. Iceberg has three ways to say it: the numbers of rows in files of
 //! their own, the same as a bitmap, and values that deleted rows have.
 
-use crate::manifest::{Entry, Part, EQUALITY};
+use crate::manifest::{Entry, File, Part, EQUALITY};
 use crate::spec::{Metadata, ID};
 use crate::table::{read_error, reader, Table};
 use elver_lake::fatal;
@@ -44,6 +44,15 @@ pub struct Deletes {
     everywhere: Vec<Arc<DeleteFile>>,
 }
 
+/// The only file that some positions are about, if there is just one.
+pub fn about(file: &File) -> Option<String> {
+    let ends = || {
+        let (low, high) = (file.lower.get(&PATH)?, file.upper.get(&PATH)?);
+        (low == high).then(|| String::from_utf8(low.clone()).ok()).flatten()
+    };
+    file.about.clone().or_else(ends)
+}
+
 impl DeleteFile {
     pub fn new(entry: Entry) -> Self {
         Self { entry, read: Mutex::default() }
@@ -51,16 +60,6 @@ impl DeleteFile {
 
     fn is_equality(&self) -> bool {
         self.entry.file.content == EQUALITY
-    }
-
-    /// The only file it is about, if there is just one.
-    fn about(&self) -> Option<String> {
-        let file = &self.entry.file;
-        let ends = || {
-            let (low, high) = (file.lower.get(&PATH)?, file.upper.get(&PATH)?);
-            (low == high).then(|| String::from_utf8(low.clone()).ok()).flatten()
-        };
-        file.about.clone().or_else(ends)
     }
 
     fn read(&self, table: &Table, cancel: &Cancel) -> Result<Arc<Read>> {
@@ -92,7 +91,7 @@ impl DeleteFile {
         if rows.len() != self.entry.file.rows.max(0) as u64 {
             return Err(damaged());
         }
-        let about = self.about().ok_or_else(damaged)?;
+        let about = about(&self.entry.file).ok_or_else(damaged)?;
         Ok(Read::Rows(HashMap::from([(about, rows.iter().collect())])))
     }
 
@@ -160,7 +159,7 @@ impl Deletes {
         for file in files.into_iter().map(Arc::new) {
             let entry = &file.entry;
             let whole = meta.spec_of(entry.spec).is_none_or(|spec| spec.is_whole());
-            match (file.is_equality(), file.about()) {
+            match (file.is_equality(), about(&file.entry.file)) {
                 (true, _) if whole => out.everywhere.push(file),
                 (false, Some(path)) if entry.file.blob.is_some() => {
                     out.vectors.insert(path, file);
