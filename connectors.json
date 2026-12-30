@@ -31,6 +31,32 @@
   ],
   "duckdb": [
    {
+    "version": "0.1.1",
+    "tag": "duckdb-v0.1.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-duckdb-0.1.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "64922b5880452d67a7423afd2d4c2aec514b2aec6808d8326d55e2ebcca7efad"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-duckdb-0.1.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "3650dcc320c8d58bc7b6ec7ece60fe45eacaccdcdf1a6b788c779754d3a58f87"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-duckdb-0.1.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "5d44d05d1eb50ec41d637fbf2f83c404216615c9428eef42ac61d02217c64b66"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-duckdb-0.1.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "45fd335ead0187ea27a4f3c0ebcbd6697d3af20bb85333c914a7a99f169b068b"
+     }
+    }
+   },
+   {
     "version": "0.1.0",
     "tag": "duckdb-v0.1.0",
     "protocol": {
@@ -107,6 +133,34 @@
      "x86_64-unknown-linux-gnu": {
       "name": "elver-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "a42159c50284bf589289afda6b642e5f3f3fdf8f7fdf90e445e86548384a050e"
+     }
+    }
+   }
+  ],
+  "excel": [
+   {
+    "version": "0.1.0",
+    "tag": "excel-v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-excel-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "9bd64e83a310e8d811b8607e1f05c3c04885cb969304e0515fb1f0646e52e34c"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-excel-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "a9b7a33efb1d3d3819d417ac412326022d443a860ddf782998a18a450841e0b4"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-excel-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "1c6777e16ef254fa78631ab9d33c35c277ff4ec7e54a2dff9320c280a0e56f89"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-excel-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "5ebd178c93ae948562be7c8540fd4a93fc07ac4ab70965a02cb1a414236534e0"
      }
     }
    }
