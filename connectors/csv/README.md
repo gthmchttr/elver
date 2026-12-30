@@ -35,7 +35,8 @@ With `read: { cursor: day }` and folders like `day=2026-01-31`, `day` is the cur
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a file, a folder or a pattern, or `-` for [standard input](#standard-input-and-output) |
+| `path` | this or `run` | a file, a folder or a pattern, or `-` for [standard input](#standard-input-and-output) |
+| `run` | | a program whose output is read, like `[./export.sh]`, with `env` and `timeout`: see [programs](../../docs/pipeline-file.md#programs) |
 | `stream` | | load everything as one stream with this name |
 | `partitions` | `true` | folders like `country=IN` are a column `country`, see above |
 | `delimiter` | `,` (tab for `.tsv`) | one character; `\t` is a tab |
@@ -114,7 +115,8 @@ to: { csv: { path: out } }
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. Or `-` for [standard output](#standard-input-and-output) |
+| `path` | this or `run` | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. Or `-` for [standard output](#standard-input-and-output) |
+| `run` | | a program that gets the rows, like `[./load.sh]`, with `env` and `timeout`: see [programs](../../docs/pipeline-file.md#programs) |
 | `partition_by` | | columns that get folders, see below |
 | `max_file_rows`, `max_file_size` | | when to begin a new file, see below |
 | `delimiter` | `,` (tab for `.tsv`) | one character; `\t` is a tab |

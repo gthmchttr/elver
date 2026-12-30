@@ -26,8 +26,8 @@ use crate::handle::Handle;
 use crate::layout::{file_name, unfold, Part as Of};
 use crate::out::Out;
 use crate::remote::Remote;
-use crate::settings::{Compress, Place, Writing};
-use crate::stdout::Stdout;
+use crate::settings::{Compress, End, Place, Writing};
+use crate::stdout::Once;
 use crate::tree::{sync_folders, Home, Names, Plan, Tree};
 use crate::write::Target as Column;
 use elver_cloud::Ready;
@@ -444,11 +444,14 @@ fn can_write(target: &Path) -> Result<()> {
 impl<F: Format> elver_sdk::Sink for Files<F> {
     fn check(&self, cancel: &Cancel) -> Result<()> {
         let example = StreamId { namespace: Some("check".into()), name: "check".into() };
-        // Writing even a byte to standard output to try it out would be too much.
-        let named = self.0.iter().filter(|(_, write)| write.place.stdout.is_none());
-        named.into_iter().try_for_each(|(_, write)| match write.place.remote(&example, cancel)? {
-            Some(target) => elver_cloud::try_out(&target, cancel),
-            None => can_write(&write.place.target(&example)?),
+        self.0.iter().try_for_each(|(_, Writing { place, .. })| match &place.end {
+            // Writing even a byte to try it out would be too much.
+            Some(End::Stdout(_)) => Ok(()),
+            Some(End::Program(run)) => run.check(),
+            None => match place.remote(&example, cancel)? {
+                Some(target) => elver_cloud::try_out(&target, cancel),
+                None => can_write(&place.target(&example)?),
+            },
         })
     }
 
@@ -463,10 +466,10 @@ impl<F: Format> elver_sdk::Sink for Files<F> {
             return Err(Error::fatal("only one target can be locked at a time"));
         };
         let Writing { place: config, format } = self.0.of(stream)?.clone();
-        if let Some(out) = config.stdout.clone() {
+        if let Some(end) = config.end.clone() {
             // Many may write to /dev/null at once, so there is no lock.
-            let (run_id, load) = (run_id.into(), Mutex::default());
-            return Ok(Box::new(Stdout { out, place: config, format, run_id, load }));
+            let (run_id, load, cancel) = (run_id.into(), Mutex::default(), cancel.clone());
+            return Ok(Box::new(Once { end, place: config, format, run_id, load, cancel }));
         }
         if let Some(target) = config.remote(stream, cancel)? {
             let remote = Remote::lock(target, config, format, pipeline, stream, run_id, cancel)?;

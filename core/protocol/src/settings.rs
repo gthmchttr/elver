@@ -35,13 +35,18 @@ pub struct Setting {
     /// The lowest and highest number allowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<(i64, i64)>,
+    /// The setting it takes the place of. Only one of the two can be set, and this one does if that
+    /// is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 impl Setting {
     pub fn required(name: &str, kind: SettingKind, help: &str) -> Self {
         let (name, help) = (name.into(), help.into());
-        let (default, range) = (None, None);
-        Self { name, kind, required: true, shared: false, secret: false, default, help, range }
+        let (required, shared, secret) = (true, false, false);
+        let (default, range, replaces) = (None, None, None);
+        Self { name, kind, required, shared, secret, default, help, range, replaces }
     }
     pub fn optional(name: &str, kind: SettingKind, help: &str) -> Self {
         Self { required: false, ..Self::required(name, kind, help) }
@@ -57,6 +62,11 @@ impl Setting {
     }
     pub fn secret(mut self) -> Self {
         self.secret = true;
+        self
+    }
+
+    pub fn replaces(mut self, other: &str) -> Self {
+        self.replaces = Some(other.into());
         self
     }
 
@@ -143,6 +153,14 @@ pub fn validate(settings: &[Setting], config: Value) -> Result<Value> {
         });
     }
     for s in settings {
+        let instead = settings.iter().find(|other| other.replaces.as_ref() == Some(&s.name));
+        if let Some(instead) = instead.filter(|i| config.contains_key(&i.name)) {
+            if config.contains_key(&s.name) {
+                let (a, b) = (&instead.name, &s.name);
+                problems.push(format!("setting {a:?} takes the place of {b:?}, so set only one"));
+            }
+            continue;
+        }
         match (config.get(&s.name), &s.default) {
             (None, Some(default)) => drop(config.insert(s.name.clone(), default.clone())),
             (None, None) if s.required => problems.push(format!("missing setting {:?}", s.name)),
@@ -199,6 +217,19 @@ mod tests {
         assert_eq!(got.unwrap(), json!({"host": "h", "password": "0123", "port": 99}));
         let e = validate(&settings(), json!({"host": "h", "password": 123})).unwrap_err();
         assert_eq!(e.message, r#"setting "password" must be text, so put it in quotes"#);
+    }
+
+    #[test]
+    fn one_setting_may_take_the_place_of_another() {
+        let text = |name| Setting::required(name, SettingKind::Text, "");
+        let settings = [text("path"), Setting::optional("run", SettingKind::List, "")];
+        let settings = settings.map(|s| if s.name == "run" { s.replaces("path") } else { s });
+        assert_eq!(validate(&settings, json!({"run": []})).unwrap(), json!({"run": []}));
+        validate(&settings, json!({"path": "p", "run": null})).unwrap();
+        let e = validate(&settings, json!({"path": "p", "run": []})).unwrap_err().message;
+        assert_eq!(e, r#"setting "run" takes the place of "path", so set only one"#);
+        let e = validate(&settings, json!({})).unwrap_err().message;
+        assert_eq!(e, r#"missing setting "path""#);
     }
 
     #[test]

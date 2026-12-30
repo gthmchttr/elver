@@ -14,8 +14,27 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+/// The command `elver`, built from this repository into the folder where the program of a connector
+/// is.
+pub fn elver(connector: &str) -> &'static Path {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let profile = Path::new(connector).parent().expect("in a folder");
+        let cargo = std::env::var_os("CARGO").expect("set by cargo");
+        let mut build = Command::new(cargo);
+        build.args(["build", "--locked", "--quiet", "-p", "elver-cli", "--target-dir"]);
+        build.arg(profile.parent().expect("in a target folder"));
+        if profile.ends_with("release") {
+            build.arg("--release");
+        }
+        build.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
+        assert!(build.status().expect("cargo starts").success(), "building elver");
+        profile.join("elver")
+    })
+}
 
 /// Writes a whole file and makes it visible at once, as a careful program does.
 pub fn put(path: &Path, content: &[u8]) -> Result<()> {

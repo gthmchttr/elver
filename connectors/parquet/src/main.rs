@@ -9,12 +9,12 @@ mod source;
 use elver_files::settings::{Find, Place, Writing};
 use elver_files::typed::{Files, Nanoseconds};
 use elver_sdk::protocol::Capabilities;
-use elver_sdk::{serve, Config, Connector, Error, Result, Sink, Source};
+use elver_sdk::{Config, Connector, Error, Result, Sink, Source};
 use parquet::errors::ParquetError;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    serve(Parquet)
+    elver_files::serve(Parquet)
 }
 
 struct Parquet;

@@ -14,11 +14,11 @@ mod xml;
 
 use elver_files::settings::{Find, Place, Writing};
 use elver_sdk::protocol::{errors_schema, Capabilities};
-use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
+use elver_sdk::{Config, Connector, Result, Sink, Source};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    serve(Excel)
+    elver_files::serve(Excel)
 }
 
 struct Excel;

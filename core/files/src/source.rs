@@ -346,8 +346,7 @@ impl open::Looked for ViewFile {
 
 impl<F: Format> Source for Files<F> {
     fn check(&self, cancel: &Cancel) -> Result<()> {
-        let streams = open::streams(&self.0, F::NAME, F::ENDINGS, cancel)?;
-        streams.values().flatten().take(1).try_for_each(|f| f.check(cancel))
+        open::check(&self.0, F::NAME, F::ENDINGS, cancel)
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {

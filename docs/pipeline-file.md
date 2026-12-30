@@ -322,6 +322,45 @@ streams: [orders]
   before you run it again, because every run sends all rows.
 - `errors`, `profile: large`, `partition_by`, `max_file_rows` and `max_file_size` are refused.
 
+## Programs
+With the same connectors, `run` takes the place of `path`: Elver runs a program and loads what it prints, or gives it
+the rows. It is a list of the program and its arguments, and no shell takes part unless you name one.
+```yaml
+from: { json: { run: [gh, api, /repos/x/y/issues], stream: issues } }
+to: { csv: { run: [./load.sh], env: { TOKEN: "${TOKEN}" }, timeout: 10m } }
+streams: [issues]
+```
+| Setting | Meaning |
+|---|---|
+| `run` | the program and its arguments. It starts in the folder of the pipeline file, as all paths in it do. Write `$$` for a `$`, as everywhere in this file |
+| `env` | variables for the program, on top of those Elver has. Every value of three or more characters, except `true` and `false`, is secret: messages, logs and the run database show `***` in its place |
+| `timeout` | how long it may take, like `90s`, `10m` or `2h`. No limit unless set |
+
+If the program fails, the message has the end of what it wrote to standard error. The values of `env` and the arguments
+are hidden there, as they are written. A program that changes a secret first, such as by encoding it, can still show it.
+
+**Reading.** The output is one stream, called `output` unless `stream` names it. A source runs one program.
+- Nothing is read before the program has ended with exit code 0. Any other end, a timeout or an empty output is an
+  error, nothing is loaded, and the program is not run again by itself.
+- The output is kept in a temporary file, which needs room for all of it. `TMPDIR` names another folder for that. So
+  all settings work, it is read in parallel, and a retry reads the same again.
+- `elver run`, `elver plan` and `elver preview` each run the program once. `elver check` only looks whether it is there.
+- There is no position to continue from, so `read` must be `full`, or a cursor column, as for standard input.
+- If the program leaves something running that keeps the output open, Elver waits five seconds and then fails, because
+  more might have come.
+
+**Writing.** One stream for each program, with `write: replace`, which is the default. What that does to earlier rows is
+up to the program.
+- The program starts at the commit, when all rows are in a temporary file, and that file is its standard input. It never
+  gets only some of the rows. What it prints is dropped.
+- Exit code 0 is success, whether it has read everything or not.
+- It runs at most once, by `elver run` only. If it fails, takes too long or dies, the run fails and says that the
+  outcome is unknown, as nobody but the program knows what it did. If it cannot be started, nothing was done.
+- `errors`, `profile: large`, `partition_by`, `max_file_rows` and `max_file_size` are refused.
+
+After a cancel or a timeout the program and everything it has started get SIGTERM, and SIGKILL if they do not stop. That
+also happens if Elver is killed. A program that has left its process group, as with `setsid`, is not reached.
+
 ## Variables
 `${PG_URL}` is replaced by the environment variable, and `${PG_HOST:-localhost}` falls back to
 `localhost` if it is unset or empty. Write `$$` for a `$`. A variable that is not set, with no

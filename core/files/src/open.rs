@@ -161,6 +161,20 @@ pub fn key<'a>(
     Ok(if whole { key.into_iter().cloned().collect() } else { vec![] })
 }
 
+/// Whether the files can be read. A program is only looked for, as running it may cost something.
+pub fn check<R>(
+    reads: &ByStream<Reading<R>>,
+    format: &str,
+    endings: &[&str],
+    cancel: &Cancel,
+) -> Result<()> {
+    if let Some(run) = reads.iter().find_map(|(_, read)| read.find.run.as_ref()) {
+        return run.check();
+    }
+    let streams = streams(reads, format, endings, cancel)?;
+    streams.values().flatten().take(1).try_for_each(|f| f.check(cancel))
+}
+
 /// Looks at every stream. `view` also gets how it is read.
 pub fn discover<F: Looked, R>(
     reads: &ByStream<Reading<R>>,
@@ -178,9 +192,12 @@ pub fn discover<F: Looked, R>(
         let read = reads.of(&id(&name))?;
         // As if it was the first each time, since nothing is kept.
         let view = view(Wanted { name: &name, entries, known: &[], only, first: true }, read)?;
-        let nowhere = "standard input has no place to continue from, as whatever comes in is new; \
-                       set `read: full`, which with `write: append` adds all of it with every run";
-        let refused = read.find.stdin.is_some().then(|| nowhere.into());
+        let what = if read.find.run.is_some() { "a program" } else { "standard input" };
+        let nowhere = format!(
+            "{what} has no place to continue from, as whatever comes in is new; set `read: full`, \
+             which with `write: append` adds all of it with every run"
+        );
+        let refused = read.find.stdin.is_some().then_some(nowhere);
         out.push(StreamInfo {
             id: view.id,
             schema: view.schema,
@@ -225,7 +242,7 @@ fn list_all<R>(
     // Many streams may differ in other settings only, and folders can be big.
     let mut listed: Vec<&Find> = vec![];
     let same = |a: &Find, b: &Find| {
-        (&a.path, &a.stream, a.partitions) == (&b.path, &b.stream, b.partitions)
+        (&a.path, &a.run, &a.stream, a.partitions) == (&b.path, &b.run, &b.stream, b.partitions)
     };
     let finds: Vec<&Find> = match wanted {
         Some(streams) => {

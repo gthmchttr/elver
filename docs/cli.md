@@ -45,6 +45,9 @@ elver run export.yaml | gzip > orders.csv.gz   # to: { csv: { path: "-" } }
 [pipeline-file.md](pipeline-file.md#standard-input-and-output) says how, and what happens if a program in the
 pipe stops early. `plan` needs a file as input, `check` never reads it, and `preview` uses it up.
 
+A connector for files can also [run a program](pipeline-file.md#programs) in place of a file. `run`, `plan` and
+`preview` run the one of a source once, and `check` never does. Only `run` starts the one of a destination.
+
 ## Exit codes
 | Code | Meaning |
 |---|---|

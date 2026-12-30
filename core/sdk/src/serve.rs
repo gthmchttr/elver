@@ -78,12 +78,36 @@ fn request_id(line: &str) -> Option<u64> {
 static SECRETS: Mutex<Vec<String>> = Mutex::new(vec![]);
 
 fn remember_secrets(settings: &[Setting], config: &Value) {
-    let secret = settings.iter().filter(|s| s.secret).filter_map(|s| config[&s.name].as_str());
-    remember(secret.map(String::from));
+    let mut secrets = vec![];
+    settings.iter().filter(|s| s.secret).for_each(|s| values(&config[&s.name], &mut secrets));
+    remember(secrets);
+}
+
+fn values(secret: &Value, all: &mut Vec<String>) {
+    match secret {
+        Value::Null => {}
+        Value::String(text) => all.push(text.clone()),
+        Value::Array(list) => list.iter().for_each(|v| values(v, all)),
+        // These have switches too, like DEBUG=1. Hiding those would only garble numbers in messages.
+        Value::Object(map) => map.values().filter(|v| !is_switch(v)).for_each(|v| values(v, all)),
+        Value::Bool(_) | Value::Number(_) => all.push(secret.to_string()),
+    }
+}
+
+fn is_switch(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) => true,
+        Value::Number(n) => n.to_string().len() < 3,
+        Value::String(text) => text.len() < 3 || text == "true" || text == "false",
+        _ => false,
+    }
 }
 
 fn remember(secrets: impl IntoIterator<Item = String>) {
-    SECRETS.lock().unwrap().extend(secrets.into_iter().filter(|s| !s.is_empty()));
+    let mut known = SECRETS.lock().unwrap();
+    known.extend(secrets.into_iter().filter(|s| !s.is_empty()));
+    // One may be a part of another, of which nothing must stay.
+    known.sort_by_key(|s| std::cmp::Reverse(s.len()));
 }
 
 fn redact(mut message: String) -> String {

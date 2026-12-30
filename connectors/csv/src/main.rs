@@ -11,12 +11,12 @@ mod value;
 use elver_files::settings::{Find, Place, Writing};
 use elver_files::text::Text;
 use elver_sdk::protocol::{errors_schema, Capabilities};
-use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
+use elver_sdk::{Config, Connector, Result, Sink, Source};
 use serde_json::Value;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    serve(Csv)
+    elver_files::serve(Csv)
 }
 
 struct Csv;

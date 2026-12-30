@@ -286,8 +286,7 @@ impl<F: Format> View<F> {
 
 impl<F: Format> Source for Files<F> {
     fn check(&self, cancel: &Cancel) -> Result<()> {
-        let streams = open::streams(&self.reads, F::NAME, F::ENDINGS, cancel)?;
-        streams.values().flatten().take(1).try_for_each(|f| f.check(cancel))
+        open::check(&self.reads, F::NAME, F::ENDINGS, cancel)
     }
 
     fn discover(&self, cancel: &Cancel) -> Result<Vec<StreamInfo>> {

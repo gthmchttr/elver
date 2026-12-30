@@ -9,11 +9,11 @@ mod source;
 use elver_files::settings::{Find, Place, Writing};
 use elver_files::typed::{Files, Nanoseconds};
 use elver_sdk::protocol::Capabilities;
-use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
+use elver_sdk::{Config, Connector, Result, Sink, Source};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    serve(Arrow)
+    elver_files::serve(Arrow)
 }
 
 struct Arrow;

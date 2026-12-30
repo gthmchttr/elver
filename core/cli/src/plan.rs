@@ -32,9 +32,10 @@ pub fn check(
     if !refused.is_empty() {
         return Err(refused);
     }
-    // Looking at what comes in would take it from the run that follows.
-    let discovers =
-        (pipeline.filters() || pipeline.resumes()) && !stdio::used(pipeline, Role::Source);
+    // Looking at what comes in would take it from the run that follows, and a program may do
+    // anything.
+    let once = stdio::used(pipeline, Role::Source) || stdio::runs(pipeline, Role::Source);
+    let discovers = (pipeline.filters() || pipeline.resumes()) && !once;
     let connect = |i: usize| {
         let role = ends[i].0;
         let connector = Connector::configured(connectors, pipeline, role, Input::Leave, cancel)?;
@@ -171,6 +172,9 @@ fn check_streams(pipeline: &Pipeline, source: &Connector) -> elver_protocol::Res
 pub fn connecting(pipeline: &Pipeline) -> String {
     if stdio::used(pipeline, Role::Source) {
         return format!("reading standard input, connecting to {}", pipeline.sink.connector);
+    }
+    if stdio::runs(pipeline, Role::Source) {
+        return format!("running a program, connecting to {}", pipeline.sink.connector);
     }
     match (&pipeline.source.connector, &pipeline.sink.connector) {
         (a, b) if a == b => format!("connecting to {a}, both source and destination"),

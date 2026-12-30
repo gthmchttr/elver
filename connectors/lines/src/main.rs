@@ -9,12 +9,12 @@ use config::Kind;
 use elver_files::settings::{Find, Place, Writing};
 use elver_files::text::{self, Text};
 use elver_sdk::protocol::Capabilities;
-use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
+use elver_sdk::{Config, Connector, Result, Sink, Source};
 use serde_json::Value;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    serve(Lines)
+    elver_files::serve(Lines)
 }
 
 struct Lines;

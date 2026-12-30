@@ -24,7 +24,7 @@ Look here before writing any of it again. What two connectors need belongs in on
 | A sink of files | `sink::Format`: folders for values, splitting, commits and recovery are done. `settings::Writing` builds the sink |
 | Files in a cloud or on the web | Nothing to do with `elver_files`: read through `handle::Handle`, write through `out::Out`. Otherwise `elver_cloud`: `Stores` for the objects at an address, `Target` for commits, `ReadAhead` for reading. Declare it with `Capabilities.storage`, and read the settings with `config.storage()` |
 | Standard input and output | Nothing to do with `elver_files`. Otherwise the feature `stdio` of the SDK and `Capabilities.stdio`: `config.stdio()` is the open file if a setting `path` is `STDIO`. There is none from an older elver, so refuse then |
-| Any connector for files | `elver_files::capabilities` with the limits all of them have |
+| Any connector for files | `elver_files::capabilities` with the limits all of them have and the settings `run`, `env` and `timeout`. `elver_files::serve` in `main`, so that no program outlives a killed connector |
 | Testing any connector | `elver_testkit::driver`: start it, read and load step by step (`Loader`), `copy`. `data` for rows, `text` to write and read values as systems do |
 | Testing a connector for files | `elver_testkit::files`: implement `Format`, and `FileHarness` is the whole conformance harness and sandbox. Also shared tests, `put`, `visible`, `below`, `content` |
 | The same in object stores and on the web | `elver_testkit_cloud`: `buckets`, `everything`, `web`. See `connectors/csv/tests/cloud.rs`, and `stores = true` in `connectors/index.toml` |

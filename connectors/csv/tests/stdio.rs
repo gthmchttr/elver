@@ -3,35 +3,18 @@
 
 use elver_sdk::protocol::Role;
 use elver_testkit::driver;
+use elver_testkit::files::elver;
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tempfile::{tempdir, TempDir};
 
 const CONNECTOR: &str = env!("CARGO_BIN_EXE_elver-connector-csv");
 const ROWS: &str = "id,name\n1,a\n2,b\n3,\n";
-
-/// The command, built from this repository.
-fn elver() -> &'static Path {
-    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
-    PROGRAM.get_or_init(|| {
-        let profile = Path::new(CONNECTOR).parent().unwrap();
-        let mut build = Command::new(env!("CARGO"));
-        build.args(["build", "--locked", "--quiet", "-p", "elver-cli", "--target-dir"]);
-        build.arg(profile.parent().unwrap());
-        if profile.ends_with("release") {
-            build.arg("--release");
-        }
-        build.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core"));
-        assert!(build.status().unwrap().success(), "building elver");
-        profile.join("elver")
-    })
-}
 
 /// A folder with `in.csv` and pipelines: `in.yaml` from standard input to `out.csv`, `out.yaml`
 /// from `in.csv` to standard output, and `both.yaml`.
@@ -95,7 +78,7 @@ impl Place {
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut c = Command::new(program);
         c.current_dir(self.0.path()).stdin(Stdio::null());
-        c.env("ELVER", elver());
+        c.env("ELVER", elver(CONNECTOR));
         c.env("ELVER_CONNECTORS", Path::new(CONNECTOR).parent().unwrap());
         c
     }
@@ -255,7 +238,7 @@ fn every_kind_of_output_works() {
     let p = Place::new();
     let all = p.many();
     let (mut reader, writer) = UnixStream::pair().unwrap();
-    let mut run = p.command(elver());
+    let mut run = p.command(elver(CONNECTOR));
     run.args(["run", "out.yaml"]).stdout(std::os::fd::OwnedFd::from(writer));
     let mut child = run.stderr(Stdio::null()).spawn().unwrap();
     drop(run); // It holds the other end.
@@ -310,7 +293,7 @@ fn output_is_never_written_twice() {
     let all = p.many();
     let (mut whole, mut unknown) = (0, 0);
     for round in 0..24u64 {
-        let mut run = p.command(elver());
+        let mut run = p.command(elver(CONNECTOR));
         run.args(["run", "out.yaml"]).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut run = run.spawn().unwrap();
         let mut out = run.stdout.take().unwrap();

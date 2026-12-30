@@ -2,7 +2,7 @@
 
 A fast, reliable tool for loading data from A to B. No server, no scheduler, no containers.
 
-**Status:** early, version 0.1.0. It loads CSV, JSON, fixed-width, logfmt, Parquet, Arrow, Avro and Excel files, and ClickHouse, DuckDB, MySQL, MariaDB, Postgres, SQL Server and SQLite databases, in any direction. The files may also be in [RustFS or MinIO, or, in beta, in S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web). From MySQL, MariaDB, Postgres and SQL Server it can also follow changes.
+**Status:** early, version 0.1.0. It loads CSV, JSON, fixed-width, logfmt, Parquet, Arrow, Avro and Excel files, and ClickHouse, DuckDB, MySQL, MariaDB, Postgres, SQL Server and SQLite databases, in any direction. The files may also be in [RustFS or MinIO, or, in beta, in S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web), or be [what a program prints or gets](docs/pipeline-file.md#programs). From MySQL, MariaDB, Postgres and SQL Server it can also follow changes.
 
 ```yaml
 # orders.yaml

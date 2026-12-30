@@ -45,6 +45,11 @@ pub enum Request {
     /// connector's own are for this protocol. Connect to the socket at `path` and take the one open
     /// file that is sent with a single byte. Comes before `Configure`, and only to a connector that
     /// [uses it](Capabilities::stdio), if the pipeline names it.
+    ///
+    /// A source with a setting [`RUN`] gets a file of no name for the output of that program, which
+    /// it runs itself when it needs the rows. The runner keeps the file for later attempts, so that
+    /// the program runs once. Its mode says how far that is: [`OUTPUT_NONE`], [`OUTPUT_BEGUN`] or
+    /// [`OUTPUT_WHOLE`].
     Stdio {
         path: PathBuf,
     },
@@ -257,6 +262,15 @@ pub struct Limit {
 
 /// The path that means standard input or output. A file of this name is `./-`.
 pub const STDIO: &str = "-";
+
+/// The setting that names a program, in place of a path.
+pub const RUN: &str = "run";
+/// The program has not run yet.
+pub const OUTPUT_NONE: u32 = 0o600;
+/// It was started. If it is not running any more, the output is not complete.
+pub const OUTPUT_BEGUN: u32 = 0o200;
+/// It has succeeded, and this is all of its output.
+pub const OUTPUT_WHOLE: u32 = 0o400;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Capabilities {

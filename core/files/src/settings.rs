@@ -1,9 +1,10 @@
 //! The settings all file connectors share, checked and in the form they are used in.
 
 use crate::layout::{self, By, Template};
+use crate::run::Run;
 use crate::sink::{Files, Format};
 use elver_cloud::{web, Address, Stores, Target};
-use elver_sdk::protocol::{ColumnType, Setting, SettingKind, StreamId, STDIO};
+use elver_sdk::protocol::{ColumnType, Setting, SettingKind, StreamId, RUN, STDIO};
 use elver_sdk::{ByStream, Cancel, Config, Error, Own, Result, Sink};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -26,8 +27,9 @@ pub struct Find {
     /// Of `path`, if it is not on this machine.
     pub(crate) address: Option<Address>,
     pub(crate) stores: Arc<Stores>,
-    /// If `path` means that.
+    /// If `path` means that, or the file for the output of `run`.
     pub(crate) stdin: Option<Arc<File>>,
+    pub(crate) run: Option<Run>,
     pub stream: Option<String>,
     /// Folders like `country=IN` are a column.
     pub partitions: bool,
@@ -68,6 +70,16 @@ struct RawFind {
     key: Option<Value>,
 }
 
+/// A program has no path. Where its rows are, everything is as for standard input or output, so
+/// that is what the settings of a format get to see.
+fn stand_in(config: &Value) -> Result<Value> {
+    let mut config = config.clone();
+    if Run::parse(&config)?.is_some() {
+        config["path"] = STDIO.into();
+    }
+    Ok(config)
+}
+
 /// Standard input or output, if that is what `path` means.
 fn stdio(path: &str, config: &Config) -> Result<Option<Arc<File>>> {
     if path != STDIO {
@@ -75,7 +87,9 @@ fn stdio(path: &str, config: &Config) -> Result<Option<Arc<File>>> {
     }
     // An older runner does not know that `path` can mean this, nor what follows from it.
     let file = config.stdio().ok_or_else(|| {
-        Error::config("`path: \"-\"`, for standard input and output, needs a newer elver")
+        Error::config(
+            "this needs a newer elver: `run`, or `path: \"-\"` for standard input and output",
+        )
     })?;
     Ok(Some(file.clone()))
 }
@@ -143,18 +157,20 @@ impl Find {
         format: impl Fn(&Value) -> Result<F>,
         own_stream: impl Fn(Option<Own<'_>>, &Value) -> bool,
     ) -> Result<ByStream<Reading<F>>> {
+        let config = &config.map(stand_in)?;
         let all = config.each(|c| Ok(c.clone()))?;
         let stores = Arc::new(Stores::new(config.storage().clone()));
         let whole = config;
         let reads = config.each_own(|own, config| {
             let mut read = Reading { find: Self::new(config)?, format: format(config)? };
             read.find.stores = stores.clone();
+            read.find.run = Run::parse(config)?;
             read.find.stdin = stdio(&read.find.path, whole)?;
             if let Some(own) = own.filter(|o| o.stream.name != "*") {
                 let find = &mut read.find;
-                if all.all().is_none_or(|all| all["path"] != config["path"])
-                    || own_stream(Some(own), config)
-                {
+                let differs =
+                    |all: &Value| [RUN, "path"].iter().any(|s| all.get(s) != config.get(s));
+                if all.all().is_none_or(differs) || own_stream(Some(own), config) {
                     find.stream = Some(own.stream.name.clone());
                 }
                 (find.own_types, find.own_key) = (own.sets("types"), own.sets("key"));
@@ -162,7 +178,14 @@ impl Find {
             Ok(read)
         })?;
         let finds = reads.iter().map(|(_, read)| &read.find).filter(|f| f.stdin.is_some());
-        if finds.map(|f| &f.stream).collect::<HashSet<_>>().len() > 1 {
+        let finds: HashSet<_> = finds.map(|f| (&f.stream, &f.run)).collect();
+        if finds.len() > 1 && finds.iter().any(|(_, run)| run.is_some()) {
+            return Err(Error::config(
+                "a source runs one program, and its output is one stream, but several have `run`; \
+                 load the others with a pipeline of their own",
+            ));
+        }
+        if finds.len() > 1 {
             return Err(Error::config(
                 "standard input is one stream, but several have `path: \"-\"`; give the others \
                  files",
@@ -183,6 +206,7 @@ impl Find {
             stores: Arc::new(Stores::new(Arc::default())),
             path: raw.path,
             stdin: None,
+            run: None,
             stream: raw.stream,
             partitions: raw.partitions,
             types: raw.types.as_ref().map(types).transpose()?.unwrap_or_default(),
@@ -266,13 +290,20 @@ pub enum Compress {
     Zstd,
 }
 
+/// What gets all rows at once and keeps no record of them.
+#[derive(Debug, Clone)]
+pub(crate) enum End {
+    Stdout(Arc<File>),
+    Program(Run),
+}
+
 /// Where to write.
 #[derive(Debug, Clone)]
 pub struct Place {
     path: Template,
     stores: Arc<Stores>,
-    /// If `path` means that.
-    pub(crate) stdout: Option<Arc<File>>,
+    /// If there is no file.
+    pub(crate) end: Option<End>,
     /// `path` names a file rather than a folder.
     pub one_file: bool,
     pub compression: Compress,
@@ -285,6 +316,7 @@ pub struct Place {
 #[derive(Deserialize)]
 struct RawPlace {
     path: String,
+    run: Option<Value>,
     compression: Option<Compress>,
     partition_by: Option<Value>,
     max_file_rows: Option<u64>,
@@ -322,10 +354,14 @@ impl<F: Format> Writing<F> {
     /// The sink of a connector. `read` takes the settings of one stream.
     pub fn sink(config: &Config, read: impl Fn(&Value) -> Result<Self>) -> Result<Box<dyn Sink>> {
         let stores = Arc::new(Stores::new(config.storage().clone()));
+        let config = &config.map(stand_in)?;
         let whole = config;
         Ok(Box::new(Files(config.each(|config| {
             let mut write = read(config)?;
-            write.place.stdout = stdio(&write.place.path.pattern(), whole)?;
+            write.place.end = match Run::parse(config)? {
+                Some(run) => Some(End::Program(run)),
+                None => stdio(&write.place.path.pattern(), whole)?.map(End::Stdout),
+            };
             write.place.stores = stores.clone();
             Ok(write)
         })?)))
@@ -424,7 +460,7 @@ impl Place {
         let place = Self {
             path,
             stores,
-            stdout: None,
+            end: None,
             one_file,
             compression,
             partition_by,
@@ -432,10 +468,13 @@ impl Place {
             max_bytes,
         };
         if stdout && place.divided() {
-            return Err(Error::config(
-                "partition_by, max_file_rows and max_file_size make many files, but path is \
-                 standard output; set it to a folder",
-            ));
+            let (what, to) = match raw.run {
+                Some(_) => ("a program gets one", "write to a folder with `path`"),
+                None => ("path is standard output", "set it to a folder"),
+            };
+            return Err(Error::config(format!(
+                "partition_by, max_file_rows and max_file_size make many files, but {what}; {to}"
+            )));
         }
         if one_file && place.divided() {
             return Err(Error::config(
@@ -464,6 +503,10 @@ impl Place {
     /// The settings to read saved bad rows with, from what a source knows of the sink's. If they
     /// are for one stream, just that is there.
     pub fn saved(config: &Config, endings: &[&str]) -> Result<Config> {
+        let runs = config.each(|config| Ok(Run::parse(config)?.is_some()))?;
+        if runs.iter().any(|(_, runs)| *runs) {
+            return Err(Error::config("a program keeps no bad rows, so there are none to read"));
+        }
         let each = config.each_own(|own, config| {
             Self::saved_in(own.map(|o| o.stream), config.clone(), endings)
         })?;

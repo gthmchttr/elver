@@ -227,10 +227,14 @@ fn settings(style: Style, title: &str, settings: &[Setting]) -> String {
     ];
     let (required, optional): (Vec<_>, Vec<_>) = settings.iter().partition(|s| s.required);
     let rows = required.into_iter().chain(optional).map(|s| {
-        let needed = if s.required { "required" } else { "optional" };
+        let other = settings.iter().find(|other| other.replaces.as_ref() == Some(&s.name));
+        let needed = match other {
+            Some(other) if s.required => format!("this or {}", clean(&other.name)),
+            _ => if s.required { "required" } else { "optional" }.into(),
+        };
         let secret = if s.secret { "; secret, so keep it in an environment variable" } else { "" };
         let per = if s.shared { "connection" } else { "stream" };
-        vec![Some(clean(&s.name)), Some(needed.into()), Some(per.into()), Some(meaning(s) + secret)]
+        vec![Some(clean(&s.name)), Some(needed), Some(per.into()), Some(meaning(s) + secret)]
     });
     format!("\n{title}\n{}", table(style, &columns, &rows.collect::<Vec<_>>()).0)
 }

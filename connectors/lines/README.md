@@ -111,7 +111,8 @@ and `country` is a column. `partitions: false` turns this off.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a file, a folder or a pattern, or `-` for standard input |
+| `path` | this or `run` | a file, a folder or a pattern, or `-` for standard input |
+| `run` | | a program whose output is read, like `[./export.sh]`, with `env` and `timeout`: see [programs](../../docs/pipeline-file.md#programs) |
 | `format` | from the name | `fixed` or `logfmt` |
 | `columns` | required for `fixed` | the names and widths in characters |
 | `header` | `false` | for `fixed`: leave out the first line |
@@ -156,7 +157,8 @@ to: { lines: { path: out, format: fixed, columns: [id: 8, _: 1, name: 20], heade
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. Or `-` for standard output |
+| `path` | this or `run` | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. Or `-` for standard output |
+| `run` | | a program that gets the rows, like `[./load.sh]`, with `env` and `timeout`: see [programs](../../docs/pipeline-file.md#programs) |
 | `format` | from the name | `fixed` or `logfmt` |
 | `columns` | from the types | for `fixed`: the names and widths, and gaps |
 | `header` | `false` | for `fixed`: write the column names first |

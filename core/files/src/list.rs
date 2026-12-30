@@ -2,6 +2,7 @@
 
 use crate::handle::Handle;
 use crate::layout::unfold;
+use crate::run::OUTPUT;
 use crate::settings::{uncompressed, Find};
 use crate::store::{Listing, Origin};
 use crate::value::{date, integer};
@@ -367,8 +368,14 @@ fn found(
 /// Finds all streams, looking in folders for files with one of `endings` such as `.csv`. There may be none, and a stream may be without files if its folder is empty.
 pub fn list(config: &Find, endings: &[&str], cancel: &Cancel) -> Result<Streams> {
     if let Some(file) = &config.stdin {
+        if let Some(run) = &config.run {
+            run.output(file, cancel)?;
+        }
         let m = file.metadata()?;
-        let name = "standard input";
+        let (name, stream) = match config.run {
+            Some(_) => (OUTPUT, "output"),
+            None => ("standard input", "stdin"),
+        };
         let entry = Entry {
             path: name.into(),
             name: name.into(),
@@ -380,7 +387,7 @@ pub fn list(config: &Find, endings: &[&str], cancel: &Cancel) -> Result<Streams>
             },
             folders: vec![],
         };
-        let stream = config.stream.as_deref().unwrap_or("stdin");
+        let stream = config.stream.as_deref().unwrap_or(stream);
         return Ok([(stream.to_string(), vec![entry])].into());
     }
     let place = match &config.address {

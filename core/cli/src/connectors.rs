@@ -221,6 +221,10 @@ impl Scrub {
                     // As it looks in messages that quote it.
                     out.push((format!("{s:?}").trim_matches('"').into(), format!("<{name}>")));
                 }
+                // So are programs, but what they are told may be a login.
+                serde_json::Value::Array(a) if name == RUN => {
+                    a.iter().skip(1).for_each(|v| collect("argument", v, out));
+                }
                 serde_json::Value::Array(a) => a.iter().for_each(|v| collect(name, v, out)),
                 serde_json::Value::Object(o) => o.iter().for_each(|(k, v)| collect(k, v, out)),
                 _ => {}
@@ -228,8 +232,8 @@ impl Scrub {
         }
         let mut values = vec![];
         settings.into_iter().for_each(|v| collect("setting", v, &mut values));
-        // Shorter ones would turn up inside ordinary words.
-        values.retain(|(v, _)| v.chars().count() >= 3);
+        // Shorter ones would turn up inside ordinary words, and switches say nothing.
+        values.retain(|(v, _)| v.chars().count() >= 3 && v != "true" && v != "false");
         values.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
         Self(values)
     }
@@ -329,6 +333,12 @@ mod tests {
     fn formats_and_streams_are_named() {
         let s = scrub(serde_json::json!({"format": "logfmt", "stream": "orders", "x": "secret"}));
         assert_eq!(s.apply("orders/1.logfmt: secret"), "orders/1.logfmt: <x>");
+    }
+
+    #[test]
+    fn a_program_is_named_and_what_it_is_told_is_hidden() {
+        let s = scrub(serde_json::json!({"run": ["curl", "-H", "Bearer x1"], "env": {"A": "abc"}}));
+        assert_eq!(s.apply("curl -H Bearer x1: abc"), "curl -H <argument>: <A>");
     }
 
     #[test]

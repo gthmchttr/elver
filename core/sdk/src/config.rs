@@ -108,6 +108,9 @@ impl Config {
     /// standard output for a sink. Those of the connector itself are for the protocol. `None`
     /// unless the connector's capabilities say that it uses this and a stream does. An Elver from
     /// before this existed never hands it over.
+    ///
+    /// For a source with a setting `run` it is the file for the output of that program, see
+    /// [`Request::Stdio`](crate::protocol::Request).
     pub fn stdio(&self) -> Option<&Arc<File>> {
         self.stdio.as_ref()
     }
@@ -244,6 +247,15 @@ fn merge(accepted: &[Setting], all: &Value, own: Value) -> Result<Value> {
         let why = format!("setting {:?} is for the whole connection, not for one stream", s.name);
         return Err(Error::config(why));
     }
+    // Only one of two that take each other's place can be set, and the stream's own wins.
+    let sets = |name: &str| own.get(name).is_some_and(|v| !v.is_null());
+    for (one, other) in accepted.iter().filter_map(|s| Some((&s.name, s.replaces.as_ref()?))) {
+        if sets(one) {
+            merged.remove(other);
+        } else if sets(other) {
+            merged.remove(one);
+        }
+    }
     merged.extend(own);
     Ok(merged.into())
 }
@@ -315,6 +327,25 @@ mod tests {
         ] {
             assert_eq!(read.of(&id(stream)).unwrap(), &(json!(path), json!(rows)), "{stream}");
         }
+    }
+
+    #[test]
+    fn what_takes_the_place_of_a_setting_does_so_for_a_stream_too() {
+        let accepted = [
+            Setting::required("path", Text, ""),
+            Setting::optional("run", Text, "").replaces("path"),
+        ];
+        let read = |all, own| {
+            let own = vec![StreamSettings { stream: id("a"), settings: own }];
+            let read = Config::new(&accepted, all, own)?.each(|c| Ok(c.clone()))?;
+            read.of(&id("a")).cloned()
+        };
+        let (path, run) = (json!({"path": "p"}), json!({"run": "r"}));
+        assert_eq!(read(path.clone(), run.clone()).unwrap(), run);
+        assert_eq!(read(run.clone(), path.clone()).unwrap(), path);
+        assert_eq!(read(run.clone(), json!({"path": null})).unwrap(), run);
+        let e = read(path, json!({"path": "p", "run": "r"})).unwrap_err().message;
+        assert!(e.contains("set only one"), "{e}");
     }
 
     #[test]

@@ -1,27 +1,28 @@
-//! Standard output in place of a file: it gets everything at the commit, or nothing before that.
+//! Standard output or a program in place of a file: it gets everything at the commit, and nothing
+//! before that.
 //! Whoever is at the other end keeps no receipt, so there is nothing to look up afterwards.
 
 use crate::out::Out;
-use crate::settings::Place;
+use crate::settings::{End, Place};
 use crate::sink::{Chunk, Format, Load, Stage};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::*;
 use elver_sdk::{Cancel, StageWriter, Target};
 use rustix::event::{poll, PollFd, PollFlags};
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Seek, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, PoisonError};
 
-const NAME: &str = "standard output";
 const BUFFER: usize = 1 << 18;
 
-pub(crate) struct Stdout<F: Format> {
-    pub out: Arc<File>,
+pub(crate) struct Once<F: Format> {
+    pub end: End,
     pub place: Place,
     pub format: F,
     pub run_id: String,
     pub load: Mutex<Option<Staging<F>>>,
+    pub cancel: Cancel,
 }
 
 /// A file without a name, which no crash can leave behind.
@@ -30,20 +31,27 @@ pub(crate) struct Staging<F: Format> {
     stage: Arc<Stage<F::Body>>,
 }
 
-impl<F: Format> Stdout<F> {
+impl<F: Format> Once<F> {
+    fn name(&self) -> String {
+        match &self.end {
+            End::Stdout(_) => "standard output".into(),
+            End::Program(run) => run.name(),
+        }
+    }
+
     fn staging<T>(&self, with: impl FnOnce(&Staging<F>) -> Result<T>) -> Result<T> {
         let load = self.load.lock().unwrap_or_else(PoisonError::into_inner);
         with(load.as_ref().ok_or_else(|| Error::fatal("no load was prepared"))?)
     }
 }
 
-impl<F: Format> Target for Stdout<F> {
+impl<F: Format> Target for Once<F> {
     fn status(&self) -> Result<Vec<TargetStatus>> {
         Ok(vec![TargetStatus { at_most_once: true, ..TargetStatus::default() }])
     }
 
     fn lookup(&self, _: &str, _: u32) -> Result<Vec<Option<CommitReceipt>>> {
-        Err(Error::fatal("standard output has no receipts"))
+        Err(Error::fatal(format!("{} has no receipts", self.name())))
     }
 
     fn prepare(&self, streams: &[StreamLoad], schemas: &[SchemaRef]) -> Result<()> {
@@ -51,16 +59,16 @@ impl<F: Format> Target for Stdout<F> {
             return Err(Error::fatal("one target, one load"));
         };
         if load.mode != WriteMode::Replace || load.chunks {
-            return Err(Error::config("standard output only takes a whole load at once"));
+            return Err(Error::config(format!("{} only takes a whole load at once", self.name())));
         }
-        let load = Load::new(&self.place, &NAME, None, &[], load, lane)?;
+        let load = Load::new(&self.place, &self.name(), None, &[], load, lane)?;
         let file = tempfile::tempfile().map_err(|e| {
             let dir = std::env::temp_dir();
             Error::from(e).context(format!("preparing the output in {}", dir.display()))
         })?;
         let out = Out::Disk(file.try_clone()?);
         let part = load.part(&self.place, true, false);
-        let stage = Stage::new(NAME.into(), out, &self.format, part)?;
+        let stage = Stage::new(self.name(), out, &self.format, part)?;
         *self.load.lock().unwrap() = Some(Staging { file, stage });
         Ok(())
     }
@@ -77,7 +85,14 @@ impl<F: Format> Target for Stdout<F> {
             if s.file.metadata()?.len() != size {
                 return Err(Error::fatal("refusing to commit: not everything was staged"));
             }
-            copy(&s.file, size, &self.out)
+            match &self.end {
+                End::Stdout(out) => copy(&s.file, size, out),
+                End::Program(run) => {
+                    let mut input = s.file.try_clone()?;
+                    input.rewind()?;
+                    run.feed(input, &self.cancel)
+                }
+            }
         })?;
         Ok(receipts)
     }

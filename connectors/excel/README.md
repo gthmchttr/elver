@@ -55,7 +55,8 @@ above, and `country` is a column. Its type is worked out like any other, and
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a file, a folder or a pattern, or `-` for [standard input](#standard-input-and-output) |
+| `path` | this or `run` | a file, a folder or a pattern, or `-` for [standard input](#standard-input-and-output) |
+| `run` | | a program whose output is read, like `[./export.sh]`, with `env` and `timeout`: see [programs](../../docs/pipeline-file.md#programs) |
 | `stream` | | load everything as one stream with this name |
 | `partitions` | `true` | folders like `country=IN` are a column `country`, see above |
 | `sheet` | first visible sheet | which sheet of each workbook is the table |
@@ -227,7 +228,8 @@ load may contain — `.xls` stops at 65,536 rows and 256 columns. A path ending 
 
 | Setting | Default | |
 | --- | --- | --- |
-| `path` | required | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. Or `-` for [standard output](#standard-input-and-output) |
+| `path` | this or `run` | a folder or a file; may hold `{stream}`, `{schema}`, `{table}`. Or `-` for [standard output](#standard-input-and-output) |
+| `run` | | a program that gets the rows, like `[./load.sh]`, with `env` and `timeout`: see [programs](../../docs/pipeline-file.md#programs) |
 | `format` | from the path, else `xlsx` | `xlsx` or `ods` |
 | `sheet` | `Sheet1` | name of the sheet to write |
 | `header` | `true` | write the column names first |

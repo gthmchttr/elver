@@ -10,14 +10,14 @@ mod source;
 use elver_files::settings::{Find, Place, Writing};
 use elver_files::typed::{Files, Nanoseconds};
 use elver_sdk::protocol::Capabilities;
-use elver_sdk::{serve, Config, Connector, Error, Result, Sink, Source};
+use elver_sdk::{Config, Connector, Error, Result, Sink, Source};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     // What the library takes at most to decompress a block. Its buffer grows in steps, so the
     // memory it needs for that can be twice as much.
     apache_avro::util::max_allocation_bytes(ocf::MAX_BLOCK as usize);
-    serve(Avro)
+    elver_files::serve(Avro)
 }
 
 struct Avro;
