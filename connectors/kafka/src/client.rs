@@ -347,10 +347,21 @@ impl Reader {
     /// The first offset of a partition and the one after its last: of the committed rows, or of
     /// all, as this reader reads.
     pub fn ends(&self, topic: &str, partition: i32, cancel: &Cancel) -> Result<(i64, i64)> {
-        let (consumer, topic) = (self.consumer.clone(), topic.to_owned());
-        self.call(cancel, move || {
-            consumer.fetch_watermarks(&topic, partition, ANSWER).map_err(failed)
-        })
+        let until = Instant::now() + ANSWER;
+        loop {
+            let (consumer, topic) = (self.consumer.clone(), topic.to_owned());
+            let found = self.call(cancel, move || {
+                match consumer.fetch_watermarks(&topic, partition, ANSWER) {
+                    // As with a topic that was just created, or a server that just went away.
+                    Err(e) if e.rdkafka_error_code().is_some_and(no_leader) => Ok(Err(failed(e))),
+                    found => found.map(Ok).map_err(failed),
+                }
+            })?;
+            match found {
+                Err(_) if Instant::now() < until => std::thread::sleep(TICK),
+                found => return found,
+            }
+        }
     }
 
     pub fn topic_ids(&self, topics: &[String], cancel: &Cancel) -> Result<Vec<Option<String>>> {
@@ -363,6 +374,10 @@ impl Reader {
             ids.map_err(meaning)
         })
     }
+}
+
+fn no_leader(code: Code) -> bool {
+    matches!(code, Code::NotLeaderForPartition | Code::LeaderNotAvailable)
 }
 
 pub fn failed(e: KafkaError) -> Error {

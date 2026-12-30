@@ -295,6 +295,22 @@ fn columns_are_worked_out_and_kept() {
 }
 
 #[test]
+fn a_topic_that_took_the_place_of_another_is_looked_at_again() {
+    let Some(topics) = topics() else { return };
+    let source =
+        driver::start(PROGRAM, Role::Source, &topics.with(json!({"value": "json"})), &[]).unwrap();
+    for column in ["a", "b"] {
+        topics.create("t", 1, &[]);
+        topics.put("t", 0, &[&format!("{{\"{column}\": 1}}")]);
+        for _ in 0..2 {
+            let found = driver::discover(&source).unwrap();
+            assert_eq!(found[0].schema.fields[0].name, column);
+        }
+        topics.delete("t");
+    }
+}
+
+#[test]
 fn keys_that_are_a_value_need_a_name() {
     let Some(topics) = topics() else { return };
     topics.create("t", 1, &[]);

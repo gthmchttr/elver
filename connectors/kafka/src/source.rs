@@ -3,7 +3,7 @@
 
 use crate::client::{Cluster, Reader};
 use crate::pump::Range;
-use crate::table::{gone_meanwhile, Before, Decoder, Options, Table};
+use crate::table::{gone_meanwhile, Before, Decoder, Now, Options, Table};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::*;
 use elver_sdk::{ByStream, Cancel, LaneWriter, Result, Snapshot, Source};
@@ -80,7 +80,10 @@ impl Source for Topics {
             topics.retain(|t| only.iter().any(|name| t.name[prefix.len()..] == **name));
         }
         topics.sort_by(|a, b| a.name.cmp(&b.name));
-        let info = |topic: &crate::client::Topic| {
+        let names: Vec<_> = topics.iter().map(|t| t.name.clone()).collect();
+        // Without them, only more is read.
+        let ids = reader.topic_ids(&names, cancel).unwrap_or_else(|_| vec![None; names.len()]);
+        let info = |(topic, of_now): (&crate::client::Topic, &Option<String>)| {
             let id = StreamId { namespace: None, name: topic.name[prefix.len()..].into() };
             let options = self.options.of(&id)?;
             let ranges = Self::ranges(&reader, &topic.name, topic.partitions, cancel)?;
@@ -95,7 +98,8 @@ impl Source for Topics {
                 resume: Resume::default(),
                 loses: None,
             };
-            match options.table(&reader, &info.id.name, &topic.name, &ranges, None, cancel) {
+            let now = Now { name: &topic.name, id: of_now.as_deref(), ranges: &ranges };
+            match options.table(&reader, &info.id.name, &now, None, cancel) {
                 Ok(table) => {
                     let note =
                         "a topic keeps rows for a limited time, so load more often than that";
@@ -113,7 +117,7 @@ impl Source for Topics {
             }
             Ok(info)
         };
-        topics.iter().map(info).collect()
+        topics.iter().zip(&ids).map(info).collect()
     }
 
     fn open(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Box<dyn Snapshot>> {
@@ -152,8 +156,8 @@ impl Source for Topics {
                 go_on(name, id, before, options.changes, &mut ranges)?;
             }
             let columns = before.and_then(|b| b.columns.as_ref());
-            let table =
-                options.table(&reader, &stream.stream.name, name, &whole, columns, cancel)?;
+            let now = Now { name, id: id.as_deref(), ranges: &whole };
+            let table = options.table(&reader, &stream.stream.name, &now, columns, cancel)?;
             // In nanoseconds, so that no topic has more rows.
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             let now = i64::try_from(now.as_nanos()).unwrap_or(0);

@@ -152,24 +152,34 @@ struct Found {
 }
 
 /// What was found in each topic when it had these rows, as a run that follows asks again and again.
-type Looked = Mutex<BTreeMap<String, (Vec<Range>, Arc<Found>)>>;
+type Looked = Mutex<BTreeMap<String, (String, Vec<Range>, Arc<Found>)>>;
+
+/// A topic as it is now.
+pub struct Now<'a> {
+    pub name: &'a str,
+    /// Another one if it was deleted and created again. Some servers do not say.
+    pub id: Option<&'a str>,
+    pub ranges: &'a [Range],
+}
 
 impl Options {
     fn looked(
         &self,
         topics: &Topics,
-        topic: &str,
-        ranges: &[Range],
+        topic: &Now,
         rows: u64,
         cancel: &Cancel,
     ) -> Result<Arc<Found>> {
+        let find = || self.found(topics, topic.name, topic.ranges, rows, cancel).map(Arc::new);
+        let Some(id) = topic.id else { return find() };
         static LOOKED: Looked = Mutex::new(BTreeMap::new());
         let known = || LOOKED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, found)) = known().get(topic).filter(|(then, _)| then == ranges) {
+        let same = |(i, ranges, _): &&(String, Vec<Range>, _)| i == id && ranges == topic.ranges;
+        if let Some((.., found)) = known().get(topic.name).filter(same) {
             return Ok(found.clone());
         }
-        let found = Arc::new(self.found(topics, topic, ranges, rows, cancel)?);
-        known().insert(topic.into(), (ranges.into(), found.clone()));
+        let found = find()?;
+        known().insert(topic.name.into(), (id.into(), topic.ranges.into(), found.clone()));
         Ok(found)
     }
 
@@ -233,11 +243,11 @@ impl Options {
         &self,
         topics: &Topics,
         stream: &str,
-        topic: &str,
-        ranges: &[Range],
+        now: &Now,
         before: Option<&Before>,
         cancel: &Cancel,
     ) -> Result<Table> {
+        let topic = now.name;
         let types: Vec<_> = self.types.of(stream).cloned().collect();
         let own_key: Vec<String> = self.key.of(stream).map(|(name, ())| name.clone()).collect();
         if self.format == Format::Raw {
@@ -259,7 +269,7 @@ impl Options {
         if json || (self.changes && !keys_known) {
             // Keys all look the same, unlike values.
             let rows = if json { self.sample } else { 100 };
-            found = self.looked(topics, topic, ranges, rows, cancel)?;
+            found = self.looked(topics, now, rows, cancel)?;
         }
         let nothing = found.good == 0 && fields.is_empty() && types.is_empty();
         if let Some(before) = before.filter(|_| found.rows == 0 && !keys_known) {
