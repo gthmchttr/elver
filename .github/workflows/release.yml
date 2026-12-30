@@ -74,7 +74,7 @@ jobs:
             echo "To release: $names"
             echo "names=$names" >>"$GITHUB_OUTPUT"
           else
-            echo 'names=["elver","csv","duckdb"]' >>"$GITHUB_OUTPUT"
+            echo 'names=["elver","csv","json","parquet","postgres","mysql","sqlite","duckdb"]' >>"$GITHUB_OUTPUT"
           fi
         env:
           NAME: ${{ inputs.name }}
@@ -86,7 +86,7 @@ jobs:
             {"runner": "macos-15-intel", "target": "x86_64-apple-darwin"},
             {"runner": "macos-15", "target": "aarch64-apple-darwin"}
           ]'
-          [ -n "$NAME" ] || machines="$(jq '.[:2]' <<<"$machines")"
+          true
           echo "machines=$(jq -c . <<<"$machines")" >>"$GITHUB_OUTPUT"
         env:
           NAME: ${{ inputs.name }}
@@ -206,7 +206,7 @@ jobs:
     env:
       NAMES: ${{ needs.gate.outputs.names }}
       NAME: ${{ matrix.name }}
-      SYSTEMS: ${{ inputs.name && 'all' || 'linux' }}
+      SYSTEMS: all
       ELVER_LIST: list.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
