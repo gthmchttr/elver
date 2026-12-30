@@ -48,6 +48,27 @@ class VersionTests(Temporary):
         with self.assertRaisesRegex(release.Refused, "no connector oracle"):
             release.tag("oracle", self.root)
 
+    def test_macs_share_the_programs(self):
+        names = [f"c{i}" for i in range(21)]
+        for these in (names[:1], names[:8], names, names * 3):
+            jobs = release.macs(these)
+            for target in ("x86_64-apple-darwin", "aarch64-apple-darwin"):
+                parts = [job["names"] for job in jobs if job["target"] == target]
+                self.assertEqual(sorted(sum(parts, [])), sorted(these))
+                self.assertTrue(all(0 < len(part) <= (8 if "x86" in target else 30) for part in parts))
+        self.assertEqual(len(release.macs(names)), 4)
+
+    def test_one_failure_does_not_stop_the_others(self):
+        each = [os.path.join(REPO, "tools/each.sh"), '["a","bad","c"]', "sh", "-c"]
+        done = subprocess.run([*each, 'echo "did $1"; [ "$1" != bad ]', "sh"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("did c", done.stdout)
+        self.assertEqual(done.stdout.count("::error::"), 1)
+        self.assertEqual(done.stderr.strip(), "Failed: bad")
+        self.assertEqual(subprocess.run([*each, "true", "sh"], capture_output=True).returncode, 0)
+        each[1] = "[]"
+        self.assertEqual(subprocess.run([*each, "true", "sh"], capture_output=True).returncode, 1)
+
     def test_a_tag_says_what_it_is_of(self):
         self.assertEqual(release.parse("v0.2.0"), ("elver", "0.2.0"))
         self.assertEqual(release.parse("s3-csv-v1.20.3"), ("s3-csv", "1.20.3"))

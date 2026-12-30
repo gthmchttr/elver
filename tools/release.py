@@ -9,6 +9,8 @@ NAME is `elver`, or a connector in connectors/index.toml. Each has a version and
     release.py tag NAME                  its tag: v0.2.0 for elver, postgres-v0.1.1 for a connector
     release.py choose NAME URL           JSON list of what to release: NAME, or for `all` whatever has no
                                          tag for its version in the repository at URL yet
+    release.py macs NAMES                JSON list of the Macs that build NAMES, a JSON list: few of them,
+                                         each with several programs, as every job waits for one
     release.py parse TAG                 "<name> <version>" of a tag
     release.py check-ci REPO SHA         CI and Connectors must have passed for this commit on main
     release.py notes NAME                what changed since its last release, for a draft
@@ -97,6 +99,17 @@ def choose(name, url, root=ROOT):
     if new := [n for n in names if tag(n, root) not in released]:
         return new
     raise Refused("every version is released already. Raise one first.")
+
+
+def macs(names):
+    """GitHub ends a job after six hours. Its Macs with Intel processors take 11 minutes for a program."""
+    jobs = []
+    for runner, target, most in (("macos-15-intel", "x86_64-apple-darwin", 8),
+                                 ("macos-15", "aarch64-apple-darwin", 30)):
+        count = -(-len(names) // most)
+        jobs += [{"runner": runner, "target": target, "part": i + 1, "names": names[i::count]}
+                 for i in range(count)]
+    return jobs
 
 
 def parse(text):
@@ -280,6 +293,7 @@ def main(argv):
         "beta": (1, lambda name: print(str(beta(name)).lower())),
         "tag": (1, lambda name: print(tag(name))),
         "choose": (2, lambda name, url: print(json.dumps(choose(name, url)))),
+        "macs": (1, lambda names: print(json.dumps(macs(json.loads(names))))),
         "parse": (1, lambda text: print(*parse(text))),
         "check-ci": (2, check_ci),
         "notes": (1, lambda name: print(notes(name), end="")),
