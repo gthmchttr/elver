@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "elver-connector-parquet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "elver-cloud",
  "elver-files",
