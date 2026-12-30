@@ -15,6 +15,8 @@ use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 const BUFFER: usize = 1 << 18;
+/// A pipe takes as much as this completely or not at all, on every system.
+const WHOLE: usize = 512;
 
 pub(crate) struct Once<F: Format> {
     pub end: End,
@@ -113,7 +115,10 @@ fn copy(from: &File, size: u64, out: &File) -> Result<()> {
         from.read_exact_at(&mut buffer[..want], done).map_err(|e| failed(done, e))?;
         let mut left = &buffer[..want];
         while !left.is_empty() {
-            match (&*out).write(left) {
+            // macOS reports a reader who leaves in the middle of a write as an error, and does not say
+            // how much it had taken. So the first write is one that nobody can take a part of.
+            let now = if done == 0 { left.len().min(WHOLE) } else { left.len() };
+            match (&*out).write(&left[..now]) {
                 Ok(0) => return Err(failed(done, ErrorKind::WriteZero.into())),
                 Ok(n) => {
                     left = &left[n..];
@@ -146,7 +151,10 @@ fn partly(e: std::io::Error, done: u64, size: u64) -> Error {
         ErrorKind::BrokenPipe => "whoever reads standard output stopped early".into(),
         _ => format!("cannot write to standard output: {e}"),
     };
-    Error::new(ErrorClass::CommitUnknown, format!("{why}; {done} of {size} bytes were written"))
+    Error::new(
+        ErrorClass::CommitUnknown,
+        format!("{why}; at least {done} of {size} bytes were written"),
+    )
 }
 
 #[cfg(test)]

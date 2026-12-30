@@ -74,6 +74,8 @@ jobs:
         run: |
           echo "Conformance seed: $ELVER_CONFORMANCE_SEED"
           cd "connectors/$CONNECTOR"
+          # A connector for one web API is a description, and `rest` tests what reads those.
+          [ -e tests/conformance.rs ] || { echo "It has no suite of its own."; exit 0; }
           cargo test --release --locked --test conformance -- --nocapture
 
   # The file connectors on every server that speaks like a cloud.

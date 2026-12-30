@@ -77,8 +77,10 @@ fn a_commit_whose_answer_is_lost_happens_once() {
                     let own = storage.as_object_mut().unwrap().values_mut().next().unwrap();
                     let own = if own.is_object() { own } else { &mut storage };
                     let server = own["endpoint"].as_str()?.trim_start_matches("http://");
-                    let server = server.trim_end_matches('/').to_string();
-                    own["endpoint"] = format!("http://{}", forgetful(server, lose)).into();
+                    // Azurite has the name of the account in the path.
+                    let (server, path) = server.split_once('/').unwrap_or((server, ""));
+                    let near = forgetful(server.into(), lose);
+                    own["endpoint"] = format!("http://{near}/{path}").trim_end_matches('/').into();
                     Some(json!({"path": format!("{}/{folder}", bucket.url()), "storage": storage}))
                 };
                 let columns = [("id", ColumnType::Int64), ("run", ColumnType::Int64)];
