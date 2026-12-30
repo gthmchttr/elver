@@ -603,6 +603,34 @@
     }
    }
   ],
+  "rest": [
+   {
+    "version": "0.0.1",
+    "tag": "rest-v0.0.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-rest-0.0.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "72137bef50c4642fd9ed5d623f3c855387e7a5d66f5225ae79e6f35712268155"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-rest-0.0.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "75eec2e49b7afec895277d81ec164a290841b6fff3a02f0b1dbf456cfe551f3b"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-rest-0.0.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "e2f218f394e0cb07e1ef642e1cebe18af1d832da0fb4bf1973cb0339cb8bd7e3"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-rest-0.0.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "134e816a660ad487dc6ceb2efe49c074a8f4f799a922745e79f1428f95a25320"
+     }
+    }
+   }
+  ],
   "sqlite": [
    {
     "version": "0.1.1",
