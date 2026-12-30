@@ -331,6 +331,34 @@
     }
    }
   ],
+  "iceberg": [
+   {
+    "version": "0.1.0",
+    "tag": "iceberg-v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-iceberg-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "0f44f3d6f3a107f6e5ef97ed404fddfb6bcda55f774eef67c1c8f1d5b182b9d7"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-iceberg-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "8fafbcd7f4c09c9c9f7913abd284c2901eff2bd816254506655471a13acabc6a"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-iceberg-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "4386405e00f527f366e967fe3db6619be608c4d8a0e163dd0e9ff5344782219b"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-iceberg-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "478a316daad4f964c1d1ba5bc9cd533ca3a6dfa303c697f92c3404ee2a1aa66c"
+     }
+    }
+   }
+  ],
   "json": [
    {
     "version": "0.1.1",
@@ -491,6 +519,34 @@
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-nager-0.0.1-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "9ce18c4f952c2a893c1033f313bbc69bb33b8db09cc21c5085e8a1dbf566e14b"
+     }
+    }
+   }
+  ],
+  "open-meteo": [
+   {
+    "version": "0.0.1",
+    "tag": "open-meteo-v0.0.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-open-meteo-0.0.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "4c1e08990d5f28c051def9627a50631f472b5e5c23533a4d6cacbfca92e06e80"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-open-meteo-0.0.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "210bdfa11a228486bdfe3db728d00cef582be60773b0487a829162fd216329c4"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-open-meteo-0.0.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "1636cc12d9d6c729de86bc8b240740c80d81eef25c5b2b3ed70b08d2f21c96c7"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-open-meteo-0.0.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "0d369fdbc94d5e98bed06c523c41c7b6d3e07337b52846840ef38d344b5d80d1"
      }
     }
    }
