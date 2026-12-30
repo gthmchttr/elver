@@ -5,6 +5,7 @@ NAME is `elver`, or a connector in connectors/index.toml. Each has a version and
 
     release.py project NAME              "<program> <project directory>"
     release.py version NAME              the version of the code
+    release.py beta NAME                 `true` if its releases are pre-releases, or `false`
     release.py tag NAME                  its tag: v0.2.0 for elver, postgres-v0.1.1 for a connector
     release.py choose NAME URL           JSON list of what to release: NAME, or for `all` whatever has no
                                          tag for its version in the repository at URL yet
@@ -53,15 +54,22 @@ def program(name):
     return name if name == ELVER else f"elver-connector-{name}"
 
 
-def project(name, root=ROOT):
-    """The directory of its project."""
-    if name == ELVER:
-        return "core/cli"
+def entry(name, root=ROOT):
+    """What connectors/index.toml says about a connector."""
     index = load(os.path.join(root, "connectors", "index.toml"))
     for connector in index.get("connector", []):
         if connector["name"] == name:
-            return connector["path"]
+            return connector
     raise Refused(f"there is no connector {name}")
+
+
+def project(name, root=ROOT):
+    """The directory of its project."""
+    return "core/cli" if name == ELVER else entry(name, root)["path"]
+
+
+def beta(name, root=ROOT):
+    return name != ELVER and entry(name, root).get("beta", False)
 
 
 def version(name, root=ROOT):
@@ -187,6 +195,8 @@ def notes(name, root=ROOT):
         install = f"elver install {name}"
         paths = [path, *SHARED]
     text = f"```sh\n{install}\n```\n"
+    if beta(name, root):
+        text = "**Beta:** its README says what may change or is not tested yet.\n\n" + text
     if not tags:
         return text + "\nThe first release.\n"
     log = git(root, "log", "--no-merges", "--format=- %s", f"{tags[0]}..HEAD", "--", *paths)
@@ -255,9 +265,9 @@ def finish(name, folder, systems="all", root=ROOT):
         files[target] = {"name": archive, "sha256": digest}
         sums += f"{digest}  {archive}\n"
     # What tools/connector_list.py puts in the list that `elver install` reads.
-    entry = {"version": version(name, root), "tag": tag(name, root), "protocol": protocol(root),
-             "files": files}
-    texts = [sums, json.dumps({"name": name, "release": entry}, indent=1) + "\n"]
+    made_of = {"version": version(name, root), "tag": tag(name, root), "protocol": protocol(root),
+               "files": files}
+    texts = [sums, json.dumps({"name": name, "release": made_of}, indent=1) + "\n"]
     for file, text in zip(made, texts):
         with open(os.path.join(folder, file), "w", encoding="ascii") as f:
             f.write(text)
@@ -267,6 +277,7 @@ def main(argv):
     commands = {
         "project": (1, lambda name: print(program(name), project(name))),
         "version": (1, lambda name: print(version(name))),
+        "beta": (1, lambda name: print(str(beta(name)).lower())),
         "tag": (1, lambda name: print(tag(name))),
         "choose": (2, lambda name, url: print(json.dumps(choose(name, url)))),
         "parse": (1, lambda text: print(*parse(text))),

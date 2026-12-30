@@ -28,13 +28,27 @@ for to in csv json lines sqlite duckdb parquet arrow avro excel; do
     echo "csv to $to: 2 rows"
 done
 
+# What was released before pipes were read has none: both elver and the connector must know "-".
+piped() {
+    c="$1"
+    shift
+    "$@" connectors "$c" | grep 'and - for standard input' >/dev/null
+}
+if ! "$@" run --help | grep 'path: "-"' >/dev/null || ! piped csv "$@"; then
+    echo "no pipes: this elver or CSV connector is older"
+    PIPES=""
+else
+    PIPES="json lines parquet arrow avro excel"
+fi
+
 # Through a pipe and back, in every format for files.
 printf 'from: { csv: { path: orders.csv } }\nto: { csv: { path: "-" } }\nstreams: [orders]\n' >pipe-csv.yaml
-"$@" run pipe-csv.yaml 2>pipe.said >piped.csv || { cat pipe.said >&2; exit 1; }
+[ -z "$PIPES" ] || "$@" run pipe-csv.yaml 2>pipe.said >piped.csv || { cat pipe.said >&2; exit 1; }
 # Not the same bytes as orders.csv: 9.50 becomes 9.5.
-[ "$(wc -l <piped.csv)" -eq 3 ] || { cat pipe.said piped.csv >&2; exit 1; }
-for to in json lines parquet arrow avro excel; do
+[ -z "$PIPES" ] || [ "$(wc -l <piped.csv)" -eq 3 ] || { cat pipe.said piped.csv >&2; exit 1; }
+for to in $PIPES; do
     [ -x "$bin/elver-connector-$to" ] || continue
+    piped "$to" "$@" || continue
     # Lines do not say their format without a file name.
     format=""
     [ "$to" = lines ] && format=", format: logfmt"

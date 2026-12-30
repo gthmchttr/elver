@@ -17,6 +17,6 @@ fn settings() -> Vec<Setting> {
 
 fn main() -> ExitCode {
     let (name, version) = ("rest", env!("CARGO_PKG_VERSION"));
-    let notice = "experimental: descriptions may have to change with a later version";
+    let notice = "beta: descriptions may have to change with a later version";
     serve(Named { name, version, notice, settings, describe: |config| Ok(config.clone()) })
 }

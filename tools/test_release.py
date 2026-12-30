@@ -110,6 +110,18 @@ class NoteTests(Temporary):
         self.git("add", ".")
         self.git("commit", "-m", message)
 
+    def test_they_say_that_a_connector_is_in_beta(self):
+        tree(self.root)
+        self.assertEqual([release.beta(n, self.root) for n in ("elver", "csv")], [False] * 2)
+        path = os.path.join(self.root, "connectors", "index.toml")
+        with open(path, encoding="utf-8") as f:
+            index = f.read()
+        write(self.root, "connectors/index.toml",
+              index.replace('path = "connectors/csv"', 'path = "connectors/csv"\nbeta = true'))
+        self.assertTrue(release.beta("csv", self.root))
+        self.assertTrue(release.notes("csv", self.root).startswith("**Beta:**"))
+        self.assertNotIn("Beta", release.notes("elver", self.root))
+
     def test_they_name_what_can_have_changed_the_program(self):
         tree(self.root)
         self.git("init")

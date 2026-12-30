@@ -3,7 +3,7 @@
 
 [package]
 name = "elver-connector-rest"
-description = "Reads any web API that answers in JSON, from a description in the pipeline file (experimental)"
+description = "Reads any web API that answers in JSON, from a description in the pipeline file (beta)"
 version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"

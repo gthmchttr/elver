@@ -1,7 +1,8 @@
 # elver-connector-iceberg
 
 Reads and writes Apache Iceberg tables of a REST catalog, such as Polaris, Lakekeeper, Nessie or Unity
-Catalog. Their files are on this machine or in object stores.
+Catalog. Their files are on this machine or in object stores. **Beta**: it is tested with the test
+catalog of Apache Iceberg, and not yet with these.
 
 ```yaml
 from: { postgres: { url: "${PG_URL}" } }

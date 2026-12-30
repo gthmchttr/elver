@@ -36,8 +36,16 @@ impl Connector for Iceberg {
     }
     fn capabilities(&self) -> Capabilities {
         let (source_settings, sink_settings) = (config::source_settings(), config::sink_settings());
-        Capabilities { source_settings, sink_settings, storage: true, ..Capabilities::default() }
-            .limit(Feature::CommitTogether, "a commit of an Iceberg catalog is about one table")
+        let notice = "beta: tried with the test catalog of Apache Iceberg, and not yet with others";
+        let notice = Some(notice.into());
+        Capabilities {
+            source_settings,
+            sink_settings,
+            notice,
+            storage: true,
+            ..Capabilities::default()
+        }
+        .limit(Feature::CommitTogether, "a commit of an Iceberg catalog is about one table")
     }
     fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
         Ok(Box::new(source::Source(Reading::each(config)?)))

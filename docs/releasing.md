@@ -19,6 +19,9 @@ check was still running, re-run the failed job when it is done. To redo a releas
 and start again. Pushing a tag does nothing. If Elver and connectors are published together, Elver
 comes first: an image of a connector is tried with a published Elver.
 
+**Beta connectors** have `beta = true` in `connectors/index.toml`. Their releases are pre-releases on
+GitHub, and are installed like all others.
+
 **A fix in `core/protocol`, `core/sdk` or `core/files`** reaches a connector with the next release of
 that connector.
 

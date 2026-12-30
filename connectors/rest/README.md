@@ -1,6 +1,6 @@
 # elver-connector-rest
 
-Reads any web API that answers in JSON, from a description in the pipeline file. **Experimental**: the
+Reads any web API that answers in JSON, from a description in the pipeline file. **Beta**: the
 format of the description may change with a later version. It cannot load data into an API.
 
 ```yaml

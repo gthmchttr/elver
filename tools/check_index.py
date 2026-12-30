@@ -13,6 +13,9 @@ name, and `all`.
 An entry with `stores = true` has tests for object stores (tests/cloud.rs). CI runs them with a server
 from tools/cloud_service.py.
 
+An entry with `beta = true` was not tried with what it is for yet, such as a real service. GitHub shows
+its releases as pre-releases.
+
 An entry may have [[connector.service]] tables, for servers its tests need (tools/service.py starts
 one of them in each job, and there is a job for each version, so all versions must differ):
 
@@ -147,7 +150,7 @@ def problems(root):
         where = f"index.toml entry {i}"
         name = entry.get("name")
         path = entry.get("path")
-        extra = set(entry) - {"name", "path", "service", "stores"}
+        extra = set(entry) - {"name", "path", "service", "stores", "beta"}
         if extra:
             errors.append(f"{where}: unknown keys {sorted(extra)}")
         if not isinstance(name, str) or not NAME.match(name):
@@ -161,8 +164,9 @@ def problems(root):
             errors.append(f"{where}: listed twice")
             continue
         seen[name] = path
-        if entry.get("stores", True) is not True:
-            errors.append(f"{where}: stores must be true or left out")
+        for key in ("stores", "beta"):
+            if entry.get(key, True) is not True:
+                errors.append(f"{where}: {key} must be true or left out")
         if "service" in entry:
             errors += [f"{where}: {p}" for p in all_service_problems(entry["service"])]
         if path != f"connectors/{name}":

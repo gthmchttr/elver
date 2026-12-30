@@ -36,6 +36,7 @@ stores = true
 [[connector]]
 name = "iceberg"
 path = "connectors/iceberg"
+beta = true
 stores = true
 
 [[connector.service]]
@@ -135,6 +136,7 @@ stores = true
 [[connector]]
 name = "rest"
 path = "connectors/rest"
+beta = true
 
 [[connector]]
 name = "frankfurter"
@@ -147,6 +149,7 @@ path = "connectors/nager"
 [[connector]]
 name = "open-meteo"
 path = "connectors/open-meteo"
+beta = true
 
 [[connector]]
 name = "kafka"

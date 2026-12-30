@@ -257,4 +257,5 @@ jobs:
           # install.sh finds elver in the latest release, so a connector never is it.
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
             --title "$NAME $(python3 tools/release.py version "$NAME")" --notes-file notes.md \
-            --latest="$([ "$NAME" = elver ] && echo true || echo false)" dist/*
+            --latest="$([ "$NAME" = elver ] && echo true || echo false)" \
+            --prerelease="$(python3 tools/release.py beta "$NAME")" dist/*
