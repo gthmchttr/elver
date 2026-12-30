@@ -3,6 +3,32 @@
  "programs": {
   "csv": [
    {
+    "version": "0.1.1",
+    "tag": "csv-v0.1.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-csv-0.1.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "e36bff069483cbb475c1159eead45653c5c696dfda37d87e3d6d071b017d3503"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-csv-0.1.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "9c7e6cfef4bd447b433901f5025d484119ef3cdbe9efd43086e33dd743b52b41"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-csv-0.1.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "31dfcbfcf843221f058683c94899548fd695320b64f8d9b1e5a236b2425f941f"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-csv-0.1.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "9c09e71283e10eafbc134e49030feee9bcbea75327a3c32fba7d1d64556d9a1c"
+     }
+    }
+   },
+   {
     "version": "0.1.0",
     "tag": "csv-v0.1.0",
     "protocol": {
@@ -25,6 +51,34 @@
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-csv-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "758c4f2a2843edc4b644be3130f09fa3ebcd2d7c4b26dc7ad988cc8c4b3a68b7"
+     }
+    }
+   }
+  ],
+  "delta": [
+   {
+    "version": "0.1.0",
+    "tag": "delta-v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-delta-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "914aee2cc49aec8a5fc55b43c921b25887c722a85d59e6ddf6920e815f66ce6b"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-delta-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "316e9a284148067fa2f44c97ca06e2f8c0154757b72cecebffa231ce41987faa"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-delta-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "5157cdf7be95f0485cf10e911b7e0ef76f133030142a6730933cb910ac76d799"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-delta-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e2e569acc1e785031b4ba1600a764f827a9827f9ea96e30d6de521cc84703e24"
      }
     }
    }
