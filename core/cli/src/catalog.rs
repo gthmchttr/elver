@@ -132,6 +132,7 @@ fn describe(name: &str, info: &ConnectorInfo) -> Value {
         "max_writers": info.capabilities.max_writers,
         "rustfs_and_minio": if info.capabilities.storage { "yes" } else { "no" },
         "cloud_storage": if info.capabilities.storage { "beta" } else { "no" },
+        "notice": info.capabilities.notice,
         "source_settings": info.capabilities.source_settings,
         "sink_settings": info.capabilities.sink_settings,
     });
@@ -199,6 +200,9 @@ fn detail(style: Style, name: &str, info: &ConnectorInfo) -> String {
             let lanes = if most == 1 { "lane" } else { "lanes" };
             writeln!(out, "It {side} with at most {most} {lanes}.").unwrap();
         }
+    }
+    if let Some(notice) = &caps.notice {
+        writeln!(out, "{}", style.wrap(&clean(notice), 0)).unwrap();
     }
     if caps.storage {
         out += "Its files may be in RustFS or MinIO. In beta: S3, Google Cloud Storage, Azure and the web.\n";

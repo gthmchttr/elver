@@ -182,7 +182,7 @@ fn raw_source(ctx: &Ctx) -> CheckResult {
     };
     let stream = streams.into_iter().find(|s| s.id.name == "quiet").map(|s| s.id);
     let stream = stream.ok_or_else(|| Error::fatal("discover does not list the table"))?;
-    let streams = vec![StreamOpen { stream, cursor: None }];
+    let streams = vec![StreamOpen { stream, cursor: None, repeats: false }];
     source.call(Request::OpenRead(OpenSpec { streams, mode: super::source::full_read(ctx) }))?;
     source.call(Request::PlanRead { stream: 0, spec: read_spec(2) })?;
     source.abandon()?;

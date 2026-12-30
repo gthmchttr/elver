@@ -1,11 +1,13 @@
 //! What went wrong, in our own words. The text of the library is never shown: it may quote
 //! addresses with signatures in them.
 
+use chrono::{DateTime, Utc};
 use elver_sdk::protocol::storage::{Address, Cloud};
 use elver_sdk::{Error, ErrorClass};
 use object_store::client::{HttpError, HttpErrorKind};
 use object_store::RetryError;
 use std::fmt;
+use std::time::Duration;
 
 /// How a call to a store can fail.
 #[derive(Debug, Clone)]
@@ -91,7 +93,7 @@ pub(crate) fn login(error: object_store::Error) -> object_store::Error {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum What {
+pub enum What {
     List,
     Read,
     Write,
@@ -120,7 +122,7 @@ impl What {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     Missing,
     NoBucket,
     Changed,
@@ -143,7 +145,7 @@ pub(crate) enum Kind {
 
 /// One failed request, reduced to what may be shown.
 #[derive(Debug, Clone)]
-pub(crate) struct Seen {
+pub struct Seen {
     pub kind: Kind,
     status: Option<u16>,
     code: Option<String>,
@@ -152,6 +154,18 @@ pub(crate) struct Seen {
     /// Only text of ours.
     pub why: Option<String>,
     login_passes: bool,
+    /// How long the server wants us to wait.
+    pub pause: Option<Duration>,
+}
+
+/// `Retry-After`: seconds, or a date.
+fn pause(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let seconds = text.parse().ok().or_else(|| {
+        let until = DateTime::parse_from_rfc2822(text).ok()?;
+        u64::try_from(until.timestamp() - Utc::now().timestamp()).ok()
+    });
+    seconds.filter(|s| *s > 0).map(Duration::from_secs)
 }
 
 /// The content of an XML element, if it is a harmless word.
@@ -177,7 +191,18 @@ impl Seen {
             region: None,
             why: None,
             login_passes: false,
+            pause: None,
         }
+    }
+
+    /// With what the header `Retry-After` says.
+    pub fn pause(self, header: Option<&str>) -> Self {
+        Self { pause: header.and_then(pause), ..self }
+    }
+
+    /// The answer is broken, which may be over the next time.
+    pub fn garbled() -> Self {
+        Self::kind(Kind::Unreadable)
     }
 
     /// From a web server.
@@ -352,11 +377,9 @@ impl Seen {
                 let why = why.unwrap_or_else(|| format!("got none from {login}"));
                 config(format!("found no credentials for {store}: {why}"))
             }
-            Kind::BadLogin | Kind::Forbidden if store.cloud == Cloud::Web => config(format!(
-                "{store} needs a login{answer}: put it into `headers` for {} under `storage`, as in \
-                 Authorization: Bearer ${{TOKEN}}",
-                store.store()
-            )),
+            Kind::BadLogin | Kind::Forbidden if store.cloud == Cloud::Web => {
+                config(format!("{store} needs a login{answer}: {login}"))
+            }
             Kind::BadLogin => config(format!(
                 "{store} does not accept the credentials{answer}, which came from {login}; they \
                  may be wrong or expired"
@@ -421,6 +444,18 @@ mod tests {
         let mut seen = Seen { code: Some(code.into()), ..Seen::kind(Kind::Busy) };
         seen.kind = seen.by_code().expect(code);
         seen
+    }
+
+    #[test]
+    fn a_pause_is_seconds_or_a_date() {
+        let read = |text: &str| Seen::status(429).pause(Some(text)).pause;
+        assert_eq!(read(" 42 "), Some(Duration::from_secs(42)));
+        let later = (Utc::now() + Duration::from_secs(100)).format("%a, %d %b %Y %H:%M:%S GMT");
+        let left = read(&later.to_string()).unwrap().as_secs();
+        assert!((95..=100).contains(&left), "{left}");
+        for nothing in ["0", "soon", "-3", "Sun, 06 Nov 1994 08:49:37 GMT"] {
+            assert_eq!(read(nothing), None, "{nothing}");
+        }
     }
 
     #[test]

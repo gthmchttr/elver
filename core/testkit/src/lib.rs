@@ -91,7 +91,7 @@ impl Load<'_> {
                 ReadMode::Resume { position, max_rows }
             }
         };
-        let open = |s: &StreamId| StreamOpen { stream: s.clone(), cursor: None };
+        let open = |s: &StreamId| StreamOpen { stream: s.clone(), cursor: None, repeats: false };
         let streams = self.streams.iter().map(open).collect();
         self.source.call(Request::OpenRead(OpenSpec { streams, mode }))?;
 

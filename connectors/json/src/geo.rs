@@ -9,8 +9,8 @@
 //! position is at least two numbers. Ring closure, winding order and longitude/latitude ranges
 //! are not checked, as much real data breaks them and no value is changed by passing it on.
 
-use crate::parse::{Broken, Kind, Parser};
 use elver_files::escape::unescape;
+use elver_files::json::parse::{Broken, Kind, Parser};
 
 pub const TYPES: [&str; 7] = [
     "Point",

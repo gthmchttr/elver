@@ -2,17 +2,16 @@
 
 use crate::config::{Read, ENDINGS};
 use crate::input::{geojson_records, records, Place, Record, Wrong};
-use crate::parse::{usual, Issue, Kind};
 use elver_files::cursor::Key;
 use elver_files::escape::unescape;
 use elver_files::input::{bad, preamble, Head, Part};
+use elver_files::json::parse::{usual, Issue, Kind};
+use elver_files::json::Seen;
 use elver_files::keys::Keys;
 use elver_files::lines;
-use elver_files::source::{self, At, Format, Guess, Looked, Opened};
-use elver_files::value::{
-    decimal, exact_float, integer, special_float, Bad, Reader, TextGuess, UTF8,
-};
-use elver_sdk::protocol::{ColumnType, Field};
+use elver_files::source::{self, At, Format, Looked, Opened};
+use elver_files::value::{Bad, Reader};
+use elver_sdk::protocol::Field;
 use elver_sdk::rows::Column;
 use elver_sdk::{Cancel, Result};
 use std::ops::ControlFlow::{Break, Continue};
@@ -21,86 +20,6 @@ use std::ops::Range;
 #[derive(Clone)]
 pub struct Json {
     pub config: Read,
-}
-
-/// What a column contains, as far as looked at.
-pub struct Seen {
-    bools: bool,
-    numbers: bool,
-    texts: bool,
-    /// NaN and the infinities, which JSON can only write as text.
-    special: bool,
-    nested: bool,
-    whole: bool,
-    exact: bool,
-    dates: TextGuess,
-}
-
-impl Default for Seen {
-    fn default() -> Self {
-        Self {
-            bools: false,
-            numbers: false,
-            texts: false,
-            special: false,
-            nested: false,
-            whole: true,
-            exact: true,
-            dates: TextGuess::dates(),
-        }
-    }
-}
-
-impl Seen {
-    fn add(&mut self, record: &Record, column: usize, scratch: &mut Vec<u8>) {
-        let value = &record.values[column];
-        let bytes = &record.buf[value.start as usize..value.end as usize];
-        match value.kind {
-            Kind::Missing | Kind::Null => {}
-            Kind::True | Kind::False => self.bools = true,
-            Kind::Nested => self.nested = true,
-            Kind::Number => {
-                self.numbers = true;
-                self.whole &= integer(bytes, true).is_ok();
-                self.exact &= exact_float(bytes).is_ok();
-            }
-            Kind::Text { .. } if special_float(bytes, true).is_some() => self.special = true,
-            Kind::Text { escaped } => {
-                self.texts = true;
-                // Dates have nothing to escape, though some programs escape the slash anyway.
-                let plain =
-                    if escaped && unescape(bytes, scratch).is_ok() { scratch } else { bytes };
-                self.dates.add(plain);
-            }
-        }
-    }
-}
-
-impl Guess for Seen {
-    fn join(&mut self, other: &Self) {
-        self.bools |= other.bools;
-        self.numbers |= other.numbers;
-        self.texts |= other.texts;
-        self.special |= other.special;
-        self.nested |= other.nested;
-        self.whole &= other.whole;
-        self.exact &= other.exact;
-        self.dates.join(&other.dates);
-    }
-
-    fn ty(&self) -> ColumnType {
-        let texts = self.texts || (self.special && !self.numbers);
-        match (self.bools, self.numbers, texts, self.nested) {
-            (true, false, false, false) if !self.special => ColumnType::Bool,
-            (false, true, false, false) if self.whole && !self.special => ColumnType::Int64,
-            (false, true, false, false) if self.exact => ColumnType::Float64,
-            (false, true, false, false) => ColumnType::NumericText,
-            (false, false, true, false) if self.special => ColumnType::Text,
-            (false, false, true, false) => self.dates.ty(),
-            // Different kinds, or nothing but null. This holds whatever is there and may come.
-            _ => ColumnType::Json,
-        }
-    }
 }
 
 impl source::Row for Record<'_> {
@@ -144,7 +63,7 @@ impl source::Row for Record<'_> {
             out.extend(serde_json::Value::from(*name).to_string().bytes());
             out.push(b':');
             let quote = usize::from(matches!(value.kind, Kind::Text { .. }));
-            out.extend(&self.buf[value.start as usize - quote..value.end as usize + quote]);
+            out.extend(&self.doc.buf[value.start as usize - quote..value.end as usize + quote]);
         }
         out.push(b'}');
         out
@@ -158,76 +77,7 @@ impl source::Row for Record<'_> {
         scratch: &mut Vec<u8>,
         out: &mut Column,
     ) -> Result<(), Bad> {
-        let value = &self.values[column];
-        let (start, end) = (value.start, value.end);
-        let bytes = &self.buf[start as usize..end as usize];
-        // Inferred types take only the kind of value they were inferred from.
-        let strict = reader.strict;
-        match (&reader.ty, value.kind) {
-            // Where the user asks for json, null is the value null, as a missing key says enough. The
-            // sink writes it that way too.
-            (ColumnType::Json, Kind::Null) if !strict => {
-                let Column::Text(out) = out else { unreachable!("json is text") };
-                out.append_value("null");
-            }
-            (_, Kind::Missing | Kind::Null) => reader.null(out)?,
-            (ColumnType::Json, kind) => {
-                let Column::Text(out) = out else { unreachable!("json is text") };
-                // With its quotes.
-                let quote = u32::from(matches!(kind, Kind::Text { .. }));
-                out.append_value(self.text(start - quote, end + quote).ok_or(UTF8)?);
-            }
-            (ColumnType::Text, Kind::Text { escaped: false }) => {
-                let Column::Text(out) = out else { unreachable!("text is text") };
-                out.append_value(self.text(start, end).ok_or(UTF8)?);
-            }
-            (ty, Kind::Text { escaped }) => {
-                let number = matches!(ty, ColumnType::Float64 | ColumnType::NumericText);
-                if strict && number && special_float(bytes, true).is_none() {
-                    return Err("text, not a number");
-                }
-                if strict && matches!(ty, ColumnType::Int64 | ColumnType::Bool) {
-                    return Err("text, unlike the first rows");
-                }
-                if *ty == ColumnType::Binary && bytes.starts_with(br"\\") {
-                    // `\\x00ff`, where the first backslash is there for the second.
-                    return reader.read(&bytes[1..], scratch, out);
-                }
-                if escaped {
-                    let mut plain = std::mem::take(scratch);
-                    let read = unescape(bytes, &mut plain)
-                        .and_then(|()| reader.read(&plain, &mut vec![], out));
-                    *scratch = plain;
-                    return read;
-                }
-                reader.read(bytes, scratch, out)?;
-            }
-            (ColumnType::Int64, Kind::Number) if strict => reader.read(bytes, scratch, out)?,
-            (ColumnType::Float64, Kind::Number) if strict => {
-                let Column::Float64(out) = out else { unreachable!("double is double") };
-                out.append_value(exact_float(bytes)?);
-            }
-            (ColumnType::NumericText, Kind::Number) => {
-                let far = |_| "an exponent out of reach";
-                reader.read(bytes, scratch, out).map_err(far)?;
-            }
-            (ColumnType::Bool, Kind::True | Kind::False) => reader.read(bytes, scratch, out)?,
-            (_, Kind::Nested) if strict || reader.ty != ColumnType::Text => {
-                return Err("an object or a list, which only json and text can hold");
-            }
-            (ColumnType::Text, _) if strict => return Err("not text, unlike the first rows"),
-            (ColumnType::Uuid | ColumnType::Binary, _) => return Err("not text"),
-            (ColumnType::Int16 | ColumnType::Int32 | ColumnType::Int64, Kind::Number)
-                if integer(bytes, true).is_err() =>
-            {
-                // Many programs write 7 as 7.0 once a column has nulls in it.
-                let whole =
-                    decimal(bytes, 38, 0).map_err(|_| "not a whole number, or too large")?;
-                reader.read(whole.to_string().as_bytes(), scratch, out)?;
-            }
-            _ => reader.read(bytes, scratch, out)?,
-        }
-        Ok(())
+        self.doc.read(&self.values[column], reader, scratch, out)
     }
 
     fn key<'a>(
@@ -237,7 +87,7 @@ impl source::Row for Record<'_> {
         scratch: &'a mut Vec<u8>,
     ) -> Result<Option<Key<'a>>, Bad> {
         let value = &self.values[column];
-        let bytes = &self.buf[value.start as usize..value.end as usize];
+        let bytes = &self.doc.buf[value.start as usize..value.end as usize];
         let bytes = match value.kind {
             Kind::Missing | Kind::Null => return Ok(None),
             Kind::Text { escaped: true } => {
@@ -303,7 +153,8 @@ impl Format for Json {
             }
             good = true;
             seen.resize_with(record.values.len(), Seen::default);
-            seen.iter_mut().enumerate().for_each(|(i, s)| s.add(record, i, &mut scratch));
+            let values = seen.iter_mut().zip(record.values);
+            values.for_each(|(s, v)| s.add(record.doc.buf, v, &mut scratch));
             Ok(Continue(()))
         };
         let whole = if geojson {

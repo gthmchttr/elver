@@ -2,9 +2,9 @@
 
 use crate::config::{Shape, ENDINGS};
 use crate::geo;
-use crate::parse::{valid, Kind, Parser};
 use elver_files::escape::quoted;
 use elver_files::input::bad;
+use elver_files::json::parse::{valid, Kind, Parser};
 use elver_files::text;
 use elver_files::write::{Cells, Target};
 use elver_sdk::arrow::record_batch::RecordBatch;

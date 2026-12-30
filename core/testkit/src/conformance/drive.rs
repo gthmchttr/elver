@@ -267,7 +267,7 @@ pub fn open(
         let info = found.iter().find(|s| s.id.name == table.name);
         ensure!(info.is_some(), "discover does not list {:?}", table.name);
         let stream = info.map(|s| s.id.clone()).unwrap_or_else(|| stream_id(&table.name));
-        streams.push(StreamOpen { stream, cursor: cursor.map(String::from) });
+        streams.push(StreamOpen { stream, cursor: cursor.map(String::from), repeats: false });
     }
     match source.call(Request::OpenRead(OpenSpec { streams, mode }))? {
         Response::ReadOpened(opened) => Ok(opened.cursors),

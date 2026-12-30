@@ -93,8 +93,11 @@ impl Web {
             .read_timeout(Duration::from_secs(30))
             .build()
             .map_err(|_| Error::fatal("cannot prepare connections to the web"))?;
-        let name = if login.is_empty() && secret.is_none() { "nowhere" } else { "`storage`" };
-        let sender = Sender::new(address.clone(), name.into(), patience);
+        let hint = format!(
+            "put it into `headers` for {} under `storage`, as in Authorization: Bearer ${{TOKEN}}",
+            address.store()
+        );
+        let sender = Sender::new(address.clone(), hint, patience);
         Ok(Self(Arc::new(Inner { client, url, login, sender, address: address.clone() })))
     }
 
@@ -183,7 +186,8 @@ impl Inner {
             let empty = status == StatusCode::RANGE_NOT_SATISFIABLE
                 && text(header::CONTENT_RANGE).and_then(total) == Some(0);
             if !status.is_success() && !empty {
-                return Err(Seen::status(status.as_u16()));
+                let seen = Seen::status(status.as_u16());
+                return Err(seen.pause(text(header::RETRY_AFTER)));
             }
             let parts = status == StatusCode::PARTIAL_CONTENT || empty;
             let size = match parts {

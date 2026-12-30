@@ -197,7 +197,7 @@ fn position_is_withheld_until_everything_was_read() {
     let dir = tempfile::tempdir().unwrap();
     write_log(dir.path(), EVENTS);
     let source = configured(Role::Source, json!({"dir": dir.path()}));
-    let open = StreamOpen { stream: streams(&["users"]).remove(0), cursor: None };
+    let open = StreamOpen { stream: streams(&["users"]).remove(0), cursor: None, repeats: false };
     let mode = ReadMode::Resume { position: None, max_rows: None };
     source.call(Request::OpenRead(OpenSpec { streams: vec![open], mode })).unwrap();
     assert!(source.call(Request::FinishRead).is_err(), "not even planned");
@@ -254,7 +254,7 @@ fn limits_are_refused_with_their_reason() {
         streams: vec![],
     })
     .unwrap();
-    let open = StreamOpen { stream: streams(&["numbers"]).remove(0), cursor: None };
+    let open = StreamOpen { stream: streams(&["numbers"]).remove(0), cursor: None, repeats: false };
     let mode = ReadMode::Resume { position: None, max_rows: None };
     let e = fake.call(Request::OpenRead(OpenSpec { streams: vec![open], mode })).unwrap_err();
     assert_eq!(e.message, "cannot continue from a saved position: generated rows never change");

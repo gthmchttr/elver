@@ -2,9 +2,10 @@
 //! large document. Only one record at a time has to fit in memory.
 
 use crate::geo;
-use crate::parse::{Broken, Issue, Kind, Parser, Value};
 use elver_files::escape::unescape;
 use elver_files::input::{bad, read_full, Part, BUFFER, MAX_ROW};
+use elver_files::json::parse::{Broken, Issue, Kind, Parser, Value};
+use elver_files::json::Doc;
 use elver_files::keys::Keys;
 use elver_files::lines::{valid_text, Lines};
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
@@ -13,9 +14,7 @@ use std::ops::ControlFlow::{self, Break, Continue};
 
 /// Valid only while its buffer is.
 pub struct Record<'a> {
-    pub buf: &'a [u8],
-    /// The buffer as text, if all of it is valid. Checking once is far cheaper than per value.
-    text: Option<&'a str>,
+    pub doc: Doc<'a>,
     /// One for each known key.
     pub values: &'a [Value],
     pub wrong: Option<Wrong>,
@@ -40,18 +39,6 @@ pub enum Place {
     Line(u64),
     /// From 1.
     Record(u64),
-}
-
-impl<'a> Record<'a> {
-    /// `None` if it is not UTF-8.
-    #[inline]
-    pub fn text(&self, start: u32, end: u32) -> Option<&'a str> {
-        let (start, end) = (start as usize, end as usize);
-        match self.text {
-            Some(text) => text.get(start..end),
-            None => std::str::from_utf8(&self.buf[start..end]).ok(),
-        }
-    }
 }
 
 type Flow = Result<ControlFlow<()>>;
@@ -230,7 +217,8 @@ fn each_line(
         };
         let (place, until) = (Place::Line(line.number), line.until);
         let text = line.text;
-        let record = Record { buf: data, text, values: &values, wrong, place, until, raw };
+        let record =
+            Record { doc: Doc { buf: data, text }, values: &values, wrong, place, until, raw };
         each(&record, keys)
     })
 }
@@ -393,8 +381,7 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
                 self.input.pos = p.pos;
                 self.record += 1;
                 let record = Record {
-                    buf: data,
-                    text,
+                    doc: Doc { buf: data, text },
                     values: &self.values,
                     wrong,
                     place: Place::Record(self.record),
@@ -709,8 +696,7 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
         };
         self.values.resize(self.keys.names().len(), MISSING_VALUE);
         let record = Record {
-            buf: &buf,
-            text: valid_text(&buf),
+            doc: Doc { buf: &buf, text: valid_text(&buf) },
             values: &self.values,
             wrong,
             place: Place::Record(self.record),
@@ -742,8 +728,8 @@ impl<F: FnMut(&Record, &Keys) -> Flow> Walk<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse::usual;
     use elver_files::input::{Compression, Head};
+    use elver_files::json::parse::usual;
     use elver_files::lines::cut;
     use std::io::Write;
     use std::ops::Range;
@@ -776,7 +762,7 @@ mod tests {
                 Place::Record(n) => n,
             };
             let values = r.values.iter().zip(keys.names()).filter(|(v, _)| v.end > 0);
-            let values: Vec<_> = values.map(|(v, n)| (n, r.text(v.start, v.end))).collect();
+            let values: Vec<_> = values.map(|(v, n)| (n, r.doc.text(v.start, v.end))).collect();
             out.push(format!("{place} {:?} {values:?}", r.wrong));
             Ok(Continue(()))
         })?;

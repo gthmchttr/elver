@@ -3,8 +3,8 @@
 //! Everything RFC 8259 forbids is refused, also inside nested values, which are only checked here
 //! and otherwise left as they are.
 
-use elver_files::escape::{escape, special, unescape};
-use elver_files::keys::Keys;
+use crate::escape::{escape, special, unescape};
+use crate::keys::Keys;
 
 /// Objects and lists inside each other, including the record itself.
 const MAX_DEPTH: u32 = 128;

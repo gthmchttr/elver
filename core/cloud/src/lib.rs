@@ -28,6 +28,13 @@ mod store;
 pub mod testing;
 pub mod web;
 
+/// Requests to any web server, for connectors that speak to one themselves.
+pub mod http {
+    pub use crate::connect::tls;
+    pub use crate::problem::{Kind, Problem, Seen, What};
+    pub use crate::request::{Patience, Sender};
+}
+
 pub use commit::{look, try_out, Commit, Held, Look, Options, Ready, Target, Writer};
 pub use elver_sdk::protocol::storage::{Address, Cloud, Storage};
 pub use objects::{Found, Object, Objects, Upload, Version, When};

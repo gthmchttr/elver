@@ -126,7 +126,7 @@ fn read(
     };
     let options = pipeline.streams.iter().filter(same).min_by_key(|s| s.source.name == ALL);
 
-    let stream = StreamOpen { stream: info.id.clone(), cursor: None };
+    let stream = StreamOpen { stream: info.id.clone(), cursor: None, repeats: false };
     let open = OpenSpec { streams: vec![stream], mode: ReadMode::Table };
     source.call(Request::OpenRead(open))?;
     let spec = ReadSpec {

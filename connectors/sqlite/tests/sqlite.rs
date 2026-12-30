@@ -929,7 +929,7 @@ fn wrong_settings_and_names_are_explained() {
     assert!(e.message.contains("\"t\" has no column \"nope\""), "{e}");
     let other = StreamId { namespace: Some("sales".into()), name: "t".into() };
     let open_as = |stream: &StreamId, mode| {
-        let streams = vec![StreamOpen { stream: stream.clone(), cursor: None }];
+        let streams = vec![StreamOpen { stream: stream.clone(), cursor: None, repeats: false }];
         source.call(Request::OpenRead(OpenSpec { streams, mode }))
     };
     let e = open_as(&other, ReadMode::Table).unwrap_err();

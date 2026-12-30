@@ -959,7 +959,8 @@ fn a_cursor_may_be_the_name_of_a_folder() {
         put(&path, format!("id\n{id}\n").as_bytes()).unwrap();
     }
     let source = start(Role::Source, json!({"path": dir.path().join("orders")})).unwrap();
-    let streams = vec![StreamOpen { stream: id("orders"), cursor: Some("day".into()) }];
+    let streams =
+        vec![StreamOpen { stream: id("orders"), cursor: Some("day".into()), repeats: false }];
     let open = OpenSpec { streams, mode: ReadMode::Table };
     let Response::ReadOpened(ReadOpened { cursors }) =
         source.call(Request::OpenRead(open)).unwrap()
@@ -1010,7 +1011,7 @@ fn every_stream_is_read_with_its_own_settings() {
     assert_eq!(streams[2].schema.fields[1].ty, T::Decimal { precision: 5, scale: 2 });
 
     // In one view, each lane still reads its stream the right way.
-    let open = |s: &str| StreamOpen { stream: id(s), cursor: None };
+    let open = |s: &str| StreamOpen { stream: id(s), cursor: None, repeats: false };
     let streams = vec![open("b"), open("old"), open("a")];
     source.call(Request::OpenRead(OpenSpec { streams, mode: ReadMode::Table })).unwrap();
     let mut rows = vec![];

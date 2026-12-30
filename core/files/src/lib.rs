@@ -7,6 +7,7 @@
 //! - [`handle`]: an open file, here or in an object store.
 //! - [`input`]: reading a file or a part of it, whatever it is compressed with.
 //! - [`lines`], [`keys`] and [`escape`]: formats with a row on each line, keys, or quoted text.
+//! - [`json`]: the values of JSON, and which types they have.
 //! - [`open`]: one consistent view of many files, and resuming.
 //! - [`source`]: reading formats made of rows, in lanes, with cursors.
 //! - [`text`]: writing formats made of rows.
@@ -23,6 +24,7 @@ pub mod cursor;
 pub mod escape;
 pub mod handle;
 pub mod input;
+pub mod json;
 pub mod keys;
 pub mod layout;
 pub mod lines;

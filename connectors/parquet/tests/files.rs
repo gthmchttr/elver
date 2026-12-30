@@ -163,7 +163,8 @@ fn windows_use_statistics() {
         file[4..12].fill(0xff);
         put(&path, &file).unwrap();
         let source = start(Role::Source, json!({"path": path})).unwrap();
-        let streams = vec![StreamOpen { stream: id("t"), cursor: Some("at".into()) }];
+        let streams =
+            vec![StreamOpen { stream: id("t"), cursor: Some("at".into()), repeats: false }];
         let opened = source.call(Request::OpenRead(OpenSpec { streams, mode: ReadMode::Table }));
         if ty == T::Text {
             continue; // The highest text may be cut, so all of it is read to find it.
@@ -408,7 +409,7 @@ fn old_times() {
 }
 
 fn open_at(source: &Client, cursor: &str) -> Result<CursorBounds> {
-    let streams = vec![StreamOpen { stream: id("t"), cursor: Some(cursor.into()) }];
+    let streams = vec![StreamOpen { stream: id("t"), cursor: Some(cursor.into()), repeats: false }];
     match source.call(Request::OpenRead(OpenSpec { streams, mode: ReadMode::Table }))? {
         Response::ReadOpened(opened) => Ok(opened.cursors[0].clone().unwrap()),
         other => panic!("{other:?}"),

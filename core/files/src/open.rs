@@ -456,7 +456,8 @@ mod tests {
         let find = Find::new(&json!({ "path": folder }))?;
         let reads = Reading { find, format: () }.into();
         let stream = StreamId { namespace: None, name: "t".into() };
-        let spec = OpenSpec { streams: vec![StreamOpen { stream, cursor: None }], mode };
+        let spec =
+            OpenSpec { streams: vec![StreamOpen { stream, cursor: None, repeats: false }], mode };
         let (views, end) =
             open(&reads, "CSV", &[".csv"], &spec, &Cancel::default(), |wanted, _| {
                 meanwhile();

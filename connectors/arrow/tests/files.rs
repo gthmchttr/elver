@@ -265,7 +265,8 @@ fn cursor_bounds_and_window() {
     let table = table(&[("at", T::Int64)]);
     put(&path, &encode_rows(&table, &rows, 10).unwrap()).unwrap();
     let source = start(Role::Source, json!({"path": path})).unwrap();
-    let streams = vec![StreamOpen { stream: driver::stream("t"), cursor: Some("at".into()) }];
+    let streams =
+        vec![StreamOpen { stream: driver::stream("t"), cursor: Some("at".into()), repeats: false }];
     let opened =
         source.call(Request::OpenRead(OpenSpec { streams, mode: ReadMode::Table })).unwrap();
     let Response::ReadOpened(opened) = opened else { panic!() };

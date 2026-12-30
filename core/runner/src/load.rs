@@ -499,6 +499,7 @@ impl Run<'_> {
                 Read::Cursor { column } => Some(column.clone()),
                 _ => unit.divide_by.clone(),
             },
+            repeats: s.write == WriteMode::Merge,
         };
         let streams = unit.streams.iter().map(open).collect();
         match self.source(Request::OpenRead(OpenSpec { streams, mode }))? {

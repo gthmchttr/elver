@@ -80,7 +80,11 @@ pub fn open(
     cursor: Option<&str>,
     mode: ReadMode,
 ) -> Result<Vec<Option<CursorBounds>>> {
-    let open = |s: &StreamId| StreamOpen { stream: s.clone(), cursor: cursor.map(Into::into) };
+    let open = |s: &StreamId| StreamOpen {
+        stream: s.clone(),
+        cursor: cursor.map(Into::into),
+        repeats: false,
+    };
     let streams = streams.iter().map(open).collect();
     match source.call(Request::OpenRead(OpenSpec { streams, mode }))? {
         Response::ReadOpened(opened) => Ok(opened.cursors),
@@ -189,6 +193,20 @@ pub fn read_table(source: &Client, name: &str, partitions: u32, max_rejected: u6
     open(source, &[stream(name)], None, ReadMode::Table)?;
     let plan = plan(source, 0, ReadSpec { max_rejected, ..spec(partitions) })?;
     read_to_end(source, plan)
+}
+
+/// What a stream has since `position`. `repeats` as in [`StreamOpen`].
+pub fn resume(
+    source: &Client,
+    name: &str,
+    position: Option<Value>,
+    max_rows: Option<u64>,
+    repeats: bool,
+) -> Result<Got> {
+    let streams = vec![StreamOpen { stream: stream(name), cursor: None, repeats }];
+    let mode = ReadMode::Resume { position, max_rows };
+    source.call(Request::OpenRead(OpenSpec { streams, mode }))?;
+    read_to_end(source, plan(source, 0, spec(3))?)
 }
 
 /// A bad row: its source, line, column, content and header.

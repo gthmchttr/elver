@@ -182,7 +182,7 @@ fn table(
 }
 
 fn read(saved: &Connector, id: &StreamId, cancel: &Cancel) -> Result<Vec<Row>> {
-    let streams = vec![StreamOpen { stream: id.clone(), cursor: None }];
+    let streams = vec![StreamOpen { stream: id.clone(), cursor: None, repeats: false }];
     saved.call(Request::OpenRead(OpenSpec { streams, mode: ReadMode::Table }))?;
     let columns = ["source", "raw", "format", "header"].map(String::from).to_vec();
     let spec = ReadSpec {

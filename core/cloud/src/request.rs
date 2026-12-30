@@ -1,7 +1,9 @@
-//! Sends requests: tries again when that may help, and fewer at a time when a store asks for that.
+//! Sends requests: tries again when that may help, and fewer at a time, or later, when a store asks
+//! for that.
 
 use crate::problem::{Problem, Seen, What};
 use crate::runtime::{pause, wait};
+use chrono::Utc;
 use elver_sdk::protocol::storage::Address;
 use elver_sdk::{Cancel, Error, ErrorClass};
 use std::future::Future;
@@ -11,10 +13,14 @@ use std::time::{Duration, Instant};
 
 /// Requests to one store at a time.
 const MOST: f64 = 64.0;
+/// A server that wants a longer pause than this ends the run.
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+/// How often one request waits as long as it was told to.
+const PAUSES: u32 = 10;
 
 /// How long to go on trying.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Patience {
+pub struct Patience {
     pub first: Duration,
     pub longest: Duration,
     pub total: Duration,
@@ -38,14 +44,20 @@ struct Flow {
     running: usize,
     /// When it was last told to slow down.
     slowed: Option<Instant>,
+    /// No request starts before.
+    next: Option<Instant>,
 }
 
-pub(crate) struct Sender {
+pub struct Sender {
     /// Without a key, for messages.
     pub store: Address,
     /// Where the credentials came from.
     pub login: String,
     pub patience: Patience,
+    /// Requests at a time.
+    most: f64,
+    /// Between the start of two requests.
+    every: Duration,
     flow: Mutex<Flow>,
     room: Condvar,
     answered: AtomicBool,
@@ -53,25 +65,46 @@ pub(crate) struct Sender {
 
 impl Sender {
     pub fn new(store: Address, login: String, patience: Patience) -> Self {
-        let flow = Flow { allowed: MOST / 2.0, running: 0, slowed: None };
+        let flow = Flow { allowed: MOST / 2.0, running: 0, slowed: None, next: None };
         Self {
             store,
             login,
             patience,
+            most: MOST,
+            every: Duration::ZERO,
             flow: flow.into(),
             room: Condvar::new(),
             answered: false.into(),
         }
     }
 
+    /// At most so many requests at a time, and one in this time.
+    pub fn limited(mut self, most: usize, every: Duration) -> Self {
+        self.most = most.max(1) as f64;
+        self.every = every;
+        let flow = self.flow.get_mut().unwrap();
+        flow.allowed = flow.allowed.min(self.most);
+        self
+    }
+
     /// Waits until another request may be sent. `false` if cancelled.
     fn enter(&self, cancel: &Cancel) -> bool {
         let mut flow = self.flow.lock().unwrap();
-        while flow.running >= flow.allowed as usize {
+        loop {
+            let now = Instant::now();
+            let early = flow.next.map_or(Duration::ZERO, |next| next.duration_since(now));
+            if flow.running < flow.allowed as usize && early.is_zero() {
+                flow.next = (!self.every.is_zero()).then(|| now + self.every);
+                break;
+            }
             if cancel.is_set() {
                 return false;
             }
-            flow = self.room.wait_timeout(flow, Duration::from_millis(100)).unwrap().0;
+            let look = match early.is_zero() {
+                true => Duration::from_millis(100),
+                false => early.min(Duration::from_millis(100)),
+            };
+            flow = self.room.wait_timeout(flow, look).unwrap().0;
         }
         flow.running += 1;
         !cancel.is_set() || {
@@ -90,9 +123,25 @@ impl Sender {
             flow.slowed = Some(Instant::now());
         } else if !throttled {
             // One more after as many good answers as there are requests at a time.
-            flow.allowed = (flow.allowed + 1.0 / flow.allowed).min(MOST);
+            flow.allowed = (flow.allowed + 1.0 / flow.allowed).min(self.most);
         }
         self.room.notify_all();
+    }
+
+    /// Nobody asks before this time has passed.
+    fn hold(&self, time: Duration) {
+        let mut flow = self.flow.lock().unwrap();
+        flow.next = flow.next.max(Some(Instant::now() + time));
+    }
+
+    fn too_long(&self, pause: Duration) -> Problem {
+        let until = Utc::now() + pause;
+        let error = Error::fatal(format!(
+            "{} allows no more requests for now; try again after {} UTC",
+            self.store,
+            until.format("%Y-%m-%d %H:%M")
+        ));
+        Problem::Failed { error, maybe: false }
     }
 
     pub fn send<T, F>(
@@ -106,14 +155,19 @@ impl Sender {
         F: Future<Output = Result<T, Seen>> + Send + 'static,
     {
         let start = Instant::now();
+        // For its turn, which says nothing about the store.
+        let mut waited = Duration::ZERO;
+        let mut pauses = 0;
         let mut next = self.patience.first;
         // Whether any try may have done it.
         let mut maybe = false;
         let mut tries = 0;
         loop {
+            let turn = Instant::now();
             if !self.enter(cancel) {
                 return Err(Problem::cancelled(maybe));
             }
+            waited += turn.elapsed();
             let answer = wait(cancel, request());
             self.leave(matches!(&answer, Some(Err(seen)) if seen.throttled()));
             let Some(answer) = answer else {
@@ -146,7 +200,17 @@ impl Sender {
             };
             // Not all at the same moment.
             let wait = next.mul_f64(0.5 + random() / 2.0);
-            if !seen.passes() || start.elapsed() + wait > patience {
+            if let Some(pause) = seen.pause.filter(|_| seen.passes()) {
+                if pause > LONGEST_PAUSE {
+                    return Err(self.too_long(pause));
+                }
+                pauses += 1;
+                if pauses <= PAUSES {
+                    self.hold(pause + wait);
+                    continue;
+                }
+            }
+            if !seen.passes() || start.elapsed() - waited + wait > patience {
                 return Err(match seen.problem(&self.store, what, &self.login) {
                     Problem::Failed { mut error, .. } => {
                         if seen.no_login() && answered && seen.passes() {
@@ -238,6 +302,46 @@ mod tests {
         assert!(
             matches!(r, Err(Problem::Failed { error, .. }) if error.class == ErrorClass::Fatal)
         );
+    }
+
+    #[test]
+    fn a_pause_the_server_asks_for_holds_everyone_back() {
+        let s = sender();
+        let tries = Arc::new(AtomicU32::new(0));
+        let ask = |pause: &str| {
+            let (tries, seen) = (tries.clone(), Seen::status(429).pause(Some(pause)));
+            s.send(What::Read, &Cancel::default(), move || {
+                let first = tries.fetch_add(1, Relaxed) == 0;
+                let seen = seen.clone();
+                async move {
+                    if first {
+                        Err(seen)
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+        };
+        let start = Instant::now();
+        ask("1").unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(1), "longer than its patience");
+        tries.store(0, Relaxed);
+        let Err(Problem::Failed { error, .. }) = ask("301") else { panic!() };
+        assert_eq!(error.class, ErrorClass::Fatal);
+        assert!(error.message.contains("try again after 2"), "{error}");
+    }
+
+    #[test]
+    fn requests_start_no_faster_than_allowed() {
+        let s = sender().limited(2, Duration::from_millis(30));
+        let start = Instant::now();
+        for _ in 0..4 {
+            s.send(What::Read, &Cancel::default(), || async { Ok(()) }).unwrap();
+        }
+        assert!(start.elapsed() >= Duration::from_millis(90));
+        assert_eq!(s.allowed(), 2.0);
+        s.hold(Duration::from_secs(60));
+        assert!(!crate::runtime::within(Duration::from_millis(20), |c| s.enter(c)));
     }
 
     #[test]

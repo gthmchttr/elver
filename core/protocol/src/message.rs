@@ -294,6 +294,9 @@ pub struct Capabilities {
     /// [`STDIO`] as the setting `path` means standard input, or standard output for a sink.
     #[serde(default)]
     pub stdio: bool,
+    /// What a user should know before relying on it, such as that it is new, or terms of use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     pub limits: Vec<Limit>,
 }
 
@@ -414,6 +417,10 @@ pub struct StreamOpen {
     pub stream: StreamId,
     /// Column to report bounds for. Only for [`ReadMode::Table`].
     pub cursor: Option<String>,
+    /// Rows that were read before may come again, because the target finds them by their key. Only
+    /// for [`ReadMode::Resume`]: a source can then look for corrections to what it has sent.
+    #[serde(default)]
+    pub repeats: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

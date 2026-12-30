@@ -102,7 +102,7 @@ fn once() -> RetryConfig {
 /// It is `ring`, which makes a connector 2 MB smaller than `aws-lc-rs`. What it lacks, and why
 /// `rustls` calls it deprecated, is an exchange of keys that quantum computers cannot break.
 #[allow(deprecated)]
-pub(crate) fn tls() {
+pub fn tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

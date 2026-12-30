@@ -4,7 +4,6 @@ mod config;
 mod format;
 mod geo;
 mod input;
-mod parse;
 mod source;
 
 use elver_files::settings::{Find, Place, Writing};

@@ -131,6 +131,10 @@ pub(crate) fn plan(
     for (stream, info) in &streams {
         match planner.stream(stream, info) {
             Ok(mut plan) => {
+                for side in [source, sink] {
+                    let notice = side.capabilities.notice.iter();
+                    plan.choices.extend(notice.map(|why| choice("connector", &side.name, why)));
+                }
                 plan.choices.extend(cloud(pipeline, source, sink, stream, plan.write));
                 planned.push(plan);
             }
@@ -1085,6 +1089,17 @@ mod tests {
         let plan = go(&pipeline(vec![wanted(id(None, "t"))]), &[], &[], &[info]).unwrap();
         let choices = &plan.units[0].streams[0].choices;
         assert!(choices.iter().any(|c| c.what == "values" && c.why == "a digit"));
+    }
+
+    #[test]
+    fn what_a_connector_wants_known_is_said_before_the_load() {
+        let mut source = side(&[]);
+        source.capabilities.notice = Some("new".into());
+        let found = [table(id(None, "t"), &["id"])];
+        let p = pipeline(vec![wanted(id(None, "t"))]);
+        let plan = plan(&p, &source, &side(&[]), &found, &Tuning::default()).unwrap();
+        let said = plan.units[0].streams[0].choices.iter().filter(|c| c.what == "connector");
+        assert_eq!(said.map(|c| &*c.why).collect::<Vec<_>>(), ["new"]);
     }
 
     #[test]
