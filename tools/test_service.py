@@ -162,10 +162,10 @@ class Index(unittest.TestCase):
         self.assertEqual(self.environment, "")
 
     def test_on_a_mac_a_script_starts_it(self):
-        self.assertEqual(service.matrix_macos(["csv", "postgres"], self.root), [{"connector": "csv"}])
+        self.assertEqual(service.matrix_macos(["csv", "postgres"], self.root), ["csv"])
         self.index(POSTGRES + 'macos = "tools/pg.sh"\n' + OTHER)
         self.assertEqual(check_index.problems(self.root), [])
-        self.assertEqual(service.matrix_macos(["postgres"], self.root), [{"connector": "postgres"}])
+        self.assertEqual(service.matrix_macos(["postgres"], self.root), ["postgres"])
         root = pathlib.Path(self.root)
         (root / "tools").mkdir()
         (root / "tools/pg.sh").write_text(f'#!/bin/sh\necho "$@" >"{root}/calls"\n')

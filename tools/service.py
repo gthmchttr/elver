@@ -8,8 +8,8 @@
                                     newest version of a server that its tests need too
     service.py start NAME VERSION   start that server, wait until it answers, and put its address
                                     into $GITHUB_ENV (VERSION may be empty: nothing to start)
-    service.py matrix-macos NAMES   JSON list of jobs on macOS, which has no Docker: one per connector
-                                    whose tests can run there
+    service.py matrix-macos NAMES   JSON list of those whose tests can run on macOS, which has no
+                                    Docker
     service.py start-macos NAME     the same as start, there
 """
 
@@ -66,7 +66,7 @@ def on_macos(found):
 
 def matrix_macos(names, root=ROOT):
     known = services(root)
-    return [{"connector": n} for n in names if not known.get(n) or on_macos(known[n])]
+    return [n for n in names if not known.get(n) or on_macos(known[n])]
 
 
 def tell(service):

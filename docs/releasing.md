@@ -62,6 +62,10 @@ asks for anything newer.
 `tools/check_macos.py` fails the release if one asks for a newer one, or for a library that not every
 Mac has. They are run on macOS 15 and 26 only.
 
+A release waits for few Macs, and not for one with each program: `tools/release.py macs` shares the
+programs among them, one more Mac of each kind tries all, and one runs all tests. If one program
+fails, the others on that Mac are still done. "Re-run failed jobs" repeats all of that Mac.
+
 All tests run on Macs every night and before a release, with the workflow **macOS**. Pull requests are
 tested on Linux only, because GitHub has few Macs and a check can wait hours for one. Start the workflow
 by hand to try a branch that may behave differently there.
