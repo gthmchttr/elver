@@ -207,8 +207,9 @@ impl Scrub {
     pub fn new<'a>(settings: impl IntoIterator<Item = &'a serde_json::Value>) -> Self {
         fn collect(name: &str, v: &serde_json::Value, out: &mut Vec<(String, String)>) {
             match v {
-                // Types, formats and names of streams are in many messages, and hide nothing.
-                _ if ["types", "format", "stream"].contains(&name) => {}
+                // These are in many messages, and hide nothing.
+                _ if ["types", "format", "stream", "prefix"].contains(&name) => {}
+                serde_json::Value::String(s) if name == "brokers" && !s.contains('@') => {}
                 // Files are what messages are about. The address of a database is not one, and the
                 // query of a web address may have a login.
                 serde_json::Value::String(s) if name == "path" && !s.contains("://") => {}
@@ -333,6 +334,10 @@ mod tests {
     fn formats_and_streams_are_named() {
         let s = scrub(serde_json::json!({"format": "logfmt", "stream": "orders", "x": "secret"}));
         assert_eq!(s.apply("orders/1.logfmt: secret"), "orders/1.logfmt: <x>");
+        let s = scrub(serde_json::json!({"prefix": "prod.", "brokers": "k1:9092", "x": "secret"}));
+        assert_eq!(s.apply("prod.orders on k1:9092: secret"), "prod.orders on k1:9092: <x>");
+        let s = scrub(serde_json::json!({"brokers": "ann:hunter2@k1:9092"}));
+        assert_eq!(s.apply("cannot reach ann:hunter2@k1:9092"), "cannot reach <brokers>");
     }
 
     #[test]

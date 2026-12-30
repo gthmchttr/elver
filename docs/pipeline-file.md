@@ -144,7 +144,7 @@ elver errors orders.yaml orders > fix.csv
 ```
 
 - **Databases** save bad rows in the same commit as the good ones.
-- **Files** cannot be changed together, so bad rows are written just before the data. If the load
+- **Files and Kafka topics** cannot be changed together, so bad rows are written just before the data. If the load
   is interrupted between the two, a bad row may be there twice, but none is lost. A `replace` with
   `errors` takes one commit, whatever its size.
 - **`replace`** also replaces the saved rows: they are always those of the table as it is.

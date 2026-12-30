@@ -12,8 +12,9 @@ mod topic_id;
 
 use elver_files::settings::Find;
 use elver_sdk::protocol::settings::{Setting, SettingKind};
-use elver_sdk::protocol::{Capabilities, Feature};
+use elver_sdk::protocol::{errors_schema, Capabilities, ColumnType, Feature};
 use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
+use serde_json::{json, Map, Value};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -113,9 +114,24 @@ impl Connector for Kafka {
     }
     fn source(&self, config: &Config) -> Result<Box<dyn Source>> {
         let options = Arc::new(config.each(table::Options::new)?);
-        Ok(Box::new(source::Topics { cluster: client::Cluster::new(config.all()?)?, options }))
+        let cluster = client::Cluster::new(config.all()?)?;
+        Ok(Box::new(source::Topics { cluster, options, only: None }))
     }
     fn sink(&self, config: &Config) -> Result<Box<dyn Sink>> {
         Ok(Box::new(sink::new(config)?))
+    }
+    fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
+        // Nothing is guessed: a content that looks like a number or a date is still text.
+        let texts = errors_schema().fields.into_iter().filter(|f| f.ty == ColumnType::Text);
+        let types: Map<_, _> = texts.map(|f| (f.name, Value::from("text"))).collect();
+        let options = config.each(|config| {
+            let mut config = config.clone();
+            config["value"] = json!("json");
+            config["types"] = json!(types);
+            table::Options::new(&config)
+        })?;
+        let only = options.iter().filter_map(|(stream, _)| Some(stream?.name.clone())).collect();
+        let cluster = client::Cluster::new(config.all()?)?;
+        Ok(Box::new(source::Topics { cluster, options: Arc::new(options), only: Some(only) }))
     }
 }

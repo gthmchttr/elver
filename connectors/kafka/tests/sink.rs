@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Topics, PATIENCE, PROGRAM};
-use elver_sdk::protocol::{ColumnType, ErrorClass, Request, Role, Slot, TargetStatus, WriteMode};
+use elver_sdk::protocol::*;
 use elver_sdk::{Error, Result};
 use elver_testkit::conformance::Sandbox;
 use elver_testkit::data::{Cell, Row, TableDef};
@@ -394,4 +394,37 @@ fn servers_can_be_checked() {
     let Some(topics) = topics() else { return };
     let sink = driver::start(PROGRAM, Role::Sink, &topics.config(), &[]).unwrap();
     sink.call(Request::Check).unwrap();
+}
+
+#[test]
+fn saved_rows_are_found_again() {
+    let Some(topics) = topics() else { return };
+    let config = topics.with(json!({"partitions": 2}));
+    let schema = errors_schema();
+    // What looks like a number or a date is still text, and a column may be empty in every row.
+    let bad = |n: i64| -> Row {
+        let cell = |f: &Field| match (&*f.name, &f.ty) {
+            ("raw", _) => Cell::Text(format!("2026-01-0{n}")),
+            ("header" | "column_name", _) => Cell::Null,
+            (_, ColumnType::Text) => Cell::Text(n.to_string()),
+            _ => Cell::Int(n),
+        };
+        schema.fields.iter().map(cell).collect()
+    };
+    let columns: Vec<_> = schema.fields.iter().map(|f| (&*f.name, f.ty.clone())).collect();
+    let errors = TableDef::new("t_errors", &columns, &[]);
+    let sink = driver::start(PROGRAM, Role::Errors, &config, &[]).unwrap();
+    driver::load(sink, "a", WriteMode::Append, &errors, &[bad(1), bad(2)]).unwrap();
+    load(&topics.config(), "a", WriteMode::Append, &pairs(), &[row(1, 1)]).unwrap();
+    let only = [("t_errors", Value::Null)];
+    let saved = driver::start(PROGRAM, Role::Saved, &config, &only).unwrap();
+    let found = driver::discover(&saved).unwrap();
+    assert_eq!(found.iter().map(|f| &*f.id.name).collect::<Vec<_>>(), ["t_errors"]);
+    let texts = |s: &Schema| {
+        let mut all: Vec<_> = s.fields.iter().filter(|f| f.ty == ColumnType::Text).collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&found[0].schema), texts(&schema));
+    assert_eq!(found[0].schema.fields.len(), schema.fields.len());
 }

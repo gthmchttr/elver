@@ -20,6 +20,8 @@ const OURS: [&str; 2] = [crate::receipts::PREFIX, "__"];
 pub struct Topics {
     pub cluster: Cluster,
     pub options: Arc<ByStream<Options>>,
+    /// The streams to look for, if not all.
+    pub only: Option<Vec<String>>,
 }
 
 /// How far one topic was read.
@@ -74,6 +76,9 @@ impl Source for Topics {
         let prefix = &self.cluster.prefix;
         let ours = |name: &str| OURS.iter().any(|o| name.starts_with(o) && !prefix.starts_with(o));
         topics.retain(|t| t.name.starts_with(prefix) && !ours(&t.name));
+        if let Some(only) = &self.only {
+            topics.retain(|t| only.iter().any(|name| t.name[prefix.len()..] == **name));
+        }
         topics.sort_by(|a, b| a.name.cmp(&b.name));
         let info = |topic: &crate::client::Topic| {
             let id = StreamId { namespace: None, name: topic.name[prefix.len()..].into() };
