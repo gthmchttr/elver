@@ -188,6 +188,8 @@ impl Connector for Table {
             ..Capabilities::default()
         };
         let caps = caps.limit(Feature::Resume, "it keeps no log");
+        let files = std::env::var_os("TABLE_STORAGE").is_some_and(|v| v == "files");
+        let caps = if files { caps.limit(Feature::Merge, "it writes files") } else { caps };
         if apart() {
             caps.limit(Feature::CommitTogether, "this is a test")
                 .limit(Feature::Merge, "this is a test")

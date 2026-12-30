@@ -205,15 +205,19 @@ pub struct Scrub(Vec<(String, String)>);
 
 impl Scrub {
     pub fn new<'a>(settings: impl IntoIterator<Item = &'a serde_json::Value>) -> Self {
+        /// Where files are, or what tells it.
+        const PLACES: [&str; 3] = ["path", "catalog", "warehouse"];
         fn collect(name: &str, v: &serde_json::Value, out: &mut Vec<(String, String)>) {
             match v {
                 // These are in many messages, and hide nothing.
-                _ if ["types", "format", "stream", "prefix"].contains(&name) => {}
+                _ if ["types", "format", "stream", "prefix", "namespace"].contains(&name) => {}
                 serde_json::Value::String(s) if name == "brokers" && !s.contains('@') => {}
                 // Files are what messages are about. The address of a database is not one, and the
                 // query of a web address may have a login.
-                serde_json::Value::String(s) if name == "path" && !s.contains("://") => {}
-                serde_json::Value::String(s) if name == "path" && Address::parse(s).is_ok() => {
+                serde_json::Value::String(s) if PLACES.contains(&name) && !s.contains("://") => {}
+                serde_json::Value::String(s)
+                    if PLACES.contains(&name) && Address::parse(s).is_ok() =>
+                {
                     let query = Address::parse(s).ok().and_then(|a| a.query);
                     out.extend(query.map(|q| (q, format!("<{name}>"))));
                 }
@@ -336,6 +340,13 @@ mod tests {
         assert_eq!(s.apply("orders/1.logfmt: secret"), "orders/1.logfmt: <x>");
         let s = scrub(serde_json::json!({"prefix": "prod.", "brokers": "k1:9092", "x": "secret"}));
         assert_eq!(s.apply("prod.orders on k1:9092: secret"), "prod.orders on k1:9092: <x>");
+        let s = serde_json::json!({"catalog": "http://c:81/api", "warehouse": "lake", "namespace": "sales"});
+        assert_eq!(
+            scrub(s).apply("no sales in lake at http://c:81/api"),
+            "no sales in lake at http://c:81/api"
+        );
+        let s = scrub(serde_json::json!({"catalog": "http://ann:hunter2@c:81/api"}));
+        assert!(!s.apply("cannot reach http://ann:hunter2@c:81/api").contains("hunter2"));
         let s = scrub(serde_json::json!({"brokers": "ann:hunter2@k1:9092"}));
         assert_eq!(s.apply("cannot reach ann:hunter2@k1:9092"), "cannot reach <brokers>");
     }

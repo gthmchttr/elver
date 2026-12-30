@@ -1231,7 +1231,7 @@ fn what_is_beta_in_storage_is_said_and_its_secrets_are_hidden() {
     let elver = |args: &[&str], uses: bool| {
         let mut c = p.command(args);
         if uses {
-            c.env("TABLE_STORAGE", "1");
+            c.env("TABLE_STORAGE", "files");
         }
         finish(c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap())
     };

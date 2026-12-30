@@ -351,8 +351,12 @@ fn store(info: &ConnectorInfo, all: &Value, own: &Value) -> Option<Address> {
     let own = own.as_object();
     let taken = |name: &String| own.is_some_and(|o| o.contains_key(name));
     let all = all.as_object().into_iter().flatten().filter(|(name, _)| !taken(name));
-    let mut texts = own.into_iter().flatten().chain(all).filter_map(|(_, v)| v.as_str());
-    texts.find_map(|text| Address::parse(text).ok()).map(|a| a.store())
+    let mut found = own.into_iter().flatten().chain(all).filter_map(|(name, v)| {
+        let address = Address::parse(v.as_str()?).ok()?;
+        // Other settings may have the address of a service, such as a catalog.
+        (address.cloud != Cloud::Web || name == "path").then_some(address)
+    });
+    found.next().map(|a| a.store())
 }
 
 /// What to know about a stream that comes from or goes to an object store.
@@ -378,7 +382,8 @@ fn cloud(
     }
     let beta = "ready for RustFS and MinIO; other stores are beta, so check what it loads";
     choices.push(choice("store", stores.join(", "), beta));
-    if to.is_some() {
+    // Files cannot be merged into. What can has a log or a catalog, and commits in one step.
+    if to.is_some() && sink.capabilities.require(Feature::Merge).is_err() {
         let (chosen, why) = match write {
             WriteMode::Replace => (
                 "NOT IN ONE STEP",

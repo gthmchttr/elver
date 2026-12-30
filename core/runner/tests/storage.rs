@@ -5,12 +5,16 @@ use common::*;
 
 /// The table connector, one side of which says that it uses object stores.
 fn run(dir: &Path, p: &Pipeline, uses: bool) -> Result<Vec<Event>, String> {
+    run_as(dir, p, uses.then_some("files"))
+}
+
+fn run_as(dir: &Path, p: &Pipeline, uses: Option<&'static str>) -> Result<Vec<Event>, String> {
     let mut runner = runner(dir);
     let find = runner.find;
     runner.find = Box::new(move |name| {
         let mut command = find(name)?;
-        if uses {
-            command.env("TABLE_STORAGE", "1");
+        if let Some(what) = uses {
+            command.env("TABLE_STORAGE", what);
         }
         Ok(command)
     });
@@ -57,6 +61,23 @@ fn nested_secrets_are_hidden_by_the_connector() {
     p.source.settings["refuse"] = "login with hunter2 failed".into();
     let e = run(d.path(), &p, true).unwrap_err();
     assert!(e.contains("login with *** failed"), "{e}");
+}
+
+#[test]
+fn tables_in_a_store_are_changed_in_one_step() {
+    let d = tempfile::tempdir().unwrap();
+    let mut p = with_storage(d.path(), WriteMode::Replace);
+    p.source.settings["note"] = "https://catalog.example.com/api".into();
+    p.sink.settings["note"] = "s3://lake/raw".into();
+    let events = run_as(d.path(), &p, Some("tables")).unwrap();
+    let plan = events.into_iter().find_map(|e| match e {
+        Event::Planned(plan) => Some(plan),
+        _ => None,
+    });
+    let choices = plan.unwrap().units.remove(0).streams.remove(0).choices;
+    let has = |what| choices.iter().any(|c| c.what == what);
+    assert!(has("store") && !has("several files"));
+    assert!(!has("web (beta)"), "the address is not a path");
 }
 
 #[test]
