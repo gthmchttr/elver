@@ -30,7 +30,7 @@ For Linux and, [after version 0.1.0](docs/releasing.md#where-it-runs), macOS, on
 ## Build
 ```sh
 (cd core && cargo build --release --locked)
-for c in csv json lines parquet delta arrow avro excel clickhouse duckdb mysql postgres sqlite sqlserver rest frankfurter nager open-meteo; do (cd connectors/$c && cargo build --release --locked); done
+for c in csv json lines parquet delta arrow avro excel clickhouse duckdb kafka mysql postgres sqlite sqlserver rest frankfurter nager open-meteo; do (cd connectors/$c && cargo build --release --locked); done
 ```
 On a Mac this needs the command line tools: `xcode-select --install`.
 
@@ -46,12 +46,13 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/protocol` | Messages and data framing between the runner and connectors |
 | `core/sdk` | What every connector is built on |
 | `core/files` | What connectors for files have in common |
+| `core/avro` | Rows of Avro, for its files and for Kafka |
 | `core/cloud` | RustFS and MinIO; in beta: S3, Google Cloud Storage, Azure and web addresses |
 | `core/lake` | What connectors for tables made of Parquet files have in common |
 | `core/web` | Web APIs, each read from a description (beta) |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
 | `core/testkit-cloud` | Tests of the file connectors in object stores and on the web |
-| `connectors/` | One independent project per connector: `csv`, `json`, `lines`, `parquet`, `delta`, `arrow`, `avro`, `excel`, `clickhouse`, `duckdb`, `mysql`, `postgres`, `sqlite`, `sqlserver`; in beta, only to read: `rest`, `frankfurter`, `nager`, `open-meteo` |
+| `connectors/` | One independent project per connector: `csv`, `json`, `lines`, `parquet`, `delta`, `arrow`, `avro`, `excel`, `clickhouse`, `duckdb`, `kafka`, `mysql`, `postgres`, `sqlite`, `sqlserver`; in beta, only to read: `rest`, `frankfurter`, `nager`, `open-meteo` |
 | `docker/` | The Docker images and their test |
 | `docs/cli.md` | The command, its output and exit codes |
 | `docs/pipeline-file.md` | Everything a pipeline file can say |
@@ -70,7 +71,7 @@ CI fails if the tests run less than 90% of the lines of `core` or of any connect
 ```sh
 rustup component add llvm-tools
 tools/get-cargo-llvm-cov.sh ~/.cargo/bin
-python3 tools/coverage.py                          # everything; needs ELVER_TEST_POSTGRES, ELVER_TEST_MYSQL, ELVER_TEST_SQLSERVER and ELVER_TEST_CLICKHOUSE, see connectors/index.toml
+python3 tools/coverage.py                          # everything; needs ELVER_TEST_POSTGRES, ELVER_TEST_MYSQL, ELVER_TEST_SQLSERVER, ELVER_TEST_CLICKHOUSE and ELVER_TEST_KAFKA, see connectors/index.toml
 python3 tools/coverage.py measure csv              # or only what you changed
 python3 tools/coverage.py report
 python3 tools/coverage.py missing core/files/src/sink.rs   # the lines no test ran

@@ -9,7 +9,7 @@ set -eu
 out="$1" program="$2" project="$3"
 # The newer compiler links what old systems' libstdc++ lacks into the program, as DuckDB's own
 # builds do.
-dnf -y -q install gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ gcc-toolset-14-binutils cmake make
+dnf -y -q install gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ gcc-toolset-14-binutils cmake make perl
 # The script it enables reads variables that may be unset.
 set +u
 # shellcheck source=/dev/null

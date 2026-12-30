@@ -21,6 +21,7 @@ on:
           - excel
           - frankfurter
           - json
+          - kafka
           - lines
           - mysql
           - nager

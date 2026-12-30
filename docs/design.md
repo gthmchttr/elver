@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, lines (fixed-width and logfmt), Parquet, Delta, Arrow, Avro, Excel, Postgres, MySQL (also for MariaDB), SQL Server, ClickHouse, SQLite and DuckDB each have a connector that is both source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, lines (fixed-width and logfmt), Parquet, Delta, Arrow, Avro, Excel, Postgres, MySQL (also for MariaDB), SQL Server, ClickHouse, SQLite, DuckDB and Kafka each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling, DAGs, a UI, transforms, Windows.
 
@@ -58,7 +58,7 @@ Nothing becomes visible, and no cursor advances, until one atomic commit in the 
 - **Who is to blame.** A failure on one side breaks the lane for the other, which reports it as `lane_broken`. The runner looks for the error behind it.
 
 ## State
-The destination holds the truth: how far each stream is loaded is stored in the same commit as the rows. Databases keep it in a small table, `_etl_commits`, and files in a hidden directory next to them.
+The destination holds the truth: how far each stream is loaded is stored in the same commit as the rows. Databases keep it in a small table, `_etl_commits`, files in a hidden directory next to them, and Kafka in a topic next to each topic.
 
 Where changing a table ends the transaction, one rename of all new tables is the commit, and it cannot write receipts. They wait in `_etl_pending` with a random token that is also on the new tables. Whoever locks the target next compares the two and either keeps the receipts or removes them. Changing that mark by hand between a crash and the next run makes a finished load look as if it had not happened.
 
@@ -75,6 +75,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 |---|---|---|---|
 | Postgres, DuckDB, SQLite, MySQL, SQL Server, ClickHouse | yes | yes | yes |
 | Delta | yes | yes | yes |
+| Kafka | refused | yes | yes, into compacted topics |
 | CSV/JSON/lines/Parquet/Arrow/Avro/Excel directory | yes | yes, as new files | refused |
 | CSV/JSON/lines/Parquet/Arrow/Avro/Excel single file | yes | refused | refused |
 | The same to standard output or a program | at most once | refused | refused |
@@ -84,6 +85,8 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 **Standard input and output.** A connector's own are for the protocol. So the runner sends it the open file itself (`Request::Stdio`), over a socket that only it can reach, and only if a `path` is `-`. The runner copies standard input to an unnamed temporary file first, once for all attempts, unless it is a file already. The copy costs disk space and some time, and in return everything about files works as usual. For output, `core/files` stages one file and copies it at the commit. It never seeks, truncates or syncs, because the file may belong to others too. A failure before the first byte changed nothing; after it, the outcome is unknown.
 
 **Programs.** The setting `run` of the file connectors is in `core/files` too, and for a format it looks like standard input or output. The connector runs the program, so that its kill ends both. For a source, the runner sends an unnamed file in the same way and keeps it for all attempts. The connector fills it once, and the mode of the file says how far that is, so a new process neither runs the program again nor takes half of the output for all of it. For a sink, the staged file itself is the program's standard input, so that no death of Elver can look like the end of the rows. The program leads its own process group. A second process of the connector, in another group, waits for the first to say that the program is over; if the first dies instead, it ends the group.
+
+**Avro.** `core/avro` turns values of Avro into columns, for the files and for messages of Kafka.
 
 **Tables made of Parquet files.** `core/lake` has what they share beside `core/files`: the files and the lock beside a table, reading Parquet by parts, finding the last row of each key of a load and the rows of a table it replaces, and statistics. The log of the table decides what is true. A Delta commit creates the file of the next version, which only one program can. It holds the files, the deleted rows and the receipt. Before each attempt the connector reads the log again: if the receipt is there, an earlier attempt succeeded, and if another program was faster, whatever depends on the rows of the table is worked out again. The lock only saves work, since other programs do not know it.
 
@@ -118,6 +121,8 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **SQL Server:** bulk load into staging tables, then one transaction for tables, rows and receipts, as DDL can be rolled back there. Values go through a temporary table with limited columns, because that costs the server less than loading `(max)` columns. Merge is `DELETE`, `UPDATE` and `INSERT`, not `MERGE`. The library `tiberius` runs without its runtime and its encryption: both sides agree on TLS inside the protocol's own packets, which `wire.rs` does with core's TLS, so that `sslmode` means the same as everywhere.
 - **SQL Server change capture:** Change Tracking, which knows the keys that changed, joined to the table in one snapshot. The position holds what the table looked like, because the server does not log `TRUNCATE`, new columns with values or a restored backup. It needs no job, unlike Change Data Capture.
 - **ClickHouse:** no transactions, but moving a partition and exchanging two tables are one step each. A load is staged, then its receipt is written as `prepared` with a plan of such steps, and whoever takes the lock next finishes the plan. Append moves partitions; replace and merge build a table and exchange it. What was done shows in the staging table and in a mark in the comment of the table, never in the absence of something. The lock is a lease, and whoever takes it over first stops the queries of the last holder. The connector speaks HTTP itself, and rows travel as Arrow.
+- **Kafka as a source:** on `librdkafka`, through `rdkafka`, both pinned. The end of each partition is fixed when the read opens, at the last stable offset, and the offsets are the position, together with the ids of the cluster and the topic. A partition is over when the position of its reader is at the end: the last offsets are often the ends of transactions, or rows that compaction took away, so a read that waits for a row there would hang. The order of changes is that of the offsets; it holds as long as a key stays in one partition, so new partitions are a lost position there.
+- **Kafka as a sink:** a chunk is one transaction over all lanes, with its receipt in the topic `_elver_<topic>`. The transactional id belongs to the pipeline and the topic. Taking it over ends the transaction of a dead run and shuts out a live one, so there is no lock beside it. Only then are the receipts read, so that a commit which was on its way counts or never will. A commit without an answer is settled in the same way.
 - **SQLite:** one writer, one transaction.
 - **SQLite and DuckDB** keep no change log, so resuming is a declared limit there; use a cursor.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.

@@ -1,0 +1,41 @@
+# An independent project: it is not part of core/'s workspace, and has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "elver-connector-kafka"
+description = "Reads and writes topics of Apache Kafka"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[lints.rust]
+# Allowed only in src/topic_id.rs, which asks the C library what its wrapper leaves out.
+unsafe_code = "deny"
+
+[dependencies]
+elver-avro = { path = "../../core/avro" }
+elver-files = { path = "../../core/files", features = ["typed"] }
+elver-sdk = { path = "../../core/sdk" }
+elver-web = { path = "../../core/web" }
+futures-executor = { version = "0.3", default-features = false, features = ["std"] }
+# Pinned, as it is built from C sources that come with it, and decides what a commit is.
+rdkafka = { version = "=0.40.0", default-features = false, features = ["cmake-build", "libz-static", "ssl-vendored", "zstd"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+apache-avro = { version = "0.23.0", default-features = false }
+elver-testkit = { path = "../../core/testkit" }
+serde_json = { version = "1", features = ["raw_value"] }
+
+# Without, a value may nest deeper than the stack of a debug build reaches.
+[profile.dev.package.elver-avro]
+opt-level = 1
+
+[profile.release]
+# Panics are caught and reported as errors; never switch this to "abort".
+panic = "unwind"
+lto = "thin"
+strip = true

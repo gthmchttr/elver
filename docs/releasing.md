@@ -177,8 +177,9 @@ owner can change that. To repeat an image, start the workflow by hand with the t
 ## Third-party licences
 `cargo-about` collects them from the crates (`tools/about.toml`; a licence not accepted there fails
 the release), and `NOTICE` files are added. Code that is not a crate goes in
-`tools/licences/<connector>/`: today DuckDB, whose library a build script links in. **When DuckDB is
-updated, replace that file**; a test compares the versions.
+`tools/licences/<connector>/`: today DuckDB and, for Kafka, librdkafka with
+OpenSSL, which build scripts link in. **When one of them is updated, replace its file**; tests compare
+the versions.
 
 ## Nightly
 Conformance of every connector with 1,000 crash rounds, tests with the newest dependency versions

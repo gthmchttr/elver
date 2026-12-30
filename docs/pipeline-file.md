@@ -103,6 +103,7 @@ A table's schema can be left out if only one table in the source has that name: 
 - **The default schema** of the source becomes the default schema of the destination: `public` in
   Postgres, `main` in DuckDB, `dbo` in SQL Server.
 - **MySQL, MariaDB and ClickHouse** call a schema a database. The default one is the one in the URL.
+- **Kafka has no schemas**. A table becomes a topic with its whole name, such as `public.orders`.
 - **SQLite has no schemas**, so any other schema becomes the start of the name.
 - **Files** keep the full name, which `{stream}`, `{schema}` and `{table}` in a `path` can use.
 

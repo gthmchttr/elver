@@ -241,6 +241,13 @@ class LicenceTests(unittest.TestCase):
         self.assertIn("third_party/re2/LICENSE",
                       release.extra_licences("duckdb")[0])
 
+    def test_the_kafka_licences_are_of_the_linked_versions(self):
+        packages = release.load(f"{REPO}/connectors/kafka/Cargo.lock")["package"]
+        linked = {p["name"]: p["version"].split("+")[-1] for p in packages}
+        name = f"librdkafka-{linked['rdkafka-sys']}.txt"
+        self.assertEqual(os.listdir(f"{REPO}/tools/licences/kafka"), [name])
+        self.assertIn(f"OpenSSL {linked['openssl-src']} ", release.extra_licences("kafka")[0])
+
 
 READELF = """
 Version symbols section '.gnu.version' contains 3 entries:
