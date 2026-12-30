@@ -78,7 +78,8 @@ jobs:
             } >>"$GITHUB_OUTPUT"
           else
             # Without Macs, as they are few and it would wait for them.
-            echo 'names=["elver","csv","duckdb"]' >>"$GITHUB_OUTPUT"
+            names="$(python3 -c 'import json,tomllib; print(json.dumps(["elver"]+sorted(c["name"] for c in tomllib.load(open("connectors/index.toml","rb"))["connector"])))')"
+            { echo "names=$names"; echo "macs=$(python3 tools/release.py macs "$names")"; } >>"$GITHUB_OUTPUT"
           fi
         env:
           NAME: ${{ inputs.name }}
@@ -221,7 +222,7 @@ jobs:
     env:
       NAMES: ${{ needs.gate.outputs.names }}
       NAME: ${{ matrix.name }}
-      SYSTEMS: ${{ inputs.name && 'all' || 'linux' }}
+      SYSTEMS: all
       ELVER_LIST: list.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
