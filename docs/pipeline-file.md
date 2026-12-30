@@ -180,7 +180,7 @@ stopped. A pipeline that appends refuses to load until you do.
 
 ## `storage`: files in object stores and on the web
 The connectors `csv`, `json`, `lines`, `parquet`, `delta`, `arrow`, `avro` and `excel` read and write these addresses in `path`, and nothing else
-in the pipeline changes:
+in the pipeline changes. `iceberg` learns the address of a table from its catalog.
 ```yaml
 from: { csv: { path: "s3://acme-lake/raw/orders/*.csv.gz" } }
 to:   { parquet: { path: gs://acme-warehouse/orders } }

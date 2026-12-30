@@ -42,7 +42,7 @@ data, and are started anew every hour. A new column, or a new table with `stream
   least `1s`). If a round took longer, or a source has more, the next one begins at once. A stream with much to
   load lets the others have a turn after that time.
 - **It also decides how many files or versions the destination gets:** a folder of files gets new ones, and a
-  Delta table a new version, with each round that found something. With the default that can be 8,640 a day, so
+  Delta or Iceberg table a new version, with each round that found something. With the default that can be 8,640 a day, so
   for these take `--every 5m` or more.
 - **Every stream must be able to go on,** with `read: resume` or a [cursor](pipeline-file.md#streams). A full
   read is refused, and so are standard input and output, programs, and destinations that keep no record.

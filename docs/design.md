@@ -1,7 +1,7 @@
 # Elver design
 
 ## Goal
-Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, lines (fixed-width and logfmt), Parquet, Delta, Arrow, Avro, Excel, Postgres, MySQL (also for MariaDB), SQL Server, ClickHouse, SQLite, DuckDB and Kafka each have a connector that is both source and sink.
+Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, lines (fixed-width and logfmt), Parquet, Delta, Iceberg, Arrow, Avro, Excel, Postgres, MySQL (also for MariaDB), SQL Server, ClickHouse, SQLite, DuckDB and Kafka each have a connector that is both source and sink.
 
 **Out of scope for v1:** scheduling (but `run --follow` goes on by itself), DAGs, a UI, transforms, Windows.
 
@@ -76,6 +76,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 |---|---|---|---|
 | Postgres, DuckDB, SQLite, MySQL, SQL Server, ClickHouse | yes | yes | yes |
 | Delta | yes | yes | yes |
+| Iceberg | yes | yes | yes |
 | Kafka | refused | yes | yes, into compacted topics |
 | CSV/JSON/lines/Parquet/Arrow/Avro/Excel directory | yes | yes, as new files | refused |
 | CSV/JSON/lines/Parquet/Arrow/Avro/Excel single file | yes | refused | refused |
@@ -89,7 +90,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 
 **Avro.** `core/avro` turns values of Avro into columns, for the files and for messages of Kafka.
 
-**Tables made of Parquet files.** `core/lake` has what they share beside `core/files`: the files and the lock beside a table, reading Parquet by parts, finding the last row of each key of a load and the rows of a table it replaces, and statistics. The log of the table decides what is true. A Delta commit creates the file of the next version, which only one program can. It holds the files, the deleted rows and the receipt. Before each attempt the connector reads the log again: if the receipt is there, an earlier attempt succeeded, and if another program was faster, whatever depends on the rows of the table is worked out again. The lock only saves work, since other programs do not know it.
+**Tables made of Parquet files.** `core/lake` has what they share beside `core/files`: the files and the lock beside a table, reading Parquet by parts, finding the last row of each key of a load and the rows of a table it replaces, and statistics. The log or the catalog of the table decides what is true. A Delta commit creates the file of the next version, which only one program can. An Iceberg commit is one request to the catalog, which carries it out only if the table still has the snapshot that it was made for. Either holds the files, the deleted rows and the receipt. Before each attempt the connector reads the table again: if the receipt is there, an earlier attempt succeeded, and if another program was faster, whatever depends on the rows of the table is worked out again. The lock only saves work, since other programs do not know it.
 
 **Known gap:** a row that commits late with an older cursor value can be missed. Merge re-reads a lookback (default 5 minutes). Only a full refresh closes the gap completely.
 
@@ -112,6 +113,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **Lines:** fixed-width files and logfmt, a row on each line, so a plain file is split anywhere. Widths are counted in characters. No map or text is made for the keys of a line: the key is looked for where it was in the line before.
 - **Parquet:** a connector of its own, so every source can write it without having it built in, and it can be read as well. Writing in a second process costs at most about 0.2 s for each GB in memory. Each lane encodes whole row groups; joining chunks copies them. Reading skips row groups by their statistics.
 - **Delta:** on `delta_kernel`, pinned to one version, for the log, its features and deletion vectors; files are read and written by the connector itself. Append adds files, and replace also removes all others. Merge finds rows by key: it skips files by the statistics in the log and row groups by those in the file, reads only the key of the rest, and marks old rows as deleted. The chunks of a replace wait beside the table for the last one. Resuming reads the commits since a version: added files, or the Change Data Feed. What the library cannot do right for a table is refused.
+- **Iceberg:** through REST catalogs only, as there every commit is a compare-and-swap. The metadata, manifests and requests are the connector's own small part of the specification, because the `iceberg` crate needs another major version of Arrow and Parquet and cannot replace or merge. The receipt is a table property, as snapshots expire. A merge marks old rows in files of positions. A read applies positions, deletion vectors and equality deletes. Resuming reads the files that later snapshots have added. Credentials that the catalog hands out are renewed before they end.
 - **Arrow IPC:** both forms, read in parallel batch by batch. Each lane encodes and compresses its batches, and joining chunks copies them.
 - **Avro:** read in parallel block by block; a row format without statistics. Each lane makes whole blocks, and joining parts copies them.
 - **Excel:** reads `.xlsx`, `.xlsm`, `.xlsb`, `.xls` and `.ods`, one sheet of each workbook as the table; writes `.xlsx` and `.ods`. `.xlsx` and `.ods` are read and written by the connector itself, row by row, with limits on what a zip may unpack to; calamine reads the binary formats. A workbook is one piece of work. What a cell cannot hold exactly is written as the text that reads back to it.
@@ -129,7 +131,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **DuckDB (2.x):** parallel appends to staging, then one transaction. One process may hold a file, so it cannot be both source and sink in a run; Elver says so.
 
 ## Object stores
-`core/cloud` has S3, Google Cloud Storage, Azure and web addresses, on `object_store`. The connectors for CSV, JSON, lines, Parquet, Arrow, Avro and Excel use it through `core/files`, and Delta through `core/lake`. A connector that declares `storage` gets the `storage` section of the pipeline file before its own settings, and its secrets never leave the SDK in a message.
+`core/cloud` has S3, Google Cloud Storage, Azure and web addresses, on `object_store`. The connectors for CSV, JSON, lines, Parquet, Arrow, Avro and Excel use it through `core/files`, and Delta and Iceberg through `core/lake`. A connector that declares `storage` gets the `storage` section of the pipeline file before its own settings, and its secrets never leave the SDK in a message.
 
 - **One conditional write decides.** Object stores cannot rename. A load uploads its files completely but does not finish them, so nobody sees them. One write of a small state object, at `.elver/<name>/state` next to the target, only if nobody else has changed it, commits the load with its receipt. Then the uploads are finished. Whoever finds a committed load whose uploads are not finished, finishes them first.
 - **A load of several files is not visible in one step.** A program that lists the folder sees them appear one after another, usually within seconds, or after a crash when the next load runs. Nothing is lost or loaded twice.
@@ -177,7 +179,7 @@ Before 1.0 nothing promises compatibility: change whatever is wrong, with no shi
 ## State of the work
 | Exists | Next |
 |---|---|
-| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, lines, Parquet, Delta, Arrow, Avro, Excel, Postgres (with change capture), SQLite and DuckDB, web APIs (beta), release workflow | First release; cloud storage tested in real clouds, and web APIs on the real services |
+| Protocol, SDK with a shared SQL sink, object stores in the file connectors (clouds: beta), conformance suite, runner, `elver` command, connectors for CSV, JSON, lines, Parquet, Delta, Iceberg, Arrow, Avro, Excel, Postgres (with change capture), SQLite and DuckDB, web APIs (beta), release workflow | First release; cloud storage tested in real clouds, and web APIs on the real services |
 
 **Release gate:** 1,000 random crashes per sink with no mismatch; process overhead under 5%.
 

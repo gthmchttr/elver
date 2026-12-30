@@ -295,7 +295,9 @@ impl Place {
                 let column = |f: &ArrowField| -> Result<ArrayRef> {
                     let id = &known.iter().find(|k| k["name"] == *f.name()).unwrap()["id"];
                     let schema = batch.schema();
-                    let has = |f: &std::sync::Arc<ArrowField>| f.metadata()[ID] == id.to_string();
+                    let has = |f: &std::sync::Arc<ArrowField>| {
+                        f.metadata()[ID].parse() == Ok(id.as_i64().unwrap())
+                    };
                     match schema.fields().iter().position(has) {
                         Some(i) => cast(batch.column(i), f.data_type()).map_err(fatal),
                         None => Ok(new_null_array(f.data_type(), n)),

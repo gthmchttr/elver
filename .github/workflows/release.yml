@@ -20,6 +20,7 @@ on:
           - duckdb
           - excel
           - frankfurter
+          - iceberg
           - json
           - kafka
           - lines

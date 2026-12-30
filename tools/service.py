@@ -4,7 +4,8 @@
     service.py matrix NAMES         JSON list of jobs for the JSON list of connector names: one per
                                     connector, or one per server version
     service.py stores NAMES         JSON list of jobs for the tests with object stores: one per connector
-                                    that has them, and server of cloud_service.py
+                                    that has them, and server of cloud_service.py, with the
+                                    newest version of a server that its tests need too
     service.py start NAME VERSION   start that server, wait until it answers, and put its address
                                     into $GITHUB_ENV (VERSION may be empty: nothing to start)
     service.py matrix-macos NAMES   JSON list of jobs on macOS, which has no Docker: one per connector
@@ -44,7 +45,10 @@ def store(name, root=ROOT):
 
 
 def stores(names, root=ROOT):
-    return [{"connector": n, "store": s} for n in names if store(n, root) for s in cloud_service.SERVERS]
+    known = services(root)
+    newest = {n: known[n][-1]["versions"][-1] if known.get(n) else "" for n in names}
+    servers = cloud_service.SERVERS
+    return [{"connector": n, "version": newest[n], "store": s} for n in names if store(n, root) for s in servers]
 
 
 def matrix(names, root=ROOT):

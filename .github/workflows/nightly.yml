@@ -90,6 +90,12 @@ jobs:
         with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: python3 tools/cloud_service.py start ${{ matrix.store }}
+      - name: Start another server its tests need
+        if: matrix.version != ''
+        env:
+          CONNECTOR: ${{ matrix.connector }}
+          VERSION: ${{ matrix.version }}
+        run: python3 tools/service.py start "$CONNECTOR" "$VERSION"
       - name: Conformance with 200 crash rounds
         env:
           CONNECTOR: ${{ matrix.connector }}

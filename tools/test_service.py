@@ -116,7 +116,7 @@ class Index(unittest.TestCase):
         self.assertEqual(check_index.problems(self.root), [])
         self.assertEqual(service.matrix(names, self.root)[0], {"connector": "csv", "version": "", "store": "rustfs"})
         self.assertEqual(service.stores(names, self.root),
-                         [{"connector": "csv", "store": s} for s in ("rustfs", "minio", "azurite")])
+                         [{"connector": "csv", "version": "", "store": s} for s in ("rustfs", "minio", "azurite")])
         self.index(POSTGRES.replace('"connectors/csv"', '"connectors/csv"\nstores = 1'))
         self.assertIn("stores must be true", check_index.problems(self.root)[0])
 

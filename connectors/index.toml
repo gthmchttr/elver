@@ -34,6 +34,20 @@ path = "connectors/delta"
 stores = true
 
 [[connector]]
+name = "iceberg"
+path = "connectors/iceberg"
+stores = true
+
+[[connector.service]]
+image = "apache/iceberg-rest-fixture"
+versions = ["1.10.1"]
+port = 8181
+variable = "ELVER_TEST_ICEBERG"
+url = "http://127.0.0.1:8181"
+ready = ["curl", "--fail", "http://localhost:8181/v1/config"]
+environment = { CATALOG_WAREHOUSE = "/tmp/elver-iceberg" }
+
+[[connector]]
 name = "parquet"
 path = "connectors/parquet"
 stores = true
