@@ -163,7 +163,7 @@ them, tries the image on both processors and pushes it to `ghcr.io/gthmchttr/elv
 Put together what a pipeline needs:
 
 ```dockerfile
-FROM ghcr.io/gthmchttr/elver:0.1
+FROM ghcr.io/gthmchttr/elver:0.2
 COPY --from=ghcr.io/gthmchttr/elver:postgres-0.1 / /
 COPY --from=ghcr.io/gthmchttr/elver:duckdb-0.1 / /
 ```

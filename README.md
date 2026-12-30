@@ -2,7 +2,7 @@
 
 A fast, reliable tool for loading data from A to B. No server, no scheduler, no containers.
 
-**Status:** early, version 0.1.0. It loads CSV, JSON, fixed-width, logfmt, Parquet, Arrow, Avro and Excel files, Delta Lake and Apache Iceberg tables, and ClickHouse, DuckDB, MySQL, MariaDB, Postgres, SQL Server and SQLite databases, in any direction. The files may also be in [RustFS or MinIO, or, in beta, in S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web), or be [what a program prints or gets](docs/pipeline-file.md#programs). From MySQL, MariaDB, Postgres and SQL Server it can also follow changes. In beta it also reads [web APIs](docs/pipeline-file.md#web-apis): exchange rates, public holidays, weather, and with a description any other that answers in JSON.
+**Status:** early, version 0.2.0. It loads CSV, JSON, fixed-width, logfmt, Parquet, Arrow, Avro and Excel files, Delta Lake and Apache Iceberg tables, and ClickHouse, DuckDB, MySQL, MariaDB, Postgres, SQL Server and SQLite databases, in any direction. The files may also be in [RustFS or MinIO, or, in beta, in S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web), or be [what a program prints or gets](docs/pipeline-file.md#programs). From MySQL, MariaDB, Postgres and SQL Server it can also follow changes. In beta it also reads [web APIs](docs/pipeline-file.md#web-apis): exchange rates, public holidays, weather, and with a description any other that answers in JSON.
 
 ```yaml
 # orders.yaml
@@ -26,7 +26,7 @@ From a table with a cursor or a log of changes, [`elver run --follow`](docs/cli.
 curl -fsSLO https://github.com/gthmchttr/elver/releases/latest/download/install.sh
 sh install.sh csv duckdb     # elver and the connectors you need
 ```
-For Linux and, [after version 0.1.0](docs/releasing.md#where-it-runs), macOS, on x86-64 and ARM64. Later, `elver install postgres` adds a connector and `elver upgrade` brings everything up to date.
+For [Linux and macOS](docs/releasing.md#where-it-runs), on x86-64 and ARM64. Later, `elver install postgres` adds a connector and `elver upgrade` brings everything up to date.
 
 ## Build
 ```sh
