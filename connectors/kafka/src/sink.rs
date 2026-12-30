@@ -14,7 +14,7 @@ use elver_sdk::arrow::row::{RowConverter, SortField};
 use elver_sdk::protocol::*;
 use elver_sdk::{ByStream, Cancel, Result, Sink, StageWriter, Target};
 use futures_executor::block_on;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
+use rdkafka::admin::{AdminOptions, NewTopic, TopicReplication};
 use rdkafka::error::KafkaError;
 use rdkafka::producer::{BaseRecord, Producer, ThreadedProducer};
 use rdkafka::types::RDKafkaErrorCode as Code;
@@ -72,12 +72,6 @@ impl Topics {
         Ok((client, context))
     }
 
-    fn admin(&self) -> Result<(Arc<AdminClient<Context>>, Context)> {
-        let context = Context::default();
-        let admin = self.cluster.config().create_with_context(context.clone()).map_err(failed)?;
-        Ok((Arc::new(admin), context))
-    }
-
     /// Creates a topic unless there is one.
     fn create(
         &self,
@@ -87,7 +81,7 @@ impl Topics {
         config: &'static [(&'static str, &'static str)],
         cancel: &Cancel,
     ) -> Result<()> {
-        let (admin, context) = self.admin()?;
+        let (admin, context) = self.cluster.admin()?;
         let name = topic.to_owned();
         context.call(cancel, move || {
             // -1 is what the server is set to.
@@ -116,22 +110,6 @@ impl Topics {
             std::thread::sleep(TICK);
         }
         Ok(())
-    }
-
-    fn compacted(&self, topic: &str, cancel: &Cancel) -> Result<bool> {
-        let (admin, context) = self.admin()?;
-        let name = topic.to_owned();
-        context.call(cancel, move || {
-            let what = ResourceSpecifier::Topic(&name);
-            let options = AdminOptions::new().request_timeout(Some(ANSWER));
-            let found = block_on(admin.describe_configs([&what], &options)).map_err(failed)?;
-            let Some(Ok(found)) = found.into_iter().next() else {
-                let why = format!("cannot see the settings of topic {name:?}");
-                return Err(Error::config(why));
-            };
-            let policy = found.get("cleanup.policy").and_then(|e| e.value.clone());
-            Ok(policy.is_some_and(|p| p.split(',').any(|p| p.trim() == "compact")))
-        })
     }
 }
 
@@ -434,7 +412,7 @@ impl Target for Locked {
             let config: &[_] = if merge { &[("cleanup.policy", "compact")] } else { &[] };
             let Options { partitions, replication } = self.options;
             self.sink.create(topic, partitions, replication, config, &self.cancel)?;
-        } else if merge && !self.sink.compacted(topic, &self.cancel)? {
+        } else if merge && !self.sink.cluster.compacted(topic, &self.cancel)? {
             return Err(Error::config(format!(
                 "topic {topic:?} is not compacted, so it would lose rows that do not change any \
                  more, and never forget old ones; set cleanup.policy=compact on it, or use write: \

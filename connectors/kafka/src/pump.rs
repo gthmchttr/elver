@@ -14,12 +14,34 @@ use std::time::{Duration, Instant};
 /// Without a sign of life from the servers.
 const SILENCE: Duration = Duration::from_secs(120);
 
+/// Of each partition, as many as are kept until they are looked at.
+const GAPS: usize = 1 << 20;
+
 /// Offsets of a partition, without `end`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Range {
     pub partition: i32,
     pub start: i64,
     pub end: i64,
+}
+
+/// Offsets without a row, of each partition in their order.
+#[derive(Default)]
+struct Gaps {
+    found: BTreeMap<i32, Vec<(i64, i64)>>,
+    /// The offset after the last that was seen.
+    reached: BTreeMap<i32, i64>,
+    compacted: Option<bool>,
+}
+
+impl Gaps {
+    /// Something was handed out at `to`, where `from` was next.
+    fn note(&mut self, partition: i32, from: i64, to: i64) {
+        self.reached.insert(partition, to + 1);
+        if from < to {
+            self.found.entry(partition).or_default().push((from, to));
+        }
+    }
 }
 
 impl Range {
@@ -32,6 +54,10 @@ impl Reader {
     /// Calls `each` for all rows of the ranges, in the order of each partition. A partition is over
     /// when its position is at the end: the last offsets may belong to markers of transactions, to
     /// rows that were never committed, or to rows that compaction took away.
+    ///
+    /// A server that is just compacting may also leave out rows that are still there: it goes on from
+    /// a file that had nothing more to the next one, which may be gone for one that was made of both.
+    /// So all that was left out of such a topic is looked at once more.
     pub fn pump(
         &self,
         topic: &str,
@@ -41,12 +67,22 @@ impl Reader {
     ) -> Result<()> {
         let mut left: BTreeMap<i32, Range> =
             ranges.iter().filter(|r| r.size() > 0).map(|r| (r.partition, *r)).collect();
+        let mut gaps = Gaps::default();
         let mut sure = false;
         while !left.is_empty() {
             // A client of its own, as one that has read before may still be paused or positioned.
             let fresh = self.another()?;
             fresh.assign(topic, left.values())?;
-            fresh.until_quiet(topic, &mut left, cancel, &mut each)?;
+            fresh.until_quiet(topic, &mut left, cancel, &mut |range, message| {
+                gaps.note(range.partition, range.start, message.offset().min(range.end));
+                if message.offset() < range.end {
+                    each(message)?;
+                }
+                if gaps.found.get(&range.partition).is_some_and(|g| g.len() >= GAPS) {
+                    self.look_again(topic, &mut gaps, cancel)?;
+                }
+                Ok(())
+            })?;
             if sure {
                 break;
             }
@@ -60,7 +96,52 @@ impl Reader {
             }
             sure = true;
         }
-        Ok(())
+        for range in ranges {
+            let (from, to) = (gaps.reached.get(&range.partition), range.end);
+            gaps.note(range.partition, from.copied().unwrap_or(range.start), to);
+        }
+        self.look_again(topic, &mut gaps, cancel)
+    }
+
+    /// Whether there is a row where none was handed out.
+    fn look_again(&self, topic: &str, gaps: &mut Gaps, cancel: &Cancel) -> Result<()> {
+        let found = std::mem::take(&mut gaps.found);
+        if found.is_empty() {
+            return Ok(());
+        }
+        let compacted = match gaps.compacted {
+            Some(known) => known,
+            // Who may not see the settings of the topic looks again.
+            None => match self.cluster.compacted(topic, cancel) {
+                Err(e) if e.class == ErrorClass::Config => true,
+                found => found?,
+            },
+        };
+        gaps.compacted = Some(compacted);
+        if !compacted {
+            return Ok(());
+        }
+        let whole = |(partition, gaps): (&i32, &Vec<(i64, i64)>)| {
+            let range =
+                Range { partition: *partition, start: gaps[0].0, end: gaps[gaps.len() - 1].1 };
+            (*partition, range)
+        };
+        let mut left: BTreeMap<i32, Range> = found.iter().map(whole).collect();
+        let fresh = self.another()?;
+        fresh.assign(topic, left.values())?;
+        fresh.until_quiet(topic, &mut left, cancel, &mut |range, message| {
+            let (gaps, at) = (&found[&range.partition], message.offset());
+            // The last gap that begins before it.
+            let before = gaps.partition_point(|g| g.0 <= at);
+            if before > 0 && at < gaps[before - 1].1 {
+                let why = format!(
+                    "Kafka left out rows of partition {}, as at offset {at}, while it compacted the topic",
+                    range.partition
+                );
+                return Err(Error::new(ErrorClass::Transient, why));
+            }
+            Ok(())
+        })
     }
 
     fn assign<'a>(&self, topic: &str, ranges: impl Iterator<Item = &'a Range>) -> Result<()> {
@@ -79,7 +160,7 @@ impl Reader {
         topic: &str,
         left: &mut BTreeMap<i32, Range>,
         cancel: &Cancel,
-        each: &mut impl FnMut(&BorrowedMessage) -> Result<()>,
+        each: &mut impl FnMut(&Range, &BorrowedMessage) -> Result<()>,
     ) -> Result<()> {
         let mut quiet = BTreeSet::new();
         let mut heard = Instant::now();
@@ -94,9 +175,7 @@ impl Reader {
                     let partition = message.partition();
                     let Some(range) = left.get_mut(&partition) else { continue };
                     quiet.remove(&partition);
-                    if message.offset() < range.end {
-                        each(&message)?;
-                    }
+                    each(range, &message)?;
                     range.start = message.offset() + 1;
                     range.start >= range.end && left.remove(&partition).is_some()
                 }
@@ -163,5 +242,58 @@ impl Reader {
             }
         }
         self.consumer.pause(&over).map_err(failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::Cluster;
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+    use serde_json::json;
+
+    #[test]
+    fn rows_that_were_left_out_are_noticed() {
+        let mock = MockCluster::new(1).unwrap();
+        mock.create_topic("t", 1, 1).unwrap();
+        let cluster = Cluster::new(&json!({"brokers": mock.bootstrap_servers()})).unwrap();
+        let producer: BaseProducer = cluster.config().create().unwrap();
+        for _ in 0..10 {
+            producer.send(BaseRecord::<(), str>::to("t").partition(0).payload("a")).unwrap();
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+
+        let reader = cluster.consumer(true).unwrap();
+        let look = |handed_out: &[i64], end: i64, compacted: bool| {
+            let mut gaps = Gaps { compacted: Some(compacted), ..Gaps::default() };
+            let mut next = 0;
+            for at in handed_out.iter().copied().chain([end]) {
+                gaps.note(0, next, at);
+                next = at + 1;
+            }
+            reader.look_again("t", &mut gaps, &Cancel::default())
+        };
+        let all: Vec<i64> = (0..10).collect();
+        look(&all, 10, true).unwrap();
+        // Behind the last row there is nothing.
+        look(&all, 12, true).unwrap();
+        for (handed_out, first) in
+            [(vec![], 0), (vec![0, 1, 2, 7, 8, 9], 3), (all[..9].to_vec(), 9)]
+        {
+            let e = look(&handed_out, 10, true).unwrap_err();
+            assert_eq!(e.class, ErrorClass::Transient);
+            assert!(e.message.contains(&format!("offset {first}, ")), "{e}");
+            look(&handed_out, 10, false).unwrap();
+        }
+
+        let whole = Range { partition: 0, start: 0, end: 10 };
+        let mut seen = vec![];
+        let each = |m: &BorrowedMessage| {
+            seen.push(m.offset());
+            Ok(())
+        };
+        reader.pump("t", &[whole], &Cancel::default(), each).unwrap();
+        assert_eq!(seen, all);
     }
 }

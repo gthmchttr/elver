@@ -82,6 +82,9 @@ and offset.
 With `changes: true`, the key of a message is the key of a row, its value is the row as it is now,
 and a message without a value deletes the row. This is what a compacted topic holds.
 
+While Kafka compacts a topic, a read may miss rows that are still there. Elver looks again wherever
+offsets were missing, and repeats the load if it finds a row, so compacted topics take longer to read.
+
 - `read: resume` with `write: merge` keeps the destination like the topic, deletions included. With
   `write: append` every change is a row, with `_elver_deleted` and `_elver_seq`.
 - `read: full` gives the rows as they are now. It reads the topic twice, and needs memory for the

@@ -2,6 +2,8 @@
 
 use elver_sdk::protocol::settings::{Setting, SettingKind};
 use elver_sdk::{Cancel, Error, ErrorClass, Result};
+use futures_executor::block_on;
+use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::Client;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext};
@@ -129,21 +131,45 @@ impl Cluster {
             // Once the queue is full. By default a second, in which it runs empty.
             .set("fetch.queue.backoff.ms", "5")
             .set("isolation.level", if committed { "read_committed" } else { "read_uncommitted" });
-        Reader::new(config)
+        Reader::new(self.clone(), config)
+    }
+
+    pub fn admin(&self) -> Result<(Arc<AdminClient<Context>>, Context)> {
+        let context = Context::default();
+        let admin = self.config().create_with_context(context.clone()).map_err(failed)?;
+        Ok((Arc::new(admin), context))
+    }
+
+    /// Whether the server takes away rows with the key of a later one.
+    pub fn compacted(&self, topic: &str, cancel: &Cancel) -> Result<bool> {
+        let (admin, context) = self.admin()?;
+        let name = topic.to_owned();
+        context.call(cancel, move || {
+            let what = ResourceSpecifier::Topic(&name);
+            let options = AdminOptions::new().request_timeout(Some(ANSWER));
+            let found = block_on(admin.describe_configs([&what], &options)).map_err(failed)?;
+            let Some(Ok(found)) = found.into_iter().next() else {
+                let why = format!("cannot see the settings of topic {name:?}");
+                return Err(Error::config(why));
+            };
+            let policy = found.get("cleanup.policy").and_then(|e| e.value.clone());
+            Ok(policy.is_some_and(|p| p.split(',').any(|p| p.trim() == "compact")))
+        })
     }
 }
 
 pub struct Reader {
     pub consumer: Arc<BaseConsumer<Context>>,
     pub context: Context,
+    pub cluster: Cluster,
     config: ClientConfig,
 }
 
 impl Reader {
-    fn new(config: ClientConfig) -> Result<Self> {
+    fn new(cluster: Cluster, config: ClientConfig) -> Result<Self> {
         let context = Context::default();
         let consumer = config.create_with_context(context.clone()).map_err(failed)?;
-        Ok(Self { consumer: Arc::new(consumer), context, config })
+        Ok(Self { consumer: Arc::new(consumer), context, cluster, config })
     }
 
     /// A consumer without partitions gives nothing but errors, and only to who asks.
@@ -158,7 +184,7 @@ impl Reader {
 
     /// One with the same settings.
     pub fn another(&self) -> Result<Self> {
-        Self::new(self.config.clone())
+        Self::new(self.cluster.clone(), self.config.clone())
     }
 }
 
