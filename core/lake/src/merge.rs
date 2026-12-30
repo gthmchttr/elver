@@ -117,7 +117,10 @@ impl<T: Table> Search<'_, T> {
             let all = (g, 0..look.count(g));
             let key = all.clone();
             self.table.rows(file, &self.key, key, self.cancel, &mut |batch, numbers| {
-                self.keys.find(batch.columns(), |i, row| {
+                // The load may make a column wider.
+                let columns = batch.columns().iter().zip(self.types).map(|(a, ty)| cast(a, ty));
+                let columns = columns.collect::<Result<Vec<_>, _>>().map_err(fatal)?;
+                self.keys.find(&columns, |i, row| {
                     gone.push(numbers[i]);
                     if self.others.is_some() && !row.deleted {
                         met.push((numbers[i], (row.block, row.row)));
