@@ -129,6 +129,8 @@ impl Topics {
     pub fn producer(&self) -> Producing {
         let mut config = client(&self.brokers);
         config.set("partitioner", "murmur2_random").set("linger.ms", "1");
+        // Or messages that are sent again, as to a topic that is not ready yet, come after later ones.
+        config.set("enable.idempotence", "true");
         config.create().unwrap()
     }
 
