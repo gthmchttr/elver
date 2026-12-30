@@ -295,10 +295,12 @@ fn tables_and_views_are_found_but_not_what_belongs_to_elver_or_the_server() {
     assert_eq!(e.class, ErrorClass::Config);
 }
 
-/// A table with keys from 1 to `rows`, large enough for several lanes.
+/// A table with keys from 1 to `rows`, large enough for several lanes. The server counts its rows
+/// from so many pages that it does not guess: that decides how a table is split.
 fn large(db: &Database, name: &str, key: &str, rows: u32) {
     db.run(&format!(
-        "CREATE TABLE {name} (k {key} PRIMARY KEY, n bigint NOT NULL);\n\
+        "CREATE TABLE {name} (k {key} PRIMARY KEY, n bigint NOT NULL) \
+         STATS_SAMPLE_PAGES = 10000 STATS_AUTO_RECALC = 0;\n\
          INSERT INTO {name} VALUES (1, 1)"
     ));
     let mut have = 1;
