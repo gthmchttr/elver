@@ -159,6 +159,12 @@ impl Sandbox for Sandboxed {
             "CREATE TABLE {} ({definitions}) ENGINE = {engine} ORDER BY {order}",
             quote(&table.name)
         ));
+        // The one that is read while the connector is killed.
+        if table.name == "victim" {
+            // A part that goes while it is read ends the read. The runner then tries again, and the
+            // suite does not.
+            self.0.run(&format!("SYSTEM STOP MERGES {}", quote(&table.name)));
+        }
         insert(&self.0, table, rows);
         Ok(())
     }

@@ -163,6 +163,16 @@ jobs:
       - name: Check the glibc the programs need
         if: runner.os == 'Linux'
         run: python3 tools/check_glibc.py target/release-bin/*
+      - name: Hide the libraries of Homebrew
+        if: runner.os == 'macOS'
+        # Or a program is built with their headers, or needs them on every Mac. Whatever is not part of
+        # macOS has to come with a crate.
+        run: |
+          for headers in "$(brew --prefix)/include" "$(brew --prefix)"/opt/openssl*/include; do
+            # With sudo, because /usr/local belongs to the system.
+            [ ! -d "$headers" ] || sudo mv "$headers" "$headers.hidden"
+          done
+          echo "PKG_CONFIG_LIBDIR=$RUNNER_TEMP/none" >>"$GITHUB_ENV"
       - name: Build for old systems
         if: runner.os == 'macOS'
         run: |
