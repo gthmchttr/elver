@@ -5,15 +5,29 @@
 //! - [`input`]: the bytes of a Parquet file, fetched before they are asked for.
 //! - [`keys`]: which rows of a load are the last of their key, and which rows of a table they meet.
 //! - [`statistics`]: what a Parquet file says about the values in it.
+//! - [`read`]: the rows of a version of a table, and [`source`]: reading them by several lanes.
+//! - [`write`](mod@write): the data files of a load.
+//! - [`merge`]: the rows of a table that a load replaces.
+//! - [`sink`]: loading into a table in one step, whatever the metadata of that kind of table is.
 
 pub mod folder;
 pub mod input;
 pub mod keys;
+pub mod merge;
+pub mod read;
+pub mod sink;
+pub mod source;
 pub mod statistics;
+pub mod write;
 
 use elver_sdk::protocol::CommitReceipt;
 use elver_sdk::{Error, ErrorClass};
 use parquet::errors::ParquetError;
+
+/// An error that is nobody's fault but ours.
+pub fn fatal(e: impl std::fmt::Display) -> Error {
+    Error::fatal(e.to_string())
+}
 
 /// An error of the Parquet library, which hides those of the system in it.
 pub fn failed(e: ParquetError) -> Error {

@@ -2,17 +2,17 @@
 //! is what its log has added, or what its Change Data Feed says if there is one.
 
 use crate::config::Reading;
-use crate::table::{fatal, DataFile, Table, LOG};
+use crate::table::{DataFile, Table, LOG};
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{Expression, Predicate, PredicateRef};
 use delta_kernel::schema::{DataType as Type, PrimitiveType, StructField, StructType};
 use delta_kernel::table_changes::TableChanges;
-use elver_files::cursor::{self, usable, Key};
-use elver_files::open::Stream;
-use elver_files::typed::{convert, send, Found, Keys, Nanoseconds};
-use elver_files::value::Reader;
+use elver_files::cursor::Key;
+use elver_files::typed::Found;
+use elver_lake::fatal;
 use elver_lake::folder::Folder;
-use elver_lake::statistics::bounds;
+use elver_lake::read::Table as _;
+use elver_lake::source::Each;
 use elver_sdk::arrow::array::*;
 use elver_sdk::arrow::compute::{filter, not, nullif};
 use elver_sdk::arrow::datatypes::{Int64Type, SchemaRef};
@@ -28,8 +28,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const FEED: &str = "delta.enableChangeDataFeed";
-/// Smaller pieces of a file are not worth a lane of their own.
-const MIN_PIECE: u64 = 8 << 20;
 
 pub struct Source(pub ByStream<Reading>);
 
@@ -43,8 +41,7 @@ struct Place {
 type Position = BTreeMap<String, Place>;
 
 struct Opened {
-    table: Table,
-    stream: Stream<DataFile>,
+    of: elver_lake::source::Opened<Table>,
     fields: Vec<StructField>,
     /// Rows are changes of the key.
     changes: bool,
@@ -60,23 +57,12 @@ struct View {
     cancel: Cancel,
 }
 
-/// Rows of a row group: file, group, the first and how many.
-type Piece = (usize, usize, u64, u64);
-
-#[derive(Serialize, Deserialize)]
-struct Descriptor {
-    pieces: Vec<Piece>,
-    columns: Vec<usize>,
-    window: Option<Window>,
-}
-
 fn id(name: &str) -> StreamId {
     StreamId { namespace: None, name: name.into() }
 }
 
 fn lost(folder: &Folder, why: impl std::fmt::Display) -> Error {
-    let why = format!("{}: {why}; read in full again", folder.shown(""));
-    Error::new(ErrorClass::PositionLost, why)
+    elver_lake::source::lost(&folder.shown(""), why)
 }
 
 impl Reading {
@@ -184,10 +170,10 @@ impl Source {
                 files
             }
         };
-        let fields = table.schema().fields().cloned().collect();
-        let reader = |f: Field| (f.name, Reader { ty: f.ty, strict: true, nullable: f.nullable });
-        let stream = Stream::new(name, files, columns.into_iter().map(reader).collect(), key);
-        Ok((Opened { table, stream, fields, changes, feed, whole }, place, more))
+        let fields: Vec<_> = table.schema().fields().cloned().collect();
+        let arrow = table.arrow(&fields)?.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let of = elver_lake::source::Opened::new(name, table, files, (columns, arrow), key);
+        Ok((Opened { of, fields, changes, feed, whole }, place, more))
     }
 
     fn attempt(&self, spec: &OpenSpec, cancel: &Cancel) -> Result<Option<View>> {
@@ -221,16 +207,13 @@ impl Source {
         view.end.position = next.map(|next| json!(next));
         // All of them were like this at one moment if none has changed since.
         for s in view.streams.iter().filter(|_| view.streams.len() > 1) {
-            if s.table.files.folder().size(&commit(s.table.version() + 1))?.is_some() {
+            if s.of.table.files.folder().size(&commit(s.of.table.version() + 1))?.is_some() {
                 return Ok(None);
             }
         }
         for (open, s) in spec.streams.iter().zip(&mut view.streams) {
             if let Some(cursor) = &open.cursor {
-                let column = s.stream.column(cursor)?;
-                usable(&s.stream.readers[column].ty)
-                    .map_err(|e| e.context(format!("column {cursor:?}")))?;
-                s.stream.bounds = Some(s.bounds(column, cancel)?);
+                s.of.set_cursor(cursor, cancel)?;
             }
         }
         Ok(Some(view))
@@ -361,118 +344,10 @@ impl elver_sdk::Source for Source {
     }
 }
 
-/// What a file says about one column in each row group.
-struct Statistics {
-    min: Keys,
-    max: Keys,
-    exact: Vec<bool>,
-    nulls: Vec<Option<u64>>,
-}
-
 impl Opened {
-    fn lane(&self, column: usize, array: &ArrayRef, name: &str) -> Result<ArrayRef> {
-        let field = &self.fields[column];
-        let from = self.table.arrow(std::slice::from_ref(field))?;
-        let to = self.stream.lane.field(column).data_type();
-        let done = convert(array, from.field(0), to, Nanoseconds::Error);
-        Ok(done.map_err(|e| e.context(name))?.array)
-    }
-
-    fn statistics(&self, file: &DataFile, column: usize) -> Result<Option<Statistics>> {
-        let field = &self.fields[column];
-        let ty = &self.stream.readers[column].ty;
-        let columns = self.table.wanted(vec![field.clone()])?;
-        let meta = &self.table.look(file)?.meta;
-        let root = columns.name(0).and_then(|name| meta.schema().index_of(name).ok());
-        // Text is not in the order of the numbers in it.
-        let Some(root) = root.filter(|_| *ty != ColumnType::NumericText) else { return Ok(None) };
-        let Some(found) = bounds(meta, root) else { return Ok(None) };
-        let field = meta.schema().field(root);
-        let to = self.stream.lane.field(column).data_type();
-        let keys = |a: &ArrayRef| Keys::new(ty, &convert(a, field, to, Nanoseconds::Error)?.array);
-        let (min, max) = (keys(&found.min)?, keys(&found.max)?);
-        Ok(Some(Statistics { min, max, exact: found.exact, nulls: found.nulls }))
-    }
-
-    /// Reads only those row groups whose statistics do not tell.
-    fn bounds(&self, column: usize, cancel: &Cancel) -> Result<CursorBounds> {
-        let ty = &self.stream.readers[column].ty;
-        let mut out = CursorBounds { max: None, unique: false, has_nulls: false };
-        let mut unknown = vec![];
-        for (f, file) in self.stream.files.iter().enumerate() {
-            let known = self.statistics(file, column)?;
-            let look = self.table.look(file)?;
-            for g in 0..look.meta.metadata().num_row_groups() {
-                if let Some(s) = known.as_ref().filter(|_| look.deleted.is_empty()) {
-                    if let (Some(max), Some(nulls), true) = (s.max.get(g)?, s.nulls[g], s.exact[g])
-                    {
-                        max.raise(&mut out.max, ty);
-                        out.has_nulls |= nulls > 0;
-                        continue;
-                    }
-                }
-                unknown.push((f, g));
-            }
-        }
-        let threads = std::thread::available_parallelism().map_or(2, usize::from);
-        let read = cursor::highest(&self.share(&unknown, threads as u32)?, ty, |pieces| {
-            let (mut max, mut nulls) = (None, false);
-            self.rows(pieces, &[column], cancel, &mut |found| {
-                found.highest(ty, &mut max, &mut nulls)
-            })?;
-            Ok((max, nulls))
-        })?;
-        out.has_nulls |= read.has_nulls;
-        if let Some(key) = read.max.as_ref().and_then(Key::from_value) {
-            key.raise(&mut out.max, ty);
-        }
-        Ok(out)
-    }
-
-    /// The row groups that may have rows in the window. Files whose rows the log says are outside
-    /// are not opened.
-    fn groups(&self, window: Option<&Window>) -> Result<Vec<(usize, usize)>> {
-        let filter = self.stream.filter(window)?;
-        let near = match window.map(|w| self.near(w)).transpose()?.flatten() {
-            // What was added since a version may be gone from the newest one.
-            Some(near) if self.whole => {
-                let near = self.table.list(Some(near))?.0;
-                Some(near.into_iter().map(|f| f.path).collect::<HashSet<_>>())
-            }
-            _ => None,
-        };
-        let mut out = vec![];
-        for (f, file) in self.stream.files.iter().enumerate() {
-            if near.as_ref().is_some_and(|near| !near.contains(&file.path)) {
-                continue;
-            }
-            let known = match &filter {
-                Some(filter) => self.statistics(file, filter.column)?,
-                None => None,
-            };
-            let groups = self.table.look(file)?.meta.metadata().row_groups();
-            for (g, group) in groups.iter().enumerate() {
-                let inside = match (&filter, &known) {
-                    (Some(filter), Some(s)) => match (s.min.get(g)?, s.max.get(g)?) {
-                        (Some(min), Some(max)) => {
-                            filter.reaches(min, max)
-                                || (filter.keeps_nulls() && s.nulls[g] != Some(0))
-                        }
-                        _ => true,
-                    },
-                    _ => true,
-                };
-                if inside && group.num_rows() > 0 {
-                    out.push((f, g));
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// The window as the log can use it.
     fn near(&self, window: &Window) -> Result<Option<PredicateRef>> {
-        let field = &self.fields[self.stream.column(&window.cursor)?];
+        let field = &self.fields[self.of.stream.column(&window.cursor)?];
         let Type::Primitive(ty) = field.data_type() else { return Ok(None) };
         if window.include_nulls || matches!(ty, PrimitiveType::String | PrimitiveType::Decimal(_)) {
             return Ok(None);
@@ -498,43 +373,13 @@ impl Opened {
         Ok((!all.is_empty()).then(|| Arc::new(Predicate::and_from(all))))
     }
 
-    fn share(&self, groups: &[(usize, usize)], lanes: u32) -> Result<Vec<Vec<Piece>>> {
-        let mut sizes = vec![];
-        for (f, g) in groups {
-            let look = self.table.look(&self.stream.files[*f])?;
-            let group = look.meta.metadata().row_group(*g);
-            sizes.push((group.compressed_size().max(1) as u64, group.num_rows().max(0) as u64));
-        }
-        let piece = |(i, start, rows): (usize, u64, u64)| (groups[i].0, groups[i].1, start, rows);
-        let out = divide(&sizes, lanes.into()).into_iter();
-        Ok(out.map(|pieces| pieces.into_iter().map(piece).collect()).collect())
-    }
-
-    /// Calls `each` for all rows of the pieces, with the values of `wanted`.
-    fn rows(
-        &self,
-        pieces: &[Piece],
-        wanted: &[usize],
-        cancel: &Cancel,
-        each: &mut dyn FnMut(Found) -> Result<()>,
-    ) -> Result<()> {
-        let columns = wanted.iter().map(|c| self.fields[*c].clone()).collect();
-        let columns = self.table.wanted(columns)?;
-        for (file, group, start, rows) in pieces {
-            let file = &self.stream.files[*file];
-            let part = (*group, *start..*start + *rows);
-            self.table.rows(file, &columns, part, cancel, |batch, numbers| {
-                let arrays = wanted.iter().zip(batch.columns());
-                let arrays =
-                    arrays.map(|(c, a)| self.lane(*c, a, &file.name)).collect::<Result<_>>()?;
-                let more = match self.changes {
-                    true => marks(&vec![(false, self.table.version()); numbers.len()]),
-                    false => vec![],
-                };
-                each(Found::table(&self.stream, &file.name, numbers, wanted, arrays, more))
-            })?;
-        }
-        Ok(())
+    /// The files that may have rows in the window, if the log says so.
+    fn chosen(&self, window: Option<&Window>) -> Result<Option<HashSet<String>>> {
+        // What was added since a version may be gone from the newest one.
+        let Some(window) = window.filter(|_| self.whole) else { return Ok(None) };
+        let Some(near) = self.near(window)? else { return Ok(None) };
+        let near = self.of.table.list(Some(near))?.0;
+        Ok(Some(near.into_iter().map(|f| f.path).collect()))
     }
 
     /// Calls `each` with the changes of these versions.
@@ -543,12 +388,12 @@ impl Opened {
         versions: Range<u64>,
         wanted: &[usize],
         cancel: &Cancel,
-        each: &mut dyn FnMut(Found) -> Result<()>,
+        each: &mut Each,
     ) -> Result<()> {
         if versions.is_empty() {
             return Ok(());
         }
-        let files = &self.table.files;
+        let files = &self.of.table.files;
         // What fails in the library itself is about the history: files that are gone, or columns
         // that changed too much.
         let failed = |e: delta_kernel::Error| {
@@ -569,11 +414,11 @@ impl Opened {
         let scan =
             feed.into_scan_builder().with_schema(Arc::new(schema)).build().map_err(failed)?;
         let (name, mut first) = (files.folder().shown(""), 0);
-        let mut olds = Olds::new(&self.stream.key, &self.fields, wanted, start);
+        let mut olds = Olds::new(&self.of.stream.key, &self.fields, wanted, start);
         let mut send = |columns: Vec<ArrayRef>, rows: &[(bool, u64)]| {
             let numbers = (first..first + rows.len() as u64).collect();
             first += rows.len() as u64;
-            each(Found::table(&self.stream, &name, numbers, wanted, columns, marks(rows)))
+            each(Found::table(&self.of.stream, &name, numbers, wanted, columns, marks(rows)))
         };
         for batch in scan.execute(Arc::new(files.clone())).map_err(failed)? {
             cancel.check()?;
@@ -597,9 +442,9 @@ impl Opened {
                 };
                 let deleted = is(&["delete", "update_preimage"]);
                 let column = |(c, a): (&usize, &ArrayRef)| {
-                    let array = self.lane(*c, a, &name)?;
+                    let array = self.of.lane(*c, a, &name)?;
                     // A deleted row has nothing but its key.
-                    match self.stream.key.contains(self.fields[*c].name()) {
+                    match self.of.stream.key.contains(self.fields[*c].name()) {
                         true => Ok(array),
                         false => nullif(&array, &deleted).map_err(fatal),
                     }
@@ -688,44 +533,6 @@ impl Olds {
     }
 }
 
-/// Divides row groups, each with its bytes and rows, into at most `lanes` lists of about the same
-/// size: the number of a group, its first row and how many. They keep their order, so only those at
-/// the end of a list are cut.
-fn divide(groups: &[(u64, u64)], lanes: u64) -> Vec<Vec<(usize, u64, u64)>> {
-    let total: u64 = groups.iter().map(|g| g.0).sum();
-    let lanes = total.div_ceil(MIN_PIECE).clamp(1, lanes.max(1));
-    let mut out = vec![vec![]];
-    let mut before = 0;
-    for (i, (bytes, rows)) in groups.iter().copied().enumerate() {
-        let mut start = 0;
-        while start < rows {
-            let last = out.len() as u64 == lanes;
-            // The list is full there.
-            let edge = (total * out.len() as u64 / lanes).saturating_sub(before);
-            let mut end = if last { rows } else { rows.min(rows * edge / bytes) };
-            // A few rows are not worth a cut.
-            if (rows - end) * 10 < rows {
-                end = rows;
-            } else if end.saturating_sub(start) * 10 < rows {
-                end = start;
-            }
-            if end > start {
-                out.last_mut().expect("there is one").push((i, start, end - start));
-                start = end;
-            }
-            if start < rows {
-                out.push(vec![]);
-            }
-        }
-        before += bytes;
-    }
-    out.retain(|pieces| !pieces.is_empty());
-    if out.is_empty() {
-        out.push(vec![]);
-    }
-    out
-}
-
 /// Whether each row is gone, and when. Of one version, what is there comes after what is gone.
 fn marks(rows: &[(bool, u64)]) -> Vec<ArrayRef> {
     let deleted: BooleanArray = rows.iter().map(|(gone, _)| Some(*gone)).collect();
@@ -735,21 +542,15 @@ fn marks(rows: &[(bool, u64)]) -> Vec<ArrayRef> {
 
 impl Snapshot for View {
     fn bounds(&self, stream: usize) -> Option<CursorBounds> {
-        self.streams[stream].stream.bounds.clone()
+        self.streams[stream].of.stream.bounds.clone()
     }
 
     fn plan(&self, stream: usize, spec: &ReadSpec) -> Result<StreamPlan> {
         let s = &self.streams[stream];
-        let columns = s.stream.chosen(spec)?;
-        let window = spec.window.as_ref();
-        let parts = match s.feed {
-            Some(_) => vec![vec![]],
-            None => s.share(&s.groups(window)?, spec.target_partitions)?,
+        let plan = match s.feed {
+            Some(_) => s.of.plan_alone(spec)?,
+            None => s.of.plan(spec, s.chosen(spec.window.as_ref())?.as_ref())?,
         };
-        let descriptor = |pieces| {
-            json!(Descriptor { pieces, columns: columns.clone(), window: spec.window.clone() })
-        };
-        let plan = s.stream.plan(&columns, parts.into_iter().map(descriptor));
         Ok(StreamPlan { changes: s.changes, ..plan })
     }
 
@@ -762,55 +563,20 @@ impl Snapshot for View {
         cancel: &Cancel,
     ) -> Result<()> {
         let s = &self.streams[stream];
-        let Descriptor { pieces, columns, window } =
-            serde_json::from_value(partition.descriptor.clone())
-                .map_err(|_| Error::fatal("not a partition of this connector"))?;
-        let window = window.as_ref();
-        send(&s.stream, columns, window, schema, out, |wanted, each| match &s.feed {
-            Some(versions) => s.changed(versions.clone(), wanted, cancel, each),
-            None => s.rows(&pieces, wanted, cancel, each),
+        s.of.read(partition, schema, out, |pieces, wanted, each| {
+            let more = |rows| match s.changes {
+                true => marks(&vec![(false, s.of.table.version()); rows]),
+                false => vec![],
+            };
+            match &s.feed {
+                Some(versions) => s.changed(versions.clone(), wanted, cancel, each),
+                None => s.of.rows(pieces, wanted, cancel, &more, each),
+            }
         })
     }
 
     fn finish(&self) -> Result<ReadEnd> {
         self.cancel.check()?;
         Ok(self.end.clone())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lanes_get_about_the_same() {
-        const MB: u64 = 1 << 20;
-        type Groups = Vec<(u64, u64)>;
-        let cases: [(Groups, u64, usize); 6] = [
-            (vec![], 4, 1),
-            (vec![(MB, 100); 5], 4, 1),
-            (vec![(300 * MB, 1000)], 4, 4),
-            (vec![(33 * MB, 1000); 6], 4, 4),
-            (vec![(100 * MB, 10), (MB, 1), (MB, 0), (100 * MB, 7), (3, 5)], 3, 3),
-            ((1..100).map(|i| (i * MB / 3, i * 7 % 50)).collect(), 7, 7),
-        ];
-        for (groups, lanes, expected) in cases {
-            let out = divide(&groups, lanes);
-            assert_eq!(out.len(), expected, "{groups:?}");
-            // Every row once, in order.
-            let mut next: Vec<u64> = vec![0; groups.len()];
-            let share = groups.iter().map(|g| g.0).sum::<u64>() / expected as u64;
-            for pieces in &out {
-                let mut bytes = 0;
-                for (i, start, rows) in pieces {
-                    assert_eq!(next[*i], *start);
-                    next[*i] += rows;
-                    bytes += groups[*i].0 * rows / groups[*i].1;
-                }
-                let most = groups.iter().map(|g| g.0).max().unwrap_or(0);
-                assert!(bytes <= share + most / 5 + 1, "{bytes} of {share}: {groups:?}");
-            }
-            assert!(next.iter().zip(&groups).all(|(n, g)| *n == g.1));
-        }
     }
 }

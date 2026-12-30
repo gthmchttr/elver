@@ -12,26 +12,18 @@ use delta_kernel::schema::{DataType as Type, SchemaRef, StructField, StructType}
 use delta_kernel::snapshot::{Snapshot, SnapshotRef};
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::Engine;
-use elver_files::handle::Handle;
-use elver_lake::broken;
+use elver_lake::fatal;
 use elver_lake::folder::Folder;
 use elver_lake::input::Input;
+use elver_lake::read::{self, Look, Part};
 use elver_sdk::arrow::record_batch::RecordBatch;
 use elver_sdk::protocol::{ErrorClass, Field};
 use elver_sdk::{Cancel, Error, Result};
-use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
-};
 use parquet::arrow::ProjectionMask;
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub const LOG: &str = "_delta_log";
-
-/// About what one batch holds, before anything is known about its compression.
-const BATCH_BYTES: u64 = 4 << 20;
-const BATCH_ROWS: u64 = 64 << 10;
 
 #[derive(Clone)]
 pub struct Table {
@@ -52,20 +44,10 @@ pub struct DataFile {
     look: OnceLock<Look>,
 }
 
-/// What a file has, found out only if its rows are needed.
-#[derive(Clone)]
-pub struct Look {
-    pub handle: Handle,
-    pub meta: ArrowReaderMetadata,
-    /// The numbers of deleted rows, in order.
-    pub deleted: Arc<Vec<u64>>,
-    size: u64,
-}
-
 /// Columns to read, which are the same for all files.
 pub struct Columns {
-    pub fields: Vec<StructField>,
-    pub physical: SchemaRef,
+    fields: Vec<StructField>,
+    physical: SchemaRef,
     /// The name in the files, and whether the value belongs to a file as a whole.
     names: Vec<(String, bool)>,
     /// What the rows come out as.
@@ -74,14 +56,10 @@ pub struct Columns {
 
 impl Columns {
     /// The name of a column in the files, if they have it.
-    pub fn name(&self, column: usize) -> Option<&str> {
+    fn name(&self, column: usize) -> Option<&str> {
         let (name, whole) = &self.names[column];
         (!whole).then_some(name)
     }
-}
-
-pub fn fatal(e: impl std::fmt::Display) -> Error {
-    Error::fatal(e.to_string())
 }
 
 impl Table {
@@ -197,7 +175,7 @@ impl Table {
         })
     }
 
-    pub fn wanted(&self, mut fields: Vec<StructField>) -> Result<Columns> {
+    fn wanted(&self, mut fields: Vec<StructField>) -> Result<Columns> {
         let mode = self.mapping();
         // Files may have nulls where the table forbids them, which is for the reader to say.
         fields.iter_mut().for_each(|f| f.nullable = true);
@@ -208,110 +186,6 @@ impl Table {
         let physical = Arc::new(StructType::try_new(physical).map_err(fatal)?);
         let out = StructType::try_new(fields.iter().cloned()).map_err(fatal)?;
         Ok(Columns { fields, physical, names, out })
-    }
-
-    /// The same, but named as in the files.
-    pub fn unnamed(&self, fields: Vec<StructField>) -> Result<Columns> {
-        let columns = self.wanted(fields)?;
-        Ok(Columns { out: columns.physical.as_ref().clone(), ..columns })
-    }
-
-    /// Opens a file and looks at its end. It stays open for as long as `file` is there.
-    pub fn look<'a>(&self, file: &'a DataFile) -> Result<&'a Look> {
-        if let Some(look) = file.look.get() {
-            return Ok(look);
-        }
-        let (folder, files) = (self.files.folder(), &self.files);
-        let gone = || {
-            let why = format!(
-                "{} is gone, though version {} of the table has it; it was removed by VACUUM",
-                folder.shown(&file.name),
-                self.version()
-            );
-            Error::new(ErrorClass::Transient, why)
-        };
-        let (handle, size) = folder.open(&file.name)?.ok_or_else(gone)?;
-        let input = Input::look(handle.clone(), size);
-        let meta = input.metadata(reader_options);
-        let meta = meta.map_err(|e| e.context(folder.shown(&file.name)))?;
-        let deleted = file.deleted.get_row_indexes(files, files.root());
-        let mut deleted = deleted.map_err(|e| files.explain(e))?.unwrap_or_default();
-        deleted.sort_unstable();
-        let look = Look { handle, meta, deleted: Arc::new(deleted), size };
-        Ok(file.look.get_or_init(|| look))
-    }
-
-    /// Calls `each` with the rows of a part of a row group that were not deleted, and the number of
-    /// each in its file.
-    pub fn rows(
-        &self,
-        file: &DataFile,
-        columns: &Columns,
-        (group, range): (usize, Range<u64>),
-        cancel: &Cancel,
-        mut each: impl FnMut(RecordBatch, Vec<u64>) -> Result<()>,
-    ) -> Result<()> {
-        let folder = self.files.folder().with(cancel);
-        let named = |e: Error| e.context(folder.shown(&file.name));
-        let look = self.look(file)?;
-        let groups = look.meta.metadata().row_groups();
-        let first = groups[..group].iter().map(|g| g.num_rows().max(0) as u64).sum::<u64>();
-        let within = first + range.start..first + range.end;
-        let (selection, numbers) = kept(&look.deleted, within, range.start);
-
-        let plan = parquet_read_plan(&columns.physical, &look.meta).map_err(|e| named(fatal(e)))?;
-        let (order, mask) = plan;
-        let mask = mask.unwrap_or_else(ProjectionMask::all);
-        let leaves = 0..look.meta.parquet_schema().num_columns();
-        let leaves = leaves.filter(|leaf| mask.leaf_included(*leaf));
-        let input = Input::rows(
-            look.handle.clone(),
-            look.size,
-            look.meta.metadata(),
-            group,
-            leaves.clone(),
-            range,
-        );
-        input.fetch().map_err(named)?;
-        let bytes: i64 = leaves.map(|l| groups[group].column(l).uncompressed_size()).sum();
-        let per_row = (bytes.max(0) as u64 / (groups[group].num_rows().max(1) as u64)).max(1);
-        let batch = (BATCH_BYTES / per_row).clamp(1, BATCH_ROWS);
-        let reader =
-            ParquetRecordBatchReaderBuilder::new_with_metadata(input.clone(), look.meta.clone())
-                .with_projection(mask)
-                .with_row_groups(vec![group])
-                .with_row_selection(selection)
-                .with_batch_size(batch as usize)
-                .build()
-                .map_err(|e| named(broken(e)))?;
-
-        let evaluator = self.files.evaluation_handler().new_expression_evaluator(
-            columns.physical.clone(),
-            Arc::new(self.values(file, columns)?),
-            Type::from(columns.out.clone()),
-        );
-        let evaluator = evaluator.map_err(|e| self.files.explain(e))?;
-        let mut numbers = numbers.into_iter();
-        for batch in reader {
-            cancel.check()?;
-            let batch = batch.map_err(|e| {
-                let bad = || Error::new(ErrorClass::BadData, e.to_string());
-                named(input.failed().unwrap_or_else(bad))
-            })?;
-            let numbers: Vec<_> = numbers.by_ref().take(batch.num_rows()).collect();
-            let batch = fixup_parquet_read(batch, &order, None, None, Some(&columns.physical))
-                .and_then(|batch| evaluator.evaluate(&batch))
-                .and_then(ArrowEngineData::try_from_engine_data)
-                .map_err(|e| named(Error::new(ErrorClass::BadData, e.to_string())))?;
-            each((*batch).into(), numbers)?;
-        }
-        match numbers.len() {
-            0 => Ok(()),
-            left => {
-                let why = format!("{left} rows are missing in row group {group}");
-                Err(named(Error::new(ErrorClass::BadData, why)))
-            }
-        }
     }
 
     /// What makes the columns of the table out of those of a file.
@@ -337,20 +211,89 @@ impl Table {
     }
 }
 
-/// Which rows of a row group are left, where the group begins `skip` rows before `rows`.
-fn kept(deleted: &[u64], rows: Range<u64>, skip: u64) -> (RowSelection, Vec<u64>) {
-    let from = deleted.partition_point(|d| *d < rows.start);
-    let to = deleted.partition_point(|d| *d < rows.end);
-    let mut selectors = vec![RowSelector::skip(skip as usize)];
-    let mut numbers = Vec::with_capacity((rows.end - rows.start) as usize);
-    let mut at = rows.start;
-    for gone in deleted[from..to].iter().copied().chain([rows.end]) {
-        selectors.push(RowSelector::select((gone - at) as usize));
-        numbers.extend(at..gone);
-        if gone < rows.end {
-            selectors.push(RowSelector::skip(1));
-        }
-        at = gone + 1;
+impl read::Table for Table {
+    type File = DataFile;
+    type Columns = Columns;
+
+    fn path<'a>(&self, file: &'a DataFile) -> &'a str {
+        &file.path
     }
-    (selectors.into(), numbers)
+
+    fn name<'a>(&self, file: &'a DataFile) -> &'a str {
+        &file.name
+    }
+
+    fn forgives(&self) -> bool {
+        true
+    }
+
+    fn look<'a>(&self, file: &'a DataFile) -> Result<&'a Look> {
+        if let Some(look) = file.look.get() {
+            return Ok(look);
+        }
+        let (folder, files) = (self.files.folder(), &self.files);
+        let shown = folder.shown(&file.name);
+        let gone = || {
+            let why = format!(
+                "{shown} is gone, though version {} of the table has it; it was removed by VACUUM",
+                self.version()
+            );
+            Error::new(ErrorClass::Transient, why)
+        };
+        let (handle, size) = folder.open(&file.name)?.ok_or_else(gone)?;
+        let input = Input::look(handle.clone(), size);
+        let meta = input.metadata(reader_options).map_err(|e| e.context(&shown))?;
+        let deleted = file.deleted.get_row_indexes(files, files.root());
+        let mut deleted = deleted.map_err(|e| files.explain(e))?.unwrap_or_default();
+        deleted.sort_unstable();
+        let look = Look { handle, meta, deleted: Arc::new(deleted), size, shown };
+        Ok(file.look.get_or_init(|| look))
+    }
+
+    fn choose(&self, columns: &[usize], raw: bool) -> Result<Columns> {
+        let schema = self.schema();
+        let fields: Vec<_> = schema.fields().cloned().collect();
+        let columns = self.wanted(columns.iter().map(|c| fields[*c].clone()).collect())?;
+        Ok(match raw {
+            // Named as in the files.
+            true => Columns { out: columns.physical.as_ref().clone(), ..columns },
+            false => columns,
+        })
+    }
+
+    fn root(&self, look: &Look, columns: &Columns, i: usize) -> Option<usize> {
+        look.meta.schema().index_of(columns.name(i)?).ok()
+    }
+
+    fn rows(
+        &self,
+        file: &DataFile,
+        columns: &Columns,
+        part: Part,
+        cancel: &Cancel,
+        each: &mut dyn FnMut(RecordBatch, Vec<u64>) -> Result<()>,
+    ) -> Result<()> {
+        let look = self.look(file)?;
+        let named = |e: Error| e.context(&look.shown);
+        let plan = parquet_read_plan(&columns.physical, &look.meta).map_err(|e| named(fatal(e)))?;
+        let (order, mask) = plan;
+        let evaluator = self.files.evaluation_handler().new_expression_evaluator(
+            columns.physical.clone(),
+            Arc::new(self.values(file, columns)?),
+            Type::from(columns.out.clone()),
+        );
+        let evaluator = evaluator.map_err(|e| self.files.explain(e))?;
+        let mask = mask.unwrap_or_else(ProjectionMask::all);
+        look.rows(part, mask, cancel, |batch, numbers| {
+            let batch = fixup_parquet_read(batch, &order, None, None, Some(&columns.physical))
+                .and_then(|batch| evaluator.evaluate(&batch))
+                .and_then(ArrowEngineData::try_from_engine_data)
+                .map_err(|e| named(Error::new(ErrorClass::BadData, e.to_string())))?;
+            each((*batch).into(), numbers)
+        })
+    }
+
+    fn is_far(&self) -> bool {
+        self.files.folder().is_far()
+    }
 }

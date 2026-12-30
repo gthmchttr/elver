@@ -849,6 +849,8 @@ dependencies = [
  "elver-sdk",
  "hashbrown",
  "parquet",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

@@ -1,6 +1,6 @@
 //! What a load needs a table to be, and how to commit to it.
 
-use crate::table::{fatal, Table};
+use crate::table::Table;
 use crate::types;
 use crate::write::PROGRAM;
 use delta_kernel::committer::FileSystemCommitter;
@@ -12,6 +12,8 @@ use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::transaction::create_table::{create_table, CreateTableTransaction};
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{Transaction, UpdateTableOperation, WriteState};
+use elver_lake::fatal;
+use elver_lake::sink::changed;
 use elver_sdk::protocol::{Field, WriteMode};
 use elver_sdk::{Error, ErrorClass, Result};
 use serde::{Deserialize, Serialize};
@@ -252,14 +254,9 @@ impl Plan {
                 Ok(Begun::Old(Box::new(old)))
             }
             // Someone else has made the table, or deleted it.
-            _ => Err(changed(files)),
+            _ => Err(changed(&files.folder().shown(""))),
         }
     }
-}
-
-pub fn changed(files: &crate::engine::Files) -> Error {
-    let why = "was changed by another program in a way that this load does not fit";
-    Error::new(ErrorClass::Transient, format!("{} {why}; load it again", files.folder().shown("")))
 }
 
 impl Begun {
