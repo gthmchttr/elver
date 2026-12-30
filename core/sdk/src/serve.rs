@@ -107,7 +107,8 @@ fn remember(secrets: impl IntoIterator<Item = String>) {
     let mut known = SECRETS.lock().unwrap();
     known.extend(secrets.into_iter().filter(|s| !s.is_empty()));
     // One may be a part of another, of which nothing must stay.
-    known.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    known.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    known.dedup();
 }
 
 fn redact(mut message: String) -> String {
@@ -289,6 +290,8 @@ impl<'a> Session<'a> {
                 Response::Ok
             }
             Request::Configure { role, config, streams } => {
+                // Between two rounds of a run that follows, nothing may stay open or locked.
+                self.let_go();
                 let caps = &self.capabilities;
                 let (feature, accepted) = match role {
                     Role::Source => (Feature::Source, &caps.source_settings),
@@ -608,10 +611,8 @@ impl<'a> Session<'a> {
         self.lanes.push(std::thread::spawn(move || reply(id, contain(work))));
     }
 
-    /// Ends all lanes, discards staging and releases the snapshot and lock.
-    fn stop(&mut self) {
-        self.cancel.cancel();
-        self.lanes.drain(..).for_each(|l| drop(l.join()));
+    /// Discards staging and releases the snapshot and lock.
+    fn let_go(&mut self) {
         if let Some(w) = self.writing.take() {
             let _ = contain(|| {
                 w.target.abort();
@@ -619,6 +620,13 @@ impl<'a> Session<'a> {
             });
         }
         self.reading = None;
+    }
+
+    /// Ends all lanes, discards staging and releases the snapshot and lock.
+    fn stop(&mut self) {
+        self.cancel.cancel();
+        self.lanes.drain(..).for_each(|l| drop(l.join()));
+        self.let_go();
         if let Some(sink) = &self.sink {
             let _ = contain(|| {
                 sink.release();

@@ -8,6 +8,7 @@ use crate::failure::{advice, Changed, Failure};
 use crate::memory::{self, start, Part, Reached, Saved, Start};
 use crate::plan::{label, load_at_once, Plan, StreamPlan, Unit};
 use crate::process::{Cancel, Connector, Pair, Patience};
+use crate::rounds::{no_record, Memory};
 use crate::store::{NewCommit, Outcome, Store};
 use crate::{Event, Runner, Waiting};
 use elver_config::{Limit, Pipeline, Read};
@@ -43,6 +44,10 @@ pub(crate) struct Run<'a> {
     pub counter: u64,
     /// Rows the current sink process moved in lanes that are done.
     pub moved: u64,
+    /// Of earlier rounds, if it follows.
+    pub memory: Option<Memory>,
+    /// When a stream with more to load lets the others have their turn.
+    pub turn_ends: Option<Instant>,
 }
 
 /// What one unit has achieved, over all attempts.
@@ -53,6 +58,10 @@ pub(crate) struct Tally {
     /// Rows and bad rows of each stream that earlier runs committed for the same replace.
     before: Vec<(u64, u64)>,
     pub commits: u32,
+    /// How many of them brought nothing new.
+    pub repeats: u32,
+    /// Its turn ended before everything was loaded.
+    pub more: bool,
     pub retries: u32,
     /// Only known once everything else is loaded.
     pub waiting: Vec<Option<Waiting>>,
@@ -112,8 +121,11 @@ impl Run<'_> {
         self.counter += 1;
         self.counter
     }
-    fn warn(&mut self, stream: String, message: impl Into<String>) {
-        (self.events)(Event::Warning { stream, message: message.into() });
+    pub fn warn(&mut self, stream: String, message: impl Into<String>) {
+        let message = message.into();
+        if self.memory.as_mut().is_none_or(|m| m.is_news(&stream, &message)) {
+            (self.events)(Event::Warning { stream, message });
+        }
     }
     /// The local database is only a record, so trouble with it must not undo or repeat a load.
     pub fn record(&mut self, done: Result<()>) {
@@ -225,7 +237,12 @@ impl Run<'_> {
         }
         let (mut session, mut targets) = self.lock(unit, tally.part.clone())?;
         tally.asked = true;
-        self.settle_old(unit, tally, targets.iter().any(|t| t.at_most_once))?;
+        let at_most_once = targets.iter().any(|t| t.at_most_once);
+        // It may have been too busy to say so when the round was planned.
+        if at_most_once && self.runner.follows {
+            return Err(no_record());
+        }
+        self.settle_old(unit, tally, at_most_once)?;
         let part = unfinished(self.pipeline, unit, &session, &targets);
         if part.is_none() && unit.divide_by.is_some() {
             // Commits that are lost again are no progress, so they must not allow retries forever.
@@ -348,6 +365,14 @@ impl Run<'_> {
             tally.waiting = self.waiting(&steps, &vec![0; steps.len()]);
             return Ok(End::Done);
         }
+        // A merge reads the newest rows again even if nothing has a newer value.
+        let same = |(s, loaded): (&Option<Step>, &Option<Bound>)| {
+            s.as_ref().is_some_and(|s| s.idle || s.upto == *loaded)
+        };
+        let again = exists && steps.iter().zip(&loaded).all(same);
+        if again && self.memory.as_ref().is_some_and(|m| m.is_quiet(unit, &seen)) {
+            return Ok(End::Done);
+        }
 
         let wanted = tuning.chunk_rows.max(1);
         let mut width = match &steps[..] {
@@ -386,6 +411,9 @@ impl Run<'_> {
             if exists && last && load.chunk == load.first && moved.nothing() {
                 tally.waiting = self.waiting(&now, &moved.rows);
                 tally.reject(&moved);
+                if let Some(memory) = self.memory.as_mut().filter(|_| again) {
+                    memory.read_again(unit, seen);
+                }
                 return Ok(End::Done);
             }
             if last {
@@ -412,6 +440,10 @@ impl Run<'_> {
             let same_session = self.commit(load, tally, &moved, last, reached.collect())?;
             if last {
                 tally.waiting = self.waiting(&now, &done);
+                if let Some(memory) = self.memory.as_mut().filter(|_| again) {
+                    tally.repeats = tally.commits;
+                    memory.read_again(unit, seen);
+                }
                 return Ok(End::Done);
             }
             if !same_session {
@@ -441,11 +473,16 @@ impl Run<'_> {
             Some(Reached::Resume { position }) => Some(position.clone()),
             _ => None,
         };
-        let mut position = position(&starts[0]);
-        if let Some(position) = &position {
+        let committed = position(&starts[0]);
+        if let Some(position) = &committed {
             // The run that committed it may have died before saying so.
-            self.source(Request::Acknowledge { position: position.clone() })?;
+            if self.memory.as_ref().is_none_or(|m| !m.has_told(unit, position)) {
+                self.source(Request::Acknowledge { position: position.clone() })?;
+                self.told(unit, position);
+            }
         }
+        let ahead = self.memory.as_ref().and_then(|m| m.ahead(unit, committed.as_ref()?));
+        let mut position = ahead.or(committed.clone());
         let chunks = pair_sink(self.pair.as_ref()).capabilities().require(Feature::Chunks).is_ok();
         let max_rows = unit.large.then_some(self.runner.tuning.chunk_rows.max(1));
         let exists = load.targets.iter().all(|t| t.schema.is_some());
@@ -471,17 +508,37 @@ impl Run<'_> {
                 tally.reject(&moved);
                 return Ok(End::Done);
             }
+            // Bad rows count as something, and a target that must change is changed now.
+            let nothing = empty
+                && !end.more
+                && exists
+                && moved.rejected.iter().all(|r| r.count == 0)
+                && load.loads.iter().all(|l| l.alter.is_empty());
+            if let (true, 0, Some(memory), Some(committed)) =
+                (nothing, load.chunk, &mut self.memory, &committed)
+            {
+                if memory.goes_ahead(unit, committed, &reached) {
+                    return Ok(End::Done);
+                }
+            }
             let saved = Reached::Resume { position: reached.clone() };
+            tally.more = end.more;
+            let more = end.more && self.turn_ends.is_none_or(|end| Instant::now() < end);
             // Without chunks, every commit is a session of its own.
-            let last = !end.more || !chunks;
+            let last = !more || !chunks;
             let saved = vec![saved; unit.streams.len()];
             let same_session = self.commit(load, tally, &moved, last, saved)?;
+            tally.repeats += u32::from(nothing);
             let told = self.source(Request::Acknowledge { position: reached.clone() });
-            if let (Err(e), false) = (told, self.cancel.is_set()) {
-                let why = format!("{}. The next run tells the source again", e.message);
-                self.warn(unit.label(), why);
+            match told {
+                Ok(_) => self.told(unit, &reached),
+                Err(_) if self.cancel.is_set() => {}
+                Err(e) => {
+                    let why = format!("{}. The next run tells the source again", e.message);
+                    self.warn(unit.label(), why);
+                }
             }
-            if !end.more {
+            if !more {
                 return Ok(End::Done);
             }
             if last || !same_session {
@@ -489,6 +546,12 @@ impl Run<'_> {
             }
             position = Some(reached);
             load.chunk += 1;
+        }
+    }
+
+    fn told(&mut self, unit: &Unit, position: &serde_json::Value) {
+        if let Some(memory) = &mut self.memory {
+            memory.told(unit, position);
         }
     }
 

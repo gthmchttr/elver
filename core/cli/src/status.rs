@@ -96,7 +96,15 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// When it last looked, if it follows.
+fn looked(run: &RunRecord) -> Option<i64> {
+    run.finished_at.filter(|_| run.status == "following")
+}
+
 fn took(run: &RunRecord) -> Option<Duration> {
+    if looked(run).is_some() {
+        return None;
+    }
     let millis = run.finished_at? - run.started_at;
     Some(Duration::from_millis(millis.max(0) as u64))
 }
@@ -115,7 +123,7 @@ fn overview(style: Style, all: &[History]) -> String {
             let (run, streams) = h.runs.first()?;
             Some(vec![
                 Some(clean(&h.name)),
-                Some(ago((now() - run.started_at) / 1000)),
+                Some(ago((now() - looked(run).unwrap_or(run.started_at)) / 1000)),
                 Some(run.status.clone()),
                 Some(number(streams.iter().map(|s| s.rows).sum())),
                 Some(took(run).map_or("-".into(), duration)),
@@ -132,7 +140,10 @@ fn detail(style: Style, h: &History, scrub: &Scrub) -> String {
         "{}: {}, {}\n",
         style.bold(&clean(&h.name)),
         style.outcome(&last.status),
-        ago((now() - last.started_at) / 1000)
+        match looked(last) {
+            Some(at) => format!("last looked {}", ago((now() - at) / 1000)),
+            None => ago((now() - last.started_at) / 1000),
+        }
     );
     if let Some(error) = &last.error {
         let error = clean_lines(&scrub.apply(error));
@@ -255,7 +266,8 @@ fn history_json(h: &History, scrub: &Scrub) -> Value {
         };
         json!({
             "id": run.id, "status": run.status, "started_at": at(run.started_at),
-            "finished_at": run.finished_at.map(at), "seconds": took(run).map(|t| t.as_secs_f64()),
+            "finished_at": run.finished_at.filter(|_| looked(run).is_none()).map(at),
+            "looked_at": looked(run).map(at), "seconds": took(run).map(|t| t.as_secs_f64()),
             "error": run.error.as_ref().map(|e| scrub.apply(e)),
             "streams": streams.iter().map(stream).collect::<Vec<_>>(),
         })

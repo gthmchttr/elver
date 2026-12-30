@@ -64,9 +64,9 @@ impl Style {
     /// The word that says how something ended.
     pub fn outcome(self, text: &str) -> String {
         match text {
-            "ok" | "succeeded" | "loaded" => self.good(text),
+            "ok" | "succeeded" | "loaded" | "following" => self.good(text),
             "failed" => self.bad(text),
-            "up to date" => self.dim(text),
+            "up to date" | "stopped" => self.dim(text),
             _ => self.warn(text),
         }
     }
@@ -119,11 +119,17 @@ pub struct Ui {
     live: Mutex<Option<String>>,
     /// Stdout belongs to the rows of a load, so results go to stderr as well.
     taken: AtomicBool,
+    /// More than one JSON document may follow, so each is on a line of its own.
+    lines: AtomicBool,
 }
 
 impl Ui {
     pub fn new() -> Self {
-        Self { live: Mutex::new(None), taken: AtomicBool::new(false) }
+        Self {
+            live: Mutex::new(None),
+            taken: AtomicBool::new(false),
+            lines: AtomicBool::new(false),
+        }
     }
     /// Asked for every time, as a terminal can be resized.
     pub fn out(&self) -> Style {
@@ -135,6 +141,12 @@ impl Ui {
     /// From now on nothing but the rows of a load may go to stdout.
     pub fn leave_stdout(&self) {
         self.taken.store(true, Relaxed);
+    }
+    pub fn one_line_each(&self) {
+        self.lines.store(true, Relaxed);
+    }
+    pub fn lines(&self) -> bool {
+        self.lines.load(Relaxed)
     }
     pub fn err(&self) -> Style {
         Style::of(&std::io::stderr())

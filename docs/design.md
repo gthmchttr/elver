@@ -3,7 +3,7 @@
 ## Goal
 Move tables from a source to a destination very fast, without ever leaving the destination or the sync state wrong. CSV, JSON, lines (fixed-width and logfmt), Parquet, Delta, Arrow, Avro, Excel, Postgres, MySQL (also for MariaDB), SQL Server, ClickHouse, SQLite, DuckDB and Kafka each have a connector that is both source and sink.
 
-**Out of scope for v1:** scheduling, DAGs, a UI, transforms, Windows.
+**Out of scope for v1:** scheduling (but `run --follow` goes on by itself), DAGs, a UI, transforms, Windows.
 
 ## Who it is for
 People **use** Elver; connectors will mostly be **built by AI**. So:
@@ -55,6 +55,7 @@ Nothing becomes visible, and no cursor advances, until one atomic commit in the 
 - **At most once.** Some targets keep no receipt, such as standard output or a program, where nobody can ask what arrived. The sink says so when it locks the target (`TargetStatus.at_most_once`), and everything before the commit is as usual, retries included. But the commit is tried once: if its outcome is unknown, no lookup and no second attempt follow, the run ends with `destination_changed: unknown`, and `elver status` keeps the commit as `unknown`. The runner refuses what needs a receipt: resuming, chunks and saving bad rows. It tells the sink that it knows this rule (`at_most_once` in `LockTarget`), and the SDK refuses to lock such a target for an older runner, which would try again.
 - **Orphans.** No connector outlives its runner. The runner kills whatever does not stop when asked. If the runner itself is killed, connectors notice that their input has closed and stop; one that is stuck ends itself after five seconds.
 - **Retries.** Only passing failures and lost connectors are retried, with fresh processes: up to five times in a row, waiting one second at first and twice as long each time. A commit in between starts the count again.
+- **Following.** `run --follow` repeats bounded reads, so it needs nothing of the protocol. Each round plans anew and takes the lock, the position and the view anew. In between, both connectors get `Configure` again, which makes the SDK let go of all of these. What a round failed at, if it may pass, is left to the next round, with growing waits for each stream. How a commit ended is always read from the target. Two things that a run would commit wait for up to five minutes, as every commit may be a file or a version: a position that moved without rows, which the runner remembers meanwhile, and the newest rows of a merge, which it reads again.
 - **Who is to blame.** A failure on one side breaks the lane for the other, which reports it as `lane_broken`. The runner looks for the error behind it.
 
 ## State
@@ -65,7 +66,7 @@ Where changing a table ends the transaction, one rename of all new tables is the
 A local SQLite database records runs, commits and errors. It cannot commit together with the destination, so it only serves for `elver status` and as a hint; losing it never makes a load wrong. One exception costs time: an unfinished large replace then starts again.
 
 - **One run per pipeline.** A second one is refused. The system lets go of the lock if a run is killed, which also tells `status` that it is not running any more.
-- **Bounded.** The last 200 runs of each pipeline are kept. The newest commit of every target and commits without a known outcome are never dropped.
+- **Bounded.** The last 200 runs of each pipeline are kept. A round of `--follow` counts as a run only if it loaded something. The newest commit of every target and commits without a known outcome are never dropped.
 - **A pipeline is its name.** The destination keeps a separate position for each pipeline name. A renamed pipeline is not guessed at: if the local database knows another name that loaded the same stream into the target, and the destination confirms it, `plan` says to set `name: <old name>`, and appending is refused. If the local database is lost as well, the rename cannot be noticed, and an append starts from the beginning.
 
 ## Guarantees
@@ -166,7 +167,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **Schema changes.** The runner computes safe ones (add, widen, allow null) and refuses the rest.
 - **Commit outcome.** A panic or a wrong receipt during a commit counts as *unknown*, never as failed, because a retry could load the data twice.
 
-**Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), endless streaming (use repeated bounded reads), and nested types other than JSON text.
+**Still not expressible:** changes that omit unchanged columns (Postgres does this for large values unless the table uses `REPLICA IDENTITY FULL`; the source must refuse them), truncation inside a change log (reported as position lost), and nested types other than JSON text.
 
 ## Versions
 Elver (`core/cli`) and each connector have their own. The crates of `core` stay at 0.1.0, and `core/cloud`, `core/web` and the connectors for web APIs at 0.0.1, because their version is in the lock file of every connector. A connector works with an Elver that speaks the same protocol, whatever their versions are; before protocol 1.0 that means exactly the same. Any change that an older side would misunderstand must raise `PROTOCOL`.

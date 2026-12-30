@@ -1,6 +1,7 @@
 # The pipeline file
 
-`elver init` writes one to start from, and `elver run` loads it. See [cli.md](cli.md).
+`elver init` writes one to start from, and `elver run` loads it, once or, with
+[`--follow`](cli.md#following), whenever there is something new. See [cli.md](cli.md).
 
 A pipeline is one YAML file. This is enough:
 

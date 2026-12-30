@@ -7,7 +7,7 @@ use crate::{failure_json, failure_text, label, print_json, Outcome, CANCELLED, F
 use elver_config::{Pipeline, Read};
 use elver_protocol::ErrorClass;
 use elver_runner::{Cancel, Event, Failure, Runner, StreamReport, Waiting};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -139,6 +139,8 @@ impl Follower {
                 let (done, of) = (now.done + 1, now.of);
                 *now = Now { done, of, began: Some(Instant::now()), ..Now::default() };
             }
+            // Only if it follows.
+            Event::Round(_) | Event::NothingNew => {}
         }
     }
 }
@@ -183,13 +185,7 @@ pub fn run(
         (_, true) => CANCELLED,
         _ => FAILED,
     };
-    let mut streams = report.streams.clone();
-    for s in &mut streams {
-        s.failure = s.failure.take().map(|f| connectors.scrub.failure(f));
-        for sample in &mut s.rejected.samples {
-            *sample = connectors.scrub.apply(sample);
-        }
-    }
+    let streams = scrubbed(&report.streams, &connectors.scrub);
     if as_json {
         let status = match code {
             0 => "succeeded",
@@ -197,17 +193,9 @@ pub fn run(
             _ => "failed",
         };
         let each = streams.iter().zip(&follower.times).map(|(s, time)| {
-            json!({
-                "source": s.source, "target": s.target, "rows": s.rows,
-                "seconds": time.as_secs_f64(),
-                "rejected": {"count": s.rejected.count, "samples": s.rejected.samples},
-                "errors": s.errors,
-                "commits": s.commits, "retries": s.retries,
-                "waiting": s.waiting.as_ref().map(|w| json!({
-                    "column": w.column, "value": cursor_value(&w.value), "certain": w.certain,
-                })),
-                "failure": s.failure.as_ref().map(failure_json),
-            })
+            let mut stream = stream_json(s);
+            stream["seconds"] = time.as_secs_f64().into();
+            stream
         });
         let result = json!({
             "status": status, "pipeline": pipeline.name, "run_id": report.run_id,
@@ -221,6 +209,30 @@ pub fn run(
     }
     // The load went as it did, whether or not anyone could read about it.
     Ok(Outcome(code))
+}
+
+pub fn scrubbed(streams: &[StreamReport], scrub: &Scrub) -> Vec<StreamReport> {
+    let mut streams = streams.to_vec();
+    for s in &mut streams {
+        s.failure = s.failure.take().map(|f| scrub.failure(f));
+        for sample in &mut s.rejected.samples {
+            *sample = scrub.apply(sample);
+        }
+    }
+    streams
+}
+
+pub fn stream_json(s: &StreamReport) -> Value {
+    json!({
+        "source": s.source, "target": s.target, "rows": s.rows,
+        "rejected": {"count": s.rejected.count, "samples": s.rejected.samples},
+        "errors": s.errors,
+        "commits": s.commits, "retries": s.retries,
+        "waiting": s.waiting.as_ref().map(|w| json!({
+            "column": w.column, "value": cursor_value(&w.value), "certain": w.certain,
+        })),
+        "failure": s.failure.as_ref().map(failure_json),
+    })
 }
 
 fn summary(
@@ -300,13 +312,13 @@ fn summary(
     out
 }
 
-fn waiting(w: &Waiting) -> String {
+pub fn waiting(w: &Waiting) -> String {
     let may = if w.certain { "are" } else { "may be" };
     let value = fit(&cursor_value(&w.value), 40);
     format!("rows with the newest {}, {value}, {may} not loaded yet", w.column)
 }
 
-fn failures(ui: &Ui, streams: &[StreamReport]) {
+pub fn failures(ui: &Ui, streams: &[StreamReport]) {
     let mut shown: Vec<&Failure> = vec![];
     let mut waiting = vec![];
     for f in streams.iter().filter_map(|s| s.failure.as_ref().map(|f| (s, f))) {

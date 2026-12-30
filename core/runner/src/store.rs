@@ -15,7 +15,8 @@ const SCHEMA: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY,
     pipeline TEXT NOT NULL,
-    status TEXT NOT NULL,       -- running, succeeded, failed, cancelled, interrupted
+    status TEXT NOT NULL,       -- running, succeeded, failed, cancelled, interrupted,
+                                -- following, stopped
     started_at INTEGER NOT NULL, -- milliseconds since 1970
     finished_at INTEGER,
     error TEXT                  -- only if it failed as a whole
@@ -74,12 +75,16 @@ impl Drop for PipelineLock {
 pub struct RunRecord {
     pub id: String,
     pub pipeline: String,
-    /// `running`, `succeeded`, `failed`, `cancelled`, or `interrupted` if it was killed.
+    /// `running`, `succeeded`, `failed`, `cancelled`, or `interrupted` if it was killed. A run that
+    /// follows has a record for each round that did something. Its newest is `following`, which has
+    /// not done anything yet, and `stopped` once it was asked to stop.
     pub status: String,
     /// Milliseconds since 1970.
     pub started_at: i64,
+    /// While `following`, when it last looked for something new.
     pub finished_at: Option<i64>,
-    /// Why it failed as a whole. Failures of single streams are in [`StreamRecord`].
+    /// Why it failed as a whole, or what is in the way while `following`. Failures of single
+    /// streams are in [`StreamRecord`].
     pub error: Option<String>,
 }
 
@@ -240,12 +245,14 @@ impl Store {
         // By the order they were written in, since clocks may jump.
         let newest = "(SELECT max(rowid) FROM commits WHERE pipeline = ?1 AND \
                       status = 'committed' GROUP BY target)";
+        // One that follows may commit for months without anything new.
+        let rounds = "(SELECT id FROM runs WHERE pipeline = ?1 AND status = 'following')";
         let mut run = || {
             let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 &format!(
                     "DELETE FROM commits WHERE pipeline = ?1 AND status != 'pending' \
-                     AND run_id IN {old} AND rowid NOT IN {newest}"
+                     AND (run_id IN {old} OR run_id IN {rounds}) AND rowid NOT IN {newest}"
                 ),
                 params![pipeline, RUNS],
             )?;
@@ -271,7 +278,8 @@ impl Store {
     pub(crate) fn start_run(&self, run_id: &str, pipeline: &str) -> Result<()> {
         let run = || {
             self.db.execute(
-                "UPDATE runs SET status = 'interrupted' WHERE pipeline = ? AND status = 'running'",
+                "UPDATE runs SET status = 'interrupted' WHERE pipeline = ? AND status IN \
+                 ('running', 'following')",
                 [pipeline],
             )?;
             self.db.execute(
@@ -280,6 +288,12 @@ impl Store {
             )
         };
         run().map(drop).map_err(failed("recording the start"))
+    }
+
+    /// A run that follows has looked, and there was nothing new. `trouble` is what kept it from
+    /// looking.
+    pub(crate) fn looked(&self, run_id: &str, trouble: Option<&str>) -> Result<()> {
+        self.finish_run(run_id, "following", trouble)
     }
 
     pub(crate) fn finish_run(&self, run_id: &str, status: &str, error: Option<&str>) -> Result<()> {
@@ -402,13 +416,14 @@ impl Store {
     /// The newest runs of a pipeline, latest first.
     pub fn runs(&self, pipeline: &str, limit: u32) -> Result<Vec<RunRecord>> {
         let runs = self.recorded(pipeline, limit)?;
-        if runs.iter().all(|r| r.status != "running") || self.is_running(pipeline) {
+        let live = |r: &RunRecord| ["running", "following"].contains(&&*r.status);
+        if !runs.iter().any(live) || self.is_running(pipeline) {
             return Ok(runs);
         }
         // Read again, because it may have ended in between. It would have said so before letting go
         // of the lock, so now whatever still claims to run was killed.
         let mut runs = self.recorded(pipeline, limit)?;
-        for run in runs.iter_mut().filter(|r| r.status == "running") {
+        for run in runs.iter_mut().filter(|r| live(r)) {
             run.status = "interrupted".into();
         }
         Ok(runs)
@@ -605,6 +620,21 @@ mod tests {
         let all: u32 =
             store.db.query_row("SELECT count(*) FROM commits", [], |r| r.get(0)).unwrap();
         assert_eq!(all, RUNS + 5);
+
+        // One that follows commits without an end, and its old commits are not needed.
+        store.start_run("follows", "p").unwrap();
+        for chunk in 0..9 {
+            let targets = vec![("often".to_string(), 1, "{}".into())];
+            let (session, pipeline, run_id) = ("follows", "p", "follows");
+            let c = NewCommit { session, chunk, last: true, pipeline, run_id, targets };
+            store.begin_commit(&c).unwrap();
+            store.settle(session, chunk, Outcome::known(true)).unwrap();
+        }
+        store.looked("follows", None).unwrap();
+        store.prune("p").unwrap();
+        let mine = "SELECT count(*) FROM commits WHERE run_id = 'follows'";
+        assert_eq!(store.db.query_row(mine, [], |r| r.get::<_, u32>(0)).unwrap(), 1);
+        assert_eq!(store.pending("p").unwrap()[0].0, "doubt");
     }
 
     #[test]

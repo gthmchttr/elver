@@ -170,6 +170,13 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -e PG_URL my-elver ru
 ```
 `--user` lets it write to your directory, and makes the files yours.
 
+To [follow a source](cli.md#following), leave out `--rm` and let Docker start it again if it is killed.
+`docker stop` ends it in good order, with exit code 0:
+```sh
+docker run -d --restart on-failure --user "$(id -u):$(id -g)" -v "$PWD:/work" -e PG_URL \
+  my-elver run orders.yaml --follow
+```
+
 All images are in one package, because a new package on ghcr.io can start out private and only its
 owner can change that. To repeat an image, start the workflow by hand with the tag of the release.
 `docker/image.sh` lays out the files, `docker/smoke.sh` is the test.

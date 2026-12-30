@@ -3,6 +3,7 @@
 mod catalog;
 mod connectors;
 mod errors;
+mod follow;
 mod init;
 mod install;
 mod plan;
@@ -22,6 +23,7 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use ui::Ui;
 
 const FAILED: u8 = 1;
@@ -29,6 +31,8 @@ const FAILED: u8 = 1;
 const REFUSED: u8 = 2;
 /// What a shell reports for a program that Ctrl-C ended.
 const CANCELLED: u8 = 130;
+/// How far apart rounds begin, unless `--every` says something else.
+const EVERY: Duration = Duration::from_secs(10);
 
 const HELP: Styles = Styles::styled()
     .header(AnsiColor::Green.on_default().bold())
@@ -56,7 +60,7 @@ const HELP: Styles = Styles::styled()
   0    success
   1    something failed: a load, or reaching a system
   2    wrong command line, pipeline file or settings; nothing was loaded
-  130  cancelled by Ctrl-C or SIGTERM
+  130  cancelled by Ctrl-C or SIGTERM, which is a success for run --follow
 
 Connectors are programs named elver-connector-<name>. They are looked for next to
 elver, then in the directory ELVER_CONNECTORS names, then in PATH."
@@ -187,15 +191,26 @@ files come as JSON, one object on each line. They are saved with `errors: true`.
 \x1b[1;32mExamples:\x1b[0m
   elver run orders.yaml
   elver run orders.yaml --json > result.json
+  elver run orders.yaml --follow --every 1m      keeps loading what is new
   cat orders.csv | elver run load.yaml           from: { csv: { path: \"-\" } }
   elver run export.yaml | gzip > orders.csv.gz   to: { csv: { path: \"-\" } }
 
 Ctrl-C stops in good order; pressing it again quits at once. Either way the next
 run carries on correctly. Progress goes to stderr, the result to stdout.
-If the rows go to stdout, the result goes to stderr too.")]
+If the rows go to stdout, the result goes to stderr too.
+
+With --follow, every stream needs `read: resume` or a cursor. Trouble that may pass is
+waited for, and Ctrl-C or SIGTERM ends it with exit code 0.")]
     Run {
         /// The pipeline file
         file: PathBuf,
+        /// Go on loading what is new, until it is stopped
+        #[arg(long)]
+        follow: bool,
+        /// Least time between two looks for something new, such as 10s, 5m or 1h [default: 10s].
+        /// A destination of files or versions gets a new one each time there is something
+        #[arg(long, value_name = "TIME", requires = "follow", value_parser = follow::every)]
+        every: Option<Duration>,
         #[command(flatten)]
         state: State,
         #[command(flatten)]
@@ -358,12 +373,19 @@ fn execute(
             let pipeline = load(&file)?;
             Ok(errors::errors(ui, connectors, &pipeline, &stream, source.as_deref(), cancel)?)
         }
-        Command::Run { file, state, json } => {
+        Command::Run { file, follow, every, state, json } => {
+            if follow {
+                ui.one_line_each();
+            }
             let pipeline = load(&file)?;
             if stdio::used(&pipeline, Role::Sink) {
                 ui.leave_stdout();
             }
             let runner = runner(connectors, &pipeline, state_path(state.state, Some(&file))?)?;
+            if follow {
+                let how = (every.unwrap_or(EVERY), json.json);
+                return Ok(follow::follow(ui, connectors, runner, &pipeline, how, cancel)?);
+            }
             Ok(run::run(ui, connectors, &runner, &pipeline, json.json, cancel)?)
         }
         Command::Status { file, state, json } => {
@@ -491,7 +513,7 @@ fn failure_json(f: &Failure) -> Value {
 }
 
 fn print_json(ui: &Ui, value: &Value) -> bool {
-    ui.print(&format!("{value:#}\n"))
+    ui.print(&if ui.lines() { format!("{value}\n") } else { format!("{value:#}\n") })
 }
 
 pub fn label(id: &StreamId) -> String {

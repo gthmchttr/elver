@@ -1005,9 +1005,10 @@ impl Snapshot for Later {
     fn plan(&self, stream: usize, spec: &ReadSpec) -> Result<StreamPlan> {
         let relation = self.changes.relation(stream)?;
         let plan = plan(relation, &self.position.streams[stream].key, spec, self.generated)?;
-        // The changes of a table are one sequence.
+        // The changes of a table are one sequence. Without any, the sink need not stage them.
         let partition = Partition { index: 0, descriptor: Value::Null };
-        Ok(StreamPlan { partitions: vec![partition], ..plan })
+        let partitions = self.changes.has_any(stream)?.then_some(partition);
+        Ok(StreamPlan { partitions: partitions.into_iter().collect(), ..plan })
     }
 
     fn read(

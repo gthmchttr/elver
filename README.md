@@ -15,6 +15,7 @@ streams: all
 elver plan orders.yaml   # what it would do, and why
 elver run orders.yaml    # load
 ```
+From a table with a cursor or a log of changes, [`elver run --follow`](docs/cli.md#following) goes on loading what is new.
 
 - **One file is enough.** Elver chooses how to load each table and says why. Everything can be overridden.
 - **Never half finished.** Rows, position and receipt become visible in one commit. After a crash, run it again.

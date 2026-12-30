@@ -827,6 +827,11 @@ impl Changes {
         Ok(Self { streams, versions, spools, keys, db: Mutex::new(db) })
     }
 
+    pub fn has_any(&self, stream: usize) -> Result<bool> {
+        let spool = self.spools.get(stream).ok_or_else(|| Error::fatal("no such stream"))?;
+        Ok(spool.lock().map_err(|_| garbled())?.end() > 0)
+    }
+
     pub fn stream(&self, stream: usize) -> Result<&Stream> {
         self.streams.get(stream).ok_or_else(|| Error::fatal("no such stream"))
     }

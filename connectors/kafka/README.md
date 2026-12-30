@@ -25,7 +25,8 @@ streams:
   - public.orders: { as: orders, key: id, write: merge }
 ```
 
-A run reads what is there when it begins, and ends. Run it as often as you need new rows.
+A run reads what is there when it begins, and ends. Run it as often as you need new rows, or let
+[`elver run --follow`](../../docs/cli.md#following) go on.
 
 ## Connection
 

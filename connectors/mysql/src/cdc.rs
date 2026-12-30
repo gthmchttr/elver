@@ -819,9 +819,11 @@ impl Snapshot for Later {
     fn plan(&self, stream: usize, spec: &ReadSpec) -> Result<StreamPlan> {
         let source = self.changes.stream(stream)?;
         let plan = plan(source, &source.relation.identity().unwrap_or_default(), spec)?;
-        // One after the other, because the order of changes counts.
+        // One after the other, because the order of changes counts. Without any, the sink need not
+        // stage them.
         let whole = Partition { index: 0, descriptor: Value::Null };
-        Ok(StreamPlan { partitions: vec![whole], ..plan })
+        let partitions = self.changes.has_any(stream)?.then_some(whole);
+        Ok(StreamPlan { partitions: partitions.into_iter().collect(), ..plan })
     }
 
     fn read(

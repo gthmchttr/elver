@@ -750,8 +750,130 @@ fn terminal(p: &Place, args: &[&str], width: u16, env: &[(&str, &str)]) -> Strin
         }
         String::from_utf8(all).unwrap()
     });
+    if args.contains(&"--follow") {
+        wait_for(|| p.loaded() > 0);
+        std::thread::sleep(Duration::from_millis(500));
+        kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    }
     finish(child).code(0);
     reader.join().unwrap()
+}
+
+const FOLLOW: &str = "streams: [t: { read: { cursor: at }, write: append }]";
+
+#[test]
+fn following_goes_on_until_it_is_stopped() {
+    for (how, as_json) in [(Signal::INT, false), (Signal::TERM, true)] {
+        let p = Place::new(5);
+        p.pipeline(0, FOLLOW);
+        let mut args = vec!["run", "p.yaml", "--follow", "--every", "1s"];
+        args.extend(as_json.then_some("--json"));
+        let child = p.start(&args);
+        wait_for(|| p.loaded() == 5);
+        p.source(8, |i| format!("v{i}"));
+        wait_for(|| p.loaded() == 8);
+        let status = || p.elver(&["status", "p.yaml"]).code(0).out;
+        wait_for(|| status().starts_with("p: following, last looked just now"));
+        let looked = p.elver(&["status", "--json"]).json()["pipelines"][0]["runs"][0].clone();
+        assert!(looked["looked_at"].is_string() && looked["finished_at"].is_null(), "{looked}");
+        signal(&child, how);
+        let said = finish(child).code(0);
+        p.nothing_left();
+        has(&status(), &["p: stopped", "succeeded"]);
+        if as_json {
+            let lines: Vec<Value> =
+                said.out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            let of = |i: usize| (lines[i]["status"].as_str().unwrap(), lines[i]["rows"].as_u64());
+            assert_eq!(lines.len(), 3);
+            assert_eq!([of(0), of(1)], [("succeeded", Some(5)), ("succeeded", Some(3))]);
+            assert_eq!((of(2), &lines[2]["rounds"]), (("stopped", Some(8)), &json!(2)));
+            assert_eq!(lines[1]["streams"][0]["target"], "t");
+        } else {
+            has(&said.err, &["following t\n", "5 rows in 0", ": t 5\n", ": t 3\n", "Stopping."]);
+            assert_eq!(said.err.lines().count(), 5, "{}", said.err);
+            has(&said.out, &["Stopped. 8 rows in 2 rounds, "]);
+        }
+    }
+}
+
+#[test]
+fn following_can_be_stopped_in_a_load_and_at_once() {
+    let p = Place::new(3000);
+    p.pipeline(20, FOLLOW);
+    let child = p.start(&["run", "p.yaml", "--follow"]);
+    wait_for(|| p.left().len() == 3 && p.path("b/target.lock").exists());
+    std::thread::sleep(Duration::from_millis(700));
+    signal(&child, Signal::TERM);
+    has(&finish(child).code(0).out, &["Stopped. 0 rows in 0 rounds"]);
+    p.nothing_left();
+    assert_eq!(p.loaded(), 0);
+
+    p.pipeline(0, FOLLOW);
+    p.fault("b", "commit_hang_before");
+    let mut child = p.start(&["run", "p.yaml", "--follow"]);
+    let file = p.path("b/fault-commit_hang_before");
+    wait_for(|| std::fs::read_to_string(&file).is_ok_and(|n| n == "0"));
+    signal(&child, Signal::INT);
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("Stopping.") {
+        line.clear();
+        assert_ne!(err.read_line(&mut line).unwrap(), 0, "it ended without saying so");
+    }
+    signal(&child, Signal::INT);
+    finish(child).code(130);
+    p.nothing_left();
+}
+
+#[test]
+fn following_says_what_it_refuses_and_why_it_ends() {
+    let p = Place::new(3);
+    let said = p.elver(&["run", "p.yaml", "--follow"]).code(2);
+    has(&said.err, &["cannot be followed: t", "cursor: <column>", "destination changed: no"]);
+    let said = p.elver(&["run", "p.yaml", "--follow", "--json"]).code(2);
+    assert_eq!((said.out.lines().count(), &said.json()["status"]), (1, &json!("failed")));
+    has(&p.elver(&["run", "p.yaml", "--every", "5s"]).code(2).err, &["--follow"]);
+    has(&p.elver(&["run", "p.yaml", "--follow", "--every", "5"]).code(2).err, &["at least 1s"]);
+
+    p.pipeline(0, FOLLOW);
+    p.source(3, |i| if i == 1 { "BAD".into() } else { "good".into() });
+    let said = p.elver(&["run", "p.yaml", "--follow"]).code(1);
+    has(&said.err, &["failed: t: ", "max_rejected"]);
+    has(&said.out, &["Failed. 0 rows in 1 round, "]);
+    let said = p.elver(&["run", "p.yaml", "--follow", "--json"]).code(1);
+    let last: Value = serde_json::from_str(said.out.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        (&last["status"], &last["problems"][0]["class"]),
+        (&json!("failed"), &json!("bad_rows"))
+    );
+}
+
+#[test]
+fn trouble_while_following_is_said() {
+    let p = Place::new(3);
+    p.pipeline(0, FOLLOW);
+    p.fault("a", "check");
+    p.fault("b", "commit_transient");
+    let child = p.start(&["run", "p.yaml", "--follow", "--json"]);
+    wait_for(|| p.loaded() == 3);
+    // Others may use the target while it waits for the next round.
+    let lock = std::fs::File::open(p.path("b/target.lock")).unwrap();
+    wait_for(|| lock.try_lock().is_ok());
+    drop(lock);
+    signal(&child, Signal::TERM);
+    let said = finish(child).code(0);
+    has(&said.err, &["injected check. Trying again in 1.0 s", "t: sink table: injected commit"]);
+    let first: Value = serde_json::from_str(said.out.lines().next().unwrap()).unwrap();
+    assert_eq!(first["warnings"].as_array().unwrap().len(), 2, "{first}");
+}
+
+#[test]
+fn a_terminal_shows_one_line_while_following() {
+    let p = Place::new(5);
+    p.pipeline(0, FOLLOW);
+    let text = terminal(&p, &["run", "p.yaml", "--follow"], 100, &[]);
+    has(&text, &["\x1b[2K5 rows so far, the last 0:00 ago  waiting", "Stopped\x1b[0m. 5 rows"]);
+    assert!(!text.contains("following"), "{text}");
 }
 
 #[test]

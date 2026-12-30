@@ -11,6 +11,7 @@ mod load;
 mod memory;
 mod plan;
 mod process;
+mod rounds;
 pub mod stdio;
 mod store;
 
@@ -29,6 +30,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stdio::{Input, Stdio};
+use store::PipelineLock;
 
 /// Finds the program for a connector's short name.
 pub type Find = Box<dyn Fn(&str) -> Result<Command> + Send + Sync>;
@@ -39,6 +41,8 @@ pub struct Runner {
     pub state: PathBuf,
     pub tuning: Tuning,
     stdio: Stdio,
+    /// This is not a single run.
+    follows: bool,
 }
 
 /// Not in the pipeline file, because the defaults should suit everyone.
@@ -102,7 +106,12 @@ pub enum Event {
         stream: String,
         message: String,
     },
+    /// Of a run that follows, only for streams with something new.
     Finished(StreamReport),
+    /// A run that follows has ended a round, with these streams that had something new.
+    Round(Report),
+    /// The same, but there was nothing.
+    NothingNew,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +171,7 @@ impl Runner {
             state: state.into(),
             tuning: Tuning::default(),
             stdio: Stdio::default(),
+            follows: false,
         }
     }
 
@@ -187,16 +197,7 @@ impl Runner {
         cancel: &Cancel,
         events: &mut dyn FnMut(Event),
     ) -> Result<Report, Vec<Failure>> {
-        let mut store = Store::open(&self.state).map_err(whole)?;
-        let _lock = store.lock(&pipeline.name).map_err(|e| {
-            let next = "wait for the other run to end, or stop it";
-            whole(e).into_iter().map(|f| f.next(next)).collect::<Vec<_>>()
-        })?;
-        let id = new_id().map_err(whole)?;
-        store.start_run(&id, &pipeline.name).map_err(whole)?;
-        if let Err(e) = store.prune(&pipeline.name) {
-            events(Event::Warning { stream: pipeline.name.clone(), message: e.message });
-        }
+        let (store, _lock, id) = self.begin(pipeline, events)?;
         let ready = LaneDir::new().map_err(whole).and_then(|lanes| {
             Ok((lanes, self.prepare(pipeline, &store, cancel, events, Input::Take)?))
         });
@@ -225,6 +226,8 @@ impl Runner {
             lanes: lanes.path(),
             counter: 0,
             moved: 0,
+            memory: None,
+            turn_ends: None,
         };
         let mut streams = vec![];
         for unit in &plan.units {
@@ -247,6 +250,25 @@ impl Runner {
         };
         run.end(status);
         Ok(report)
+    }
+
+    /// Records a run, which no other of this pipeline may be beside.
+    fn begin(
+        &self,
+        pipeline: &Pipeline,
+        events: &mut dyn FnMut(Event),
+    ) -> Result<(Store, PipelineLock, String), Vec<Failure>> {
+        let mut store = Store::open(&self.state).map_err(whole)?;
+        let lock = store.lock(&pipeline.name).map_err(|e| {
+            let next = "wait for the other run to end, or stop it";
+            whole(e).into_iter().map(|f| f.next(next)).collect::<Vec<_>>()
+        })?;
+        let id = new_id().map_err(whole)?;
+        store.start_run(&id, &pipeline.name).map_err(whole)?;
+        if let Err(e) = store.prune(&pipeline.name) {
+            events(Event::Warning { stream: pipeline.name.clone(), message: e.message });
+        }
+        Ok((store, lock, id))
     }
 
     fn prepare(
@@ -318,16 +340,31 @@ impl Runner {
             }
         };
         pipeline.storage_is_used([pair.source.info(), pair.sink.info()]).map_err(whole)?;
-        let found = match pair.source.call(Request::Discover, &patience).map_err(whole)? {
+        self.plan_with(pipeline, store, pair, &|_| false, &patience)
+    }
+
+    /// Asks what the source holds now, and looks at the targets of units that are not `known`.
+    fn plan_with(
+        &self,
+        pipeline: &Pipeline,
+        store: &Store,
+        pair: Pair,
+        known: &dyn Fn(&Unit) -> bool,
+        patience: &Patience,
+    ) -> Result<(Plan, Pair), Vec<Failure>> {
+        let found = match pair.source.call(Request::Discover, patience).map_err(whole)? {
             Response::Streams { streams } => streams,
             other => return pair.source.unexpected(&other).map_err(whole),
         };
         let mut plan =
             plan::plan(pipeline, pair.source.info(), pair.sink.info(), &found, &self.tuning)?;
+        if self.follows {
+            rounds::goes_on(&plan, pair.source.capabilities())?;
+        }
 
         let mut problems = vec![];
-        for unit in &mut plan.units {
-            if let Err(e) = look_at_targets(pipeline, store, &pair, unit, &patience) {
+        for unit in plan.units.iter_mut().filter(|u| !known(u)) {
+            if let Err(e) = look_at_targets(pipeline, store, &pair, unit, self.follows, patience) {
                 problems.push(Failure::early(Some(&unit.label()), e));
             }
         }
@@ -346,6 +383,7 @@ fn look_at_targets(
     store: &Store,
     pair: &Pair,
     unit: &mut Unit,
+    follows: bool,
     patience: &Patience,
 ) -> Result<()> {
     // Any other name would clear away an unfinished replace.
@@ -369,6 +407,9 @@ fn look_at_targets(
         Err(e) => return Err(e),
     };
     if targets.iter().any(|t| t.at_most_once) {
+        if follows {
+            return Err(rounds::no_record());
+        }
         once(unit)?;
     }
     let mut starts = load::starts(store, pipeline, unit, &targets, &former)?;

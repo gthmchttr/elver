@@ -53,6 +53,7 @@ pub enum Request {
     Stdio {
         path: PathBuf,
     },
+    /// May come again between two loads. Then whatever is open or locked is let go first.
     Configure {
         role: Role,
         config: Value,
@@ -476,7 +477,7 @@ pub struct Rejected {
     pub samples: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CursorBounds {
     pub max: Option<CursorValue>,
     /// True only if the source enforces uniqueness.

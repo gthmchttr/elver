@@ -579,6 +579,11 @@ impl Changes {
         })
     }
 
+    pub fn has_any(&self, stream: usize) -> Result<bool> {
+        let spool = self.spools.get(stream).ok_or_else(|| Error::fatal("no such stream"))?;
+        Ok(spool.lock().map_err(|_| garbled())?.end() > 0)
+    }
+
     pub fn relation(&self, stream: usize) -> Result<&Relation> {
         self.relations.get(stream).ok_or_else(|| Error::fatal("no such stream"))
     }

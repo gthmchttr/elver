@@ -292,6 +292,13 @@ impl Pair {
         self.sink.in_the_way(self.source.in_the_way(e))
     }
 
+    /// Makes both let go of everything they have open, know or have locked, without ending them.
+    pub fn renew(self, pipeline: &Pipeline, names: &Names, patience: &Patience) -> Result<Self> {
+        self.source.configure(Role::Source, pipeline, names, patience)?;
+        self.sink.configure(Role::Sink, pipeline, names, patience)?;
+        Ok(self)
+    }
+
     /// Lets both finish on their own, as nothing is going on.
     pub fn close(self) {
         self.source.close();
