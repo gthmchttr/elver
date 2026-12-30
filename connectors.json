@@ -111,7 +111,61 @@
     }
    }
   ],
+  "frankfurter": [
+   {
+    "version": "0.0.1",
+    "tag": "frankfurter-v0.0.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-frankfurter-0.0.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "aa8b83e4d4688c77531911a9a26375b6ba34906deb5c4be9c883c78a4a9f021c"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-frankfurter-0.0.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "38581041f6085eb99be43b0ce283a124dba9bb04016842d387f7e2129b43e8a9"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-frankfurter-0.0.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "b60be2d238e2441040a9e1ace6348435a4a1279127e7e4c9d525f47ac360c5ec"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-frankfurter-0.0.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c1c5de258e9e01e047d5c2385b3be43d57b0c27024628d3cb74b9147e75e34e6"
+     }
+    }
+   }
+  ],
   "json": [
+   {
+    "version": "0.1.1",
+    "tag": "json-v0.1.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-json-0.1.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "c8fa2bf176cebaa9552f6e2d7a6097fcaed75b52de6ec6fb5b5d931b94d5d807"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-json-0.1.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "0c1257dc75f2e1b6c2e4dbb8ec1963dd6d9919b9d4b5c8b66ac681c5f6226418"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-json-0.1.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "0d5044b4de173da51f24da7a5c0bd9925fba2d40a52ac9e9a757f6e54ee6b14b"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-json-0.1.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "617ddd29f5f6bb8183c585dae61366e21e7abad84d579c0d594a82c749dcb2d8"
+     }
+    }
+   },
    {
     "version": "0.1.0",
     "tag": "json-v0.1.0",
@@ -139,7 +193,61 @@
     }
    }
   ],
+  "lines": [
+   {
+    "version": "0.1.0",
+    "tag": "lines-v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-lines-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "6fe602d14d5dff03fbd20a20be7af4451689de2806c1194915d90d1c423ae2f9"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-lines-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "edc17827c4fd62383ba08a2dc93362a87a034c6d99feb53d2de4577920bef7b3"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-lines-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "ae30a64d3cc02a3f86e8120644b41046d43ab1582426605bb9c4f580540192bb"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-lines-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "04398c0c9e753fefe6e3163412a60cf6233694c27c08daded33c36c10ba8f4a0"
+     }
+    }
+   }
+  ],
   "mysql": [
+   {
+    "version": "0.1.1",
+    "tag": "mysql-v0.1.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-mysql-0.1.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "ebfb9869e55ad49ed70ee7d06c3681cb348d5c8461653e138e6e047b43ef96bb"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-mysql-0.1.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "2fea284237fb23d9f5f20e7b4f9618af9fc46355dbe5d0aaa39d9bed93d75559"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-mysql-0.1.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "3fc3712598939bbc161ea45939ac640d5780c52ae1fd5ae75bf1cdf0616447c0"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-mysql-0.1.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "bd51ce05cedbcb87ded224d3ae86c7923e72ba084ff1aca7fa07959ad5a63d3a"
+     }
+    }
+   },
    {
     "version": "0.1.0",
     "tag": "mysql-v0.1.0",
@@ -163,6 +271,34 @@
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-mysql-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "540a5001b85ed0a3c7ac26d35b8d56046fbf4c40d7a84765fb8e2f67ccdebb26"
+     }
+    }
+   }
+  ],
+  "nager": [
+   {
+    "version": "0.0.1",
+    "tag": "nager-v0.0.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-nager-0.0.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "051be8a90366dab64bcea1b9176390f481e93c31f13aea69800bd25c2ee35b65"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-nager-0.0.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fdbf8114332e021c5f2b54c9214dc369dd768edbb2541b34670e9d0adde2a05c"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-nager-0.0.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "cc043ce7e569c32e66c6c22c7ed883adb00d0a09901a61faad2daf25bc0acee5"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-nager-0.0.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "9ce18c4f952c2a893c1033f313bbc69bb33b8db09cc21c5085e8a1dbf566e14b"
      }
     }
    }
