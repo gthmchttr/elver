@@ -413,7 +413,7 @@ const PROGRAM: &str = concat!("elver-connector-avro ", env!("CARGO_PKG_VERSION")
 
 /// Compresses the rows of a block in place.
 pub fn compress(codec: Codec, data: &mut Vec<u8>) -> Result<()> {
-    codec.library().compress(data).map_err(crate::failed)
+    codec.library().compress(data).map_err(elver_avro::failed)
 }
 
 /// The rows of a block, decompressed.

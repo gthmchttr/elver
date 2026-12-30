@@ -2,9 +2,8 @@
 
 use crate::config::{Shape, ENDINGS};
 use crate::geo;
-use elver_files::escape::quoted;
 use elver_files::input::bad;
-use elver_files::json::parse::{valid, Kind, Parser};
+use elver_files::json::write::{columns, nonfinite, object, value, Part};
 use elver_files::text;
 use elver_files::write::{Cells, Target};
 use elver_sdk::arrow::record_batch::RecordBatch;
@@ -18,64 +17,6 @@ pub struct Format {
     pub geometry: String,
 }
 
-fn is_number(text: &str) -> bool {
-    let ended = format!("{text} ");
-    let mut p = Parser { buf: ended.as_bytes(), pos: 0 };
-    p.value().is_ok_and(|v| v.kind == Kind::Number) && p.pos == text.len()
-}
-
-fn nonfinite(cells: &Cells, row: usize) -> Option<&'static [u8]> {
-    let value = match cells {
-        Cells::Float32(a) | Cells::Widened(a) => f64::from(a.value(row)),
-        Cells::Float64(a) => a.value(row),
-        _ => return None,
-    };
-    if value.is_nan() {
-        Some(b"\"NaN\"")
-    } else if value.is_infinite() {
-        Some(if value > 0.0 { b"\"Infinity\"" } else { b"\"-Infinity\"" })
-    } else {
-        None
-    }
-}
-
-/// Appends a value that is not null.
-fn value(cells: &Cells, ty: &ColumnType, row: usize, out: &mut Vec<u8>) -> Result<()> {
-    match cells {
-        Cells::Text(a) => {
-            let text = a.value(row);
-            match ty {
-                ColumnType::Json => {
-                    if !valid(text) {
-                        return Err(bad("a value of a json column is not valid JSON"));
-                    }
-                    // Only between values, as inside text a line break is always escaped.
-                    let one_line = |b| if matches!(b, b'\n' | b'\r') { b' ' } else { b };
-                    out.extend(text.bytes().map(one_line));
-                }
-                ColumnType::NumericText if is_number(text) => out.extend(text.as_bytes()),
-                _ => quoted(text.as_bytes(), out),
-            }
-        }
-        // Twice the digits, and a backslash that needs another.
-        Cells::Binary(_) => {
-            out.extend(b"\"\\");
-            cells.show(row, b'T', out)?;
-            out.push(b'"');
-        }
-        Cells::Date(_) | Cells::Time(_) | Cells::Timestamp(..) | Cells::Uuid(_) => {
-            out.push(b'"');
-            cells.show(row, b'T', out)?;
-            out.push(b'"');
-        }
-        _ => match nonfinite(cells, row) {
-            Some(name) => out.extend(name),
-            None => cells.show(row, b'T', out)?,
-        },
-    }
-    Ok(())
-}
-
 impl Format {
     /// Rows as GeoJSON features. The geometry column holds the geometry object as JSON, a
     /// column called `id` becomes the feature id, and every other column is a property.
@@ -87,15 +28,7 @@ impl Format {
         out: &mut Vec<u8>,
         mut full: impl FnMut(&mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
-        let mut keys = vec![];
-        for name in names {
-            let mut key = vec![];
-            quoted(name.as_bytes(), &mut key);
-            key.push(b':');
-            keys.push(key);
-        }
-        let columns: Vec<_> =
-            targets.iter().map(|t| Cells::of(t, batch)).zip(targets).zip(&keys).collect();
+        let columns = columns(names, batch, targets);
         let geometry = names.iter().position(|n| *n == self.geometry);
         if geometry.is_none() && self.geometry != "geometry" {
             let why = format!("geometry names column {:?}, which is not loaded", self.geometry);
@@ -108,28 +41,28 @@ impl Format {
             }
             out.extend(b"{\"type\":\"Feature\"");
             if let Some(at) = id {
-                let ((cells, target), _) = &columns[at];
+                let Part { cells, ty, .. } = &columns[at];
                 if !cells.is_null(row) {
                     out.extend(b",\"id\":");
-                    feature_id(cells, &target.ty, row, out)?;
+                    feature_id(cells, ty, row, out)?;
                 }
             }
             out.extend(b",\"geometry\":");
             match geometry {
                 Some(at) => {
-                    let ((cells, target), _) = &columns[at];
-                    geometry_value(cells, &target.ty, &self.geometry, row, out)?;
+                    let Part { cells, ty, .. } = &columns[at];
+                    geometry_value(cells, ty, &self.geometry, row, out)?;
                 }
                 None => out.extend(b"null"),
             }
             out.extend(b",\"properties\":{");
             let mut brace = b'\0';
-            for (at, ((cells, target), key)) in columns.iter().enumerate() {
+            for (at, Part { cells, ty, key }) in columns.iter().enumerate() {
                 if Some(at) == geometry || Some(at) == id {
                     continue;
                 }
                 let null = cells.is_null(row);
-                if null && target.ty == ColumnType::Json {
+                if null && **ty == ColumnType::Json {
                     continue;
                 }
                 if brace != b'\0' {
@@ -140,7 +73,7 @@ impl Format {
                 if null {
                     out.extend(b"null");
                 } else {
-                    value(cells, &target.ty, row, out)?;
+                    value(cells, ty, row, out)?;
                 }
             }
             out.extend(b"}}");
@@ -247,36 +180,12 @@ impl text::Format for Format {
         if self.shape == Shape::Geojson {
             return self.feature_rows(names, batch, targets, out, full);
         }
-        let mut keys = vec![];
-        for name in names {
-            let mut key = vec![];
-            quoted(name.as_bytes(), &mut key);
-            key.push(b':');
-            keys.push(key);
-        }
-        let columns: Vec<_> =
-            targets.iter().map(|t| Cells::of(t, batch)).zip(targets).zip(&keys).collect();
+        let columns = columns(names, batch, targets);
         for row in 0..batch.num_rows() {
             if !out.is_empty() {
                 out.extend(self.between());
             }
-            let mut brace = b'{';
-            for ((cells, target), key) in &columns {
-                let null = cells.is_null(row);
-                // `"key": null` is the JSON value null, which is something else.
-                if null && target.ty == ColumnType::Json {
-                    continue;
-                }
-                out.push(brace);
-                brace = b',';
-                out.extend_from_slice(key);
-                if null {
-                    out.extend(b"null");
-                } else {
-                    value(cells, &target.ty, row, out)?;
-                }
-            }
-            out.extend(if brace == b'{' { &b"{}"[..] } else { b"}" });
+            object(&columns, row, out)?;
             if self.shape == Shape::Lines {
                 out.push(b'\n');
             }

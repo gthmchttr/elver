@@ -561,6 +561,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "elver-avro"
+version = "0.1.0"
+dependencies = [
+ "apache-avro",
+ "elver-files",
+ "elver-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "elver-cloud"
 version = "0.0.1"
 dependencies = [
@@ -582,6 +593,7 @@ name = "elver-connector-avro"
 version = "0.1.0"
 dependencies = [
  "apache-avro",
+ "elver-avro",
  "elver-cloud",
  "elver-files",
  "elver-sdk",

@@ -3,8 +3,8 @@
 //! said it holds.
 
 use crate::decode::{Compile, Node, Types};
-use crate::ocf::bad;
 use apache_avro::Schema;
+use elver_files::input::bad;
 use elver_files::typed::Nanoseconds;
 use elver_sdk::protocol::{ColumnType, Field};
 use elver_sdk::{Error, ErrorClass, Result};
@@ -17,7 +17,7 @@ pub struct Columns {
     pub types: Types,
     pub fields: Vec<Field>,
     /// The place of the rows' record in `types`.
-    root: usize,
+    pub root: usize,
 }
 
 impl Columns {

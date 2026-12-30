@@ -251,7 +251,8 @@ pub fn names(value: &Value) -> Option<Vec<String>> {
     }
 }
 
-fn types(value: &Value) -> Result<PerStream<ColumnType>> {
+/// The setting `types`.
+pub fn types(value: &Value) -> Result<PerStream<ColumnType>> {
     let shape = || Error::config("types must look like {price: \"decimal(12,2)\"}");
     let ty = |column: &str, name: &Value| {
         let ty = ColumnType::parse(name.as_str().ok_or_else(shape)?);
@@ -270,7 +271,8 @@ fn types(value: &Value) -> Result<PerStream<ColumnType>> {
     Ok(out)
 }
 
-fn key(value: &Value) -> Result<PerStream<()>> {
+/// The setting `key`.
+pub fn key(value: &Value) -> Result<PerStream<()>> {
     let shape = || Error::config("key must be a column, a list of columns, or {stream: [column]}");
     let columns = |v: &Value| -> Result<Vec<(String, ())>> {
         Ok(names(v).ok_or_else(shape)?.into_iter().map(|n| (n, ())).collect())

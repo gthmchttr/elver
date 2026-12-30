@@ -51,6 +51,11 @@ pub trait Harness: Sync {
     fn widens(&self) -> bool {
         true
     }
+    /// Why the check with this name asks for something that the system does in another way, which no
+    /// feature names. The connector's own tests must check that way, and the report has the reason.
+    fn differs(&self, _check: &str) -> Option<String> {
+        None
+    }
 }
 
 /// One change to a source table. Rows are complete; a delete only needs its key columns to match.
@@ -286,6 +291,9 @@ fn run_case(
     let limits = &info.capabilities.limits;
     if let Some(l) = case.needs.iter().find_map(|f| limits.iter().find(|l| l.feature == *f)) {
         return Outcome::Limit(l.reason.clone());
+    }
+    if let Some(why) = harness.differs(case.name) {
+        return Outcome::NotTested(why);
     }
     // Short, because socket paths are limited to about 100 bytes.
     let dir = match tempfile::Builder::new().prefix("elv").tempdir() {

@@ -9,12 +9,13 @@
 //! - `source`: reading, from one view that is fetched when it is opened.
 
 pub mod api;
-mod client;
+pub mod client;
 mod pages;
 mod parts;
 mod source;
 
 pub use elver_sdk::serve;
+pub use reqwest::Url;
 pub use source::Web;
 
 use chrono::{Datelike, Utc};

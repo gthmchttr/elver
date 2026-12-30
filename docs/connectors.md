@@ -96,7 +96,7 @@ fn conformance() {
 }
 ```
 
-- `reads_as` says how the system presents a type it does not have, and `cannot_hold` which values it cannot store at all. If a situation can never arise, return `Staged::Impossible` with the reason. The report lists all of these, so a reviewer sees every exception.
+- `reads_as` says how the system presents a type it does not have, and `cannot_hold` which values it cannot store at all. If a situation can never arise, return `Staged::Impossible` with the reason. `differs` names a check that asks for something the system does in another way, with the reason; the connector's own tests then check that way. The report lists all of these, so a reviewer sees every exception.
 - A failure prints a seed. Repeat it with `ELVER_CONFORMANCE_SEED=<seed>`; `Options::only` runs single checks.
 - `ELVER_CONFORMANCE_ROUNDS` sets how often each crash test kills the connector: 12 by default, 1,000 before a release.
 - The suite tests what all systems share. Add your own tests for what only yours has: its types, its odd file formats, its locks.

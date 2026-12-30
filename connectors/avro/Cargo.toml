@@ -15,6 +15,7 @@ unsafe_code = "forbid"
 
 [dependencies]
 apache-avro = { version = "0.23.0", default-features = false, features = ["snappy", "xz", "zstandard"] }
+elver-avro = { path = "../../core/avro" }
 elver-files = { path = "../../core/files", features = ["typed"] }
 elver-sdk = { path = "../../core/sdk" }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
@@ -24,6 +25,9 @@ zstd = "0.14.6"
 
 # The tests move a lot of rows, and these are slow at it without.
 [profile.dev.package.elver-connector-avro]
+opt-level = 1
+# Without, a value may also nest deeper than the stack of a debug build reaches.
+[profile.dev.package.elver-avro]
 opt-level = 1
 [profile.dev.package.apache-avro]
 opt-level = 1

@@ -1,6 +1,7 @@
 //! JSON: which columns there are, and values as exactly what they say.
 
 pub mod parse;
+pub mod write;
 
 use crate::escape::unescape;
 use crate::source::Guess;

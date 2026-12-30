@@ -41,8 +41,8 @@ jobs:
         include:
           - { os: ubuntu-latest, rust: stable }
           # The oldest supported. What works with files needs 1.95, as object_store does.
-          - { os: ubuntu-latest, rust: "1.89", crates: "--workspace --exclude elver-cloud --exclude elver-files --exclude elver-lake --exclude elver-testkit-cloud --exclude elver-web" }
-          - { os: ubuntu-latest, rust: "1.95", crates: "--package elver-cloud --package elver-files --package elver-lake --package elver-testkit-cloud --package elver-web" }
+          - { os: ubuntu-latest, rust: "1.89", crates: "--workspace --exclude elver-avro --exclude elver-cloud --exclude elver-files --exclude elver-lake --exclude elver-testkit-cloud --exclude elver-web" }
+          - { os: ubuntu-latest, rust: "1.95", crates: "--package elver-avro --package elver-cloud --package elver-files --package elver-lake --package elver-testkit-cloud --package elver-web" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:

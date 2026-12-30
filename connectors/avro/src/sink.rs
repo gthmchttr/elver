@@ -3,8 +3,8 @@
 //! result back with the library and with an independent implementation.
 
 use crate::config::{Codec, ENDINGS};
-use crate::convert::{self, Cell};
 use crate::ocf;
+use elver_avro::convert::{self, Cell};
 use elver_files::out::Out;
 use elver_files::sink::{self, Input as From, Part};
 use elver_files::write::{Cells, Target};

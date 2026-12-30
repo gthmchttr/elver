@@ -1,8 +1,6 @@
 //! Avro files as a source and a sink. See README.md for how files and streams belong together.
 
 mod config;
-mod convert;
-mod decode;
 mod ocf;
 mod sink;
 mod source;
@@ -10,7 +8,7 @@ mod source;
 use elver_files::settings::{Find, Place, Writing};
 use elver_files::typed::{Files, Nanoseconds};
 use elver_sdk::protocol::Capabilities;
-use elver_sdk::{Config, Connector, Error, Result, Sink, Source};
+use elver_sdk::{Config, Connector, Result, Sink, Source};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -43,19 +41,5 @@ impl Connector for Avro {
     }
     fn saved(&self, config: &Config) -> Result<Box<dyn Source>> {
         self.source(&Place::saved(config, &config::ENDINGS)?)
-    }
-}
-
-/// An error of the Avro library where no file of the user's is at fault.
-fn failed(e: apache_avro::Error) -> Error {
-    Error::fatal(e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn library_errors_are_fatal() {
-        let e = apache_avro::Schema::parse_str("nope").unwrap_err();
-        assert_eq!(super::failed(e).class, elver_sdk::ErrorClass::Fatal);
     }
 }

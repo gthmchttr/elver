@@ -1,13 +1,14 @@
 //! Testing connectors from the outside: the [`conformance`] suite that judges them, and [`Load`],
 //! a minimal, strict load driver. The real runner adds retries, chunking and persistent state on
 //! top of the same sequence. A connector's own tests take [`driver`] for single steps, [`files`] if
-//! it is for files, and [`text`] to write and read values.
+//! it is for files, and [`text`] and [`json`](mod@json) to write and read values.
 
 pub mod conformance;
 pub mod data;
 pub mod driver;
 pub mod errors;
 pub mod files;
+pub mod json;
 pub mod peer;
 pub mod text;
 
