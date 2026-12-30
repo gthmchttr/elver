@@ -197,6 +197,32 @@
   ],
   "postgres": [
    {
+    "version": "0.1.1",
+    "tag": "postgres-v0.1.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-postgres-0.1.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "bdc7e237f03d2cac1b844a547eefa8d156033c3575624bc65c9c020ab4d605c5"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-postgres-0.1.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e94108f54475a74f1ca9000410995bbe822fde4c8421c0bf695c08806b7aec4a"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-postgres-0.1.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "42ea95ed3b697e21e0e8fde9f72ca75be828348082df809022464e47b2ce8e02"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-postgres-0.1.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "fd3ff187ce955446d4fc10e967216e9cd230ca9ac1e79cc0b86277834e058698"
+     }
+    }
+   },
+   {
     "version": "0.1.0",
     "tag": "postgres-v0.1.0",
     "protocol": {
@@ -224,6 +250,32 @@
    }
   ],
   "sqlite": [
+   {
+    "version": "0.1.1",
+    "tag": "sqlite-v0.1.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-sqlite-0.1.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "44be07829644c5ec67e65a6afa20fdf4ebf5780d021a58cba27319e818c0eaa5"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-sqlite-0.1.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "f0b2f71d8a2ca685308ef292c03f9222988a3592d283f41ef24c7955b3d1ca3d"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-sqlite-0.1.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "0e9abb77d3073ce051e1165a758cf9d7b62b969673622ee11b3800e653b64322"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-sqlite-0.1.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "05c6b887b5d48c65ccb39b2cbaed9a52df7aa31a1322e15cd9aec1727d6c7774"
+     }
+    }
+   },
    {
     "version": "0.1.0",
     "tag": "sqlite-v0.1.0",
