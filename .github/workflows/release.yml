@@ -16,6 +16,7 @@ on:
           - avro
           - clickhouse
           - csv
+          - delta
           - duckdb
           - excel
           - frankfurter

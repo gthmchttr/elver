@@ -1,0 +1,2 @@
+{"commitInfo":{"timestamp":1798596942646,"operation":"ADD FEATURE","operationParameters":{"name":"[\"domainMetadata\",\"deletionVectors\"]"},"engineInfo":"delta-rs:py-1.7.0","txnId":"99c7ea78-65aa-4e4c-9e9e-250eb985f44f","clientVersion":"delta-rs.py-1.7.0"}}
+{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["timestampNtz","deletionVectors"],"writerFeatures":["invariants","appendOnly","timestampNtz","deletionVectors","domainMetadata"]}}

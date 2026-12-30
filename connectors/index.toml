@@ -29,6 +29,11 @@ path = "connectors/lines"
 stores = true
 
 [[connector]]
+name = "delta"
+path = "connectors/delta"
+stores = true
+
+[[connector]]
 name = "parquet"
 path = "connectors/parquet"
 stores = true
