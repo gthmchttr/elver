@@ -223,10 +223,6 @@ impl read::Table for Table {
         &file.name
     }
 
-    fn forgives(&self) -> bool {
-        true
-    }
-
     fn look<'a>(&self, file: &'a DataFile) -> Result<&'a Look> {
         if let Some(look) = file.look.get() {
             return Ok(look);

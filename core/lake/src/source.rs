@@ -80,7 +80,6 @@ impl<T: Table> Opened<T> {
         let done = done.map_err(|e| e.context(name))?;
         match done.bad.first() {
             None => Ok(done.array),
-            Some(_) if self.table.forgives() => Ok(done.array),
             Some((_, why)) => {
                 let column = self.fields[column].name();
                 Err(Error::new(ErrorClass::BadData, format!("{name}: column {column:?}: {why}")))

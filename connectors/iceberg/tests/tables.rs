@@ -484,6 +484,34 @@ fn columns_within_others_are_found_by_id() {
     refused(lake.read(json!({})), ErrorClass::Config, "\"z\" has a default");
 }
 
+/// JSON has no such number, and a null in its place would be another value.
+#[test]
+fn a_nested_value_that_json_cannot_have_is_refused() {
+    let Some(lake) = Lake::new("in", json!({})) else { return };
+    let mut maker = Maker::new(&lake.place, &pairs(), 2).unwrap();
+    let field = |name: &str, ty, id: i32| {
+        let id = std::collections::HashMap::from([(ID.to_string(), id.to_string())]);
+        Arc::new(ArrowField::new(name, ty, true).with_metadata(id))
+    };
+    let element = field("element", DataType::Float64, 6);
+    let numbers = Arc::new(Float64Array::from(vec![1.5, f64::NAN]));
+    let list = ListArray::new(element, OffsetBuffer::new(vec![0, 2].into()), numbers, None);
+    let schema = ArrowSchema::new(vec![
+        field("id", DataType::Int64, 1),
+        field("list", list.data_type().clone(), 5),
+    ]);
+    maker.append_file(schema, vec![Arc::new(Int64Array::from(vec![1])), Arc::new(list)]).unwrap();
+    let fields = json!([
+        {"id": 1, "name": "id", "required": false, "type": "long"},
+        {"id": 5, "name": "l", "required": false, "type": {"type": "list", "element-id": 6,
+            "element": "double", "element-required": false}}]);
+    let schema = json!({"type": "struct", "schema-id": 1, "fields": fields});
+    let updates = json!([{"action": "add-schema", "schema": schema, "last-column-id": 6},
+                         {"action": "set-current-schema", "schema-id": -1}]);
+    maker.update(updates).unwrap();
+    refused(lake.read(json!({})), ErrorClass::BadData, "column \"l\"");
+}
+
 #[test]
 fn files_without_ids_need_the_names_of_the_table() {
     let Some(lake) = Lake::new("in", json!({})) else { return };

@@ -12,6 +12,7 @@ yanked = "deny"
 ignore = [
     # Not a security problem. Arrow and object_store need chrono, and no version of them does without.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; it comes with arrow and object_store" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; delta_kernel turns it on in arrow" },
 ]
 
 [licenses]

@@ -32,10 +32,6 @@ pub trait Table: Send + Sync {
     fn name<'a>(&self, file: &'a Self::File) -> &'a str {
         self.path(file)
     }
-    /// Whether to go on with a null where a value within a nested one has no JSON.
-    fn forgives(&self) -> bool {
-        false
-    }
     /// Opens a file and looks at its end. It stays open for as long as `file` is there.
     fn look<'a>(&self, file: &'a Self::File) -> Result<&'a Look>;
     /// `raw`: for rows that go into a file again.
