@@ -44,7 +44,7 @@ DuckDB lets one process write a file, or several read it. While Elver loads into
 | `TIMESTAMP`, `TIMESTAMP_S`, `TIMESTAMP_MS` | timestamp, microseconds |
 | `TIMESTAMP WITH TIME ZONE` | timestamp in UTC |
 | `TIMESTAMP_NS`, nanosecond `TIMESTAMPTZ` and `TIME`, `TIME WITH TIME ZONE`, `INTERVAL`, `BIT` | text, exactly as DuckDB writes it |
-| lists, arrays, structs, maps, unions | JSON text |
+| lists, arrays, structs, maps, unions | JSON text. DuckDB rounds decimals to about 17 digits in values of the type `JSON` inside them; `elver plan` names such columns |
 | `GEOMETRY`, `VARIANT` and other types | refused; leave the column out or convert it in a view |
 
 `infinity` dates and timestamps, and NaN or infinity inside JSON or nested values, exist in no other system. Such a row is a bad row: it fails the run unless you allow rejected rows. An infinite date inside a nested value, or in a `TIMESTAMP_NS`, is carried as the text `"infinity"`.

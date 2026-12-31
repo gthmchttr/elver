@@ -94,6 +94,19 @@ impl Source for DuckDbSource {
                 let ty = c.read.as_ref().map_or(T::Text, |r| r.ty.clone());
                 Field::new(&c.name, ty, c.nullable)
             };
+            let rounds = |c: &&Column| {
+                let nested = c.read.as_ref().is_some_and(|r| r.shape == Shape::Nested);
+                nested && c.duck.contains("JSON")
+            };
+            let rounded: Vec<_> =
+                relation.columns.iter().filter(rounds).map(|c| quote(&c.name)).collect();
+            let loses = (!rounded.is_empty()).then(|| {
+                format!(
+                    "DuckDB rounds decimals in JSON inside a list or struct to about 17 digits, in \
+                     {}; a view that casts them to VARCHAR keeps all digits",
+                    rounded.join(", ")
+                )
+            });
             let schema = Schema { fields: relation.columns.iter().map(field).collect() };
             let primary_key = keys(&db, &connection, &table, "= 'PRIMARY KEY'")?;
             let id = StreamId { namespace: table.namespace.clone(), name: table.name.clone() };
@@ -108,7 +121,7 @@ impl Source for DuckDbSource {
                 est_bytes: None,
                 filter,
                 resume: Default::default(),
-                loses: None,
+                loses,
             });
         }
         Ok(found)
