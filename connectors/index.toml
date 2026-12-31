@@ -147,8 +147,16 @@ name = "nager"
 path = "connectors/nager"
 
 [[connector]]
+name = "nws"
+path = "connectors/nws"
+
+[[connector]]
 name = "open-meteo"
 path = "connectors/open-meteo"
+
+[[connector]]
+name = "openholidays"
+path = "connectors/openholidays"
 
 [[connector]]
 name = "kafka"

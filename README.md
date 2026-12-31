@@ -2,7 +2,7 @@
 
 A fast, reliable tool for loading data from A to B. No server, no scheduler, no containers.
 
-**Status:** early, version 0.2.1. It loads CSV, JSON, fixed-width, logfmt, Parquet, Arrow, Avro and Excel files, Delta Lake and Apache Iceberg tables, and ClickHouse, DuckDB, MySQL, MariaDB, Postgres, SQL Server and SQLite databases, in any direction. The files may also be in [RustFS or MinIO, or, in beta, in S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web), or be [what a program prints or gets](docs/pipeline-file.md#programs). From MySQL, MariaDB, Postgres and SQL Server it can also follow changes. It also reads [web APIs](docs/pipeline-file.md#web-apis): exchange rates, public holidays, weather and, in beta, with a description any other that answers in JSON.
+**Status:** early, version 0.2.1. It loads CSV, JSON, fixed-width, logfmt, Parquet, Arrow, Avro and Excel files, Delta Lake and Apache Iceberg tables, and ClickHouse, DuckDB, MySQL, MariaDB, Postgres, SQL Server and SQLite databases, in any direction. The files may also be in [RustFS or MinIO, or, in beta, in S3, Google Cloud Storage or Azure, or on the web](docs/pipeline-file.md#storage-files-in-object-stores-and-on-the-web), or be [what a program prints or gets](docs/pipeline-file.md#programs). From MySQL, MariaDB, Postgres and SQL Server it can also follow changes. It also reads [web APIs](docs/pipeline-file.md#web-apis): exchange rates, public and school holidays, weather and, in beta, with a description any other that answers in JSON.
 
 ```yaml
 # orders.yaml
@@ -31,7 +31,7 @@ For [Linux and macOS](docs/releasing.md#where-it-runs), on x86-64 and ARM64. Lat
 ## Build
 ```sh
 (cd core && cargo build --release --locked)
-for c in csv json lines parquet delta iceberg arrow avro excel clickhouse duckdb kafka mysql postgres sqlite sqlserver rest frankfurter nager open-meteo; do (cd connectors/$c && cargo build --release --locked); done
+for c in csv json lines parquet delta iceberg arrow avro excel clickhouse duckdb kafka mysql postgres sqlite sqlserver rest frankfurter nager open-meteo openholidays nws; do (cd connectors/$c && cargo build --release --locked); done
 ```
 On a Mac this needs the command line tools: `xcode-select --install`.
 
@@ -53,7 +53,7 @@ Put `core/target/release/elver` and the `elver-connector-*` programs from each c
 | `core/web` | Web APIs, each read from a description |
 | `core/testkit` | The conformance suite every connector must pass, and test connectors |
 | `core/testkit-cloud` | Tests of the file connectors in object stores and on the web |
-| `connectors/` | One independent project per connector: `csv`, `json`, `lines`, `parquet`, `delta`, `iceberg`, `arrow`, `avro`, `excel`, `clickhouse`, `duckdb`, `kafka`, `mysql`, `postgres`, `sqlite`, `sqlserver`; only to read: `frankfurter`, `nager`, `open-meteo`, and in beta `rest` |
+| `connectors/` | One independent project per connector: `csv`, `json`, `lines`, `parquet`, `delta`, `iceberg`, `arrow`, `avro`, `excel`, `clickhouse`, `duckdb`, `kafka`, `mysql`, `postgres`, `sqlite`, `sqlserver`; only to read: `frankfurter`, `nager`, `open-meteo`, `openholidays`, `nws`, and in beta `rest` |
 | `docker/` | The Docker images and their test |
 | `docs/cli.md` | The command, its output and exit codes |
 | `docs/pipeline-file.md` | Everything a pipeline file can say |

@@ -41,6 +41,24 @@ impl Place {
 
 fn member(buf: &[u8], object: Value, name: &str) -> Option<Value> {
     let mut p = Parser { buf, pos: object.start as usize };
+    if buf.get(p.pos) == Some(&b'[') {
+        // A number in a path, as in `name.0.text`, is a place in a list.
+        let mut skip: usize = name.parse().ok()?;
+        p.pos += 1;
+        loop {
+            p.space();
+            let value = p.value().ok()?;
+            if skip == 0 {
+                return Some(value);
+            }
+            skip -= 1;
+            p.space();
+            if buf.get(p.pos) != Some(&b',') {
+                return None;
+            }
+            p.pos += 1;
+        }
+    }
     let mut keys = Keys::new(usual);
     keys.add(name);
     let mut values = vec![];
@@ -397,4 +415,20 @@ fn set(url: &mut Url, name: &str, value: &str) {
         .map(|(n, v)| (n.into_owned(), v.into_owned()))
         .collect();
     url.query_pairs_mut().clear().extend_pairs(others).append_pair(name, value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_is_a_place_in_a_list() {
+        let buf = br#"[{"text": "a"}, {"text": "b"}]"#;
+        let list = Value { kind: Kind::Nested, start: 0, end: buf.len() as _ };
+        let second = member(buf, list, "1").unwrap();
+        assert_eq!(plain(buf, member(buf, second, "text").unwrap()).as_deref(), Some("b"));
+        for missing in ["2", "text"] {
+            assert!(member(buf, list, missing).is_none());
+        }
+    }
 }
