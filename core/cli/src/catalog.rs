@@ -64,6 +64,26 @@ fn supported(style: Style, text: &str) -> String {
     }
 }
 
+/// What each of these connectors says about itself.
+pub fn ask(
+    ui: &Arc<Ui>,
+    connectors: &Connectors,
+    names: &[String],
+    cancel: &Cancel,
+) -> Vec<Result<ConnectorInfo>> {
+    let _waiting = ui.waiting("asking the connectors what they can do".into());
+    let ask = |name: &str| {
+        let connector = Connector::start(connectors, "connector", name, cancel)?;
+        let info = connector.info().clone();
+        connector.stop();
+        Ok(info)
+    };
+    std::thread::scope(|s| {
+        let asked: Vec<_> = names.iter().map(|name| s.spawn(|| ask(name))).collect();
+        asked.into_iter().map(|t| t.join().expect("asking does not panic")).collect()
+    })
+}
+
 pub fn connectors(
     ui: &Arc<Ui>,
     connectors: &Connectors,
@@ -81,19 +101,7 @@ pub fn connectors(
     if names.is_empty() {
         return Err(vec![connectors.none()]);
     }
-    let waiting = ui.waiting("asking the connectors what they can do".into());
-    let ask = |name: &str| {
-        let connector = Connector::start(connectors, "connector", name, cancel)?;
-        let info = connector.info().clone();
-        connector.stop();
-        Ok(info)
-    };
-    let answers: Vec<Result<ConnectorInfo>> = std::thread::scope(|s| {
-        let asked: Vec<_> = names.iter().map(|name| s.spawn(|| ask(name))).collect();
-        asked.into_iter().map(|t| t.join().expect("asking does not panic")).collect()
-    });
-    drop(waiting);
-
+    let answers = ask(ui, connectors, &names, cancel);
     let (mut known, mut failures) = (vec![], vec![]);
     for (name, answer) in names.iter().zip(answers) {
         match answer {

@@ -83,10 +83,10 @@ An existing file is never overwritten.")]
         /// The file to write
         #[arg(default_value = "pipeline.yaml")]
         file: PathBuf,
-        /// Connector to read from, such as postgres. If left out, one that is installed
+        /// Connector to read from, such as postgres. If left out, you are asked
         #[arg(long, value_name = "CONNECTOR")]
         from: Option<String>,
-        /// Connector to write to, such as duckdb. If left out, one that is installed
+        /// Connector to write to, such as duckdb. If left out, you are asked
         #[arg(long, value_name = "CONNECTOR")]
         to: Option<String>,
     },

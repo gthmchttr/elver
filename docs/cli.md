@@ -5,7 +5,7 @@ From nothing to a load:
 ```sh
 elver install postgres duckdb   # connectors, from their releases
 elver connectors            # what is installed, and what it can do
-elver init orders.yaml --from postgres --to duckdb   # writes a commented file
+elver init orders.yaml   # writes a commented file; asks for source and destination without --from and --to
 # fill in the settings
 elver check orders.yaml     # is the file valid, can both ends be reached?
 elver preview orders.yaml   # a few rows; touches no destination

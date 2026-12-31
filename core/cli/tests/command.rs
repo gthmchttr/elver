@@ -3,7 +3,7 @@
 use elver_protocol::{errors_schema, ColumnType, Field, Schema};
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -154,7 +154,7 @@ impl Place {
 
 /// Fails instead of hanging the tests.
 #[track_caller]
-fn wait_for(what: impl Fn() -> bool) {
+fn wait_for(mut what: impl FnMut() -> bool) {
     let until = Instant::now() + Duration::from_secs(20);
     while !what() {
         assert!(Instant::now() < until, "waited too long");
@@ -226,6 +226,64 @@ fn from_nothing_to_a_load() {
     let said = p.elver(&["status", "my.yaml"]).code(0);
     has(&said.out, &["my: succeeded", "the whole table", "25"]);
     p.nothing_left();
+}
+
+/// Runs `elver init` on a terminal and types these lines, or cancels it if there are none.
+fn asked(p: &Place, args: &[&str], typed: &str) -> (Option<i32>, String) {
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    let main = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&main).unwrap();
+    unlockpt(&main).unwrap();
+    let name = ptsname(&main, vec![]).unwrap().into_string().unwrap();
+    let side = std::fs::File::options().read(true).write(true).open(name).unwrap();
+    let mut c = p.command(args);
+    let ours = |side: &std::fs::File| side.try_clone().unwrap();
+    c.stdin(ours(&side)).stdout(ours(&side)).stderr(side);
+    let mut child = c.spawn().unwrap();
+    drop(c);
+    let mut main = std::fs::File::from(main);
+    main.write_all(typed.as_bytes()).unwrap();
+    let reader = std::thread::spawn(move || {
+        let (mut all, mut buf) = (vec![], [0; 4096]);
+        while let Ok(n @ 1..) = main.read(&mut buf) {
+            all.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(all).unwrap()
+    });
+    if typed.is_empty() {
+        std::thread::sleep(Duration::from_millis(700));
+        kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    }
+    let mut code = None;
+    wait_for(|| {
+        code = child.try_wait().unwrap();
+        code.is_some()
+    });
+    (code.unwrap().code(), reader.join().unwrap())
+}
+
+#[test]
+fn init_asks_for_what_is_missing() {
+    let p = Place::new(0);
+    let text = |name: &str| std::fs::read_to_string(p.path(name)).unwrap();
+    // A wrong number and an empty line are asked again.
+    let (code, said) = asked(&p, &["init", "a.yaml"], "99\n\n1\ntable\n");
+    assert_eq!(code, Some(0), "{said}");
+    has(&said, &["Source", "Destination", "There is no \"99\" to choose.", "Wrote"]);
+    has(&text("a.yaml"), &["from:\n  fake:", "to:\n  table:"]);
+
+    let (code, said) = asked(&p, &["init", "b.yaml", "--to", "table"], "oracle\n");
+    assert_eq!(code, Some(0), "{said}");
+    has(&said, &["Not installed: oracle"]);
+    assert!(!said.contains("Destination"), "{said}");
+
+    let (code, said) = asked(&p, &["init", "c.yaml"], "");
+    assert_eq!(code, Some(130), "{said}");
+    // The end of the input.
+    let (code, said) = asked(&p, &["init", "c.yaml", "--from", "table"], "\u{4}");
+    assert_eq!(code, Some(2), "{said}");
+    has(&said, &["the destination is missing"]);
+    assert!(!p.path("c.yaml").exists());
 }
 
 #[test]
@@ -467,7 +525,7 @@ fn one_ctrl_c_is_enough_for_a_stuck_connector_in_every_command() {
         &["check", "mute.yaml"][..],
         &["plan", "mute.yaml"],
         &["run", "mute.yaml"],
-        &["init", "--from", "mute"],
+        &["init", "--from", "mute", "--to", "table"],
         &["connectors"],
     ] {
         let mut c = p.command(args);
@@ -1191,8 +1249,9 @@ fn what_to_type_next_can_be_typed() {
     p.write("it's mine.yaml", &text);
     let said = p.elver(&["check", "it's mine.yaml"]).code(0);
     has(&said.out, &[r"elver plan 'it'\''s mine.yaml'"]);
-    let said = p.elver(&["init", "new.yaml"]).code(0);
-    has(&said.out, &["Connectors found: fake, ledger, table. Choose others with --from and --to"]);
+    let said = p.elver(&["init", "it's new.yaml", "--to", "table"]).code(2);
+    let next = r"elver init 'it'\''s new.yaml' --from postgres --to table";
+    has(&said.err, &["the source is missing", next]);
 }
 
 #[test]

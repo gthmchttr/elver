@@ -1,5 +1,6 @@
 //! `elver init`: a pipeline file to start from.
 
+use crate::catalog;
 use crate::connectors::{failure, Connector, Connectors};
 use crate::ui::{clean, Ui};
 use crate::{shell_word, Outcome};
@@ -7,9 +8,11 @@ use elver_config::Pipeline;
 use elver_protocol::*;
 use elver_runner::{Cancel, Failure};
 use std::fmt::Write as _;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, IsTerminal, Write as _};
 use std::path::Path;
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub struct Side {
     name: String,
@@ -35,23 +38,16 @@ pub fn init(
         return Err(exists());
     }
     for name in [&from, &to].into_iter().flatten() {
-        let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
-        if !name.starts_with(|c: char| c.is_ascii_lowercase()) || !name.chars().all(ok) {
+        if !is_name(name) {
             let what = format!("{:?} is not the name of a connector", clean(name));
             let next = "use a short name in lower case, as in postgres or duckdb";
             return Err(vec![failure(what, ErrorClass::Config, next)]);
         }
     }
-
-    let installed = connectors.installed();
-    let chosen = from.is_none() || to.is_none();
-    let first = |not: &str| {
-        let other = installed.iter().find(|n| *n != not);
-        other.or(installed.first()).cloned()
+    let (from, to) = match (from, to) {
+        (Some(from), Some(to)) => (from, to),
+        (from, to) => choose(ui, connectors, file, from, to, cancel)?,
     };
-    let from = from.or_else(|| first(to.as_deref()?)).or_else(|| first(""));
-    let from = from.unwrap_or_else(|| "postgres".into());
-    let to = to.or_else(|| first(&from)).unwrap_or_else(|| "duckdb".into());
 
     let waiting = ui.waiting(format!("asking {from} and {to} for their settings"));
     let ask = |name: String, side, role| -> Result<Side, Vec<Failure>> {
@@ -93,13 +89,6 @@ pub fn init(
         from.name,
         to.name
     );
-    if chosen && !installed.is_empty() {
-        let found = format!(
-            "Connectors found: {}. Choose others with --from and --to.",
-            installed.join(", ")
-        );
-        writeln!(out, "{}", style.dim(&style.wrap(&found, 0))).unwrap();
-    }
     let mut unknown: Vec<_> =
         [&from, &to].iter().filter(|s| s.settings.is_none()).map(|s| s.name.as_str()).collect();
     unknown.dedup();
@@ -121,6 +110,107 @@ pub fn init(
     out += &step(3, &format!("elver plan {word}"), "what a run would do, and why");
     out += &step(4, &format!("elver run {word}"), "load");
     Ok(Outcome::said(ui.print(&out)))
+}
+
+fn is_name(name: &str) -> bool {
+    let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+    name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(ok)
+}
+
+/// Asks for the source and the destination that were not given.
+fn choose(
+    ui: &Arc<Ui>,
+    connectors: &Connectors,
+    file: &Path,
+    from: Option<String>,
+    to: Option<String>,
+    cancel: &Cancel,
+) -> Result<(String, String), Vec<Failure>> {
+    let names = connectors.installed();
+    let not_said = || {
+        let what = match (&from, &to) {
+            (None, None) => "the source and the destination are missing",
+            (None, _) => "the source is missing",
+            _ => "the destination is missing",
+        };
+        let next = format!(
+            "name both, as in: elver init {} --from {} --to {}",
+            shell_word(file),
+            from.as_deref().unwrap_or("postgres"),
+            to.as_deref().unwrap_or("duckdb")
+        );
+        vec![failure(what, ErrorClass::Config, next)]
+    };
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Err(not_said());
+    }
+    let answers = catalog::ask(ui, connectors, &names, cancel);
+    let able = |feature: Feature| -> Vec<&str> {
+        let known = names.iter().zip(&answers);
+        let able = known.filter(|(_, a)| {
+            a.as_ref().is_ok_and(|info| info.capabilities.require(feature).is_ok())
+        });
+        able.map(|(name, _)| name.as_str()).collect()
+    };
+    let one = |given: &Option<String>, side: &str, feature| match given {
+        Some(name) => Ok(name.clone()),
+        None => pick(ui, side, &able(feature), cancel)?.ok_or_else(not_said),
+    };
+    Ok((one(&from, "Source", Feature::Source)?, one(&to, "Destination", Feature::Sink)?))
+}
+
+/// One of `names` by its number or name, or another connector by its name. `None` if there is no
+/// answer to come.
+fn pick(
+    ui: &Ui,
+    side: &str,
+    names: &[&str],
+    cancel: &Cancel,
+) -> Result<Option<String>, Vec<Failure>> {
+    let style = ui.err();
+    let wide = names.len().to_string().len();
+    let mut list = format!("{}\n", style.bold(side));
+    for (i, name) in names.iter().enumerate() {
+        writeln!(list, "  {}  {}", style.dim(&format!("{:>wide$}", i + 1)), style.name(name))
+            .unwrap();
+    }
+    ui.say(list.trim_end());
+    let asked = if names.is_empty() { "Name of a connector" } else { "Number or name" };
+    loop {
+        eprint!("{asked}: ");
+        // In a thread, as Ctrl-C does not end a read.
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            _ = tx
+                .send(std::io::stdin().read_line(&mut line).ok().filter(|n| *n > 0).map(|_| line));
+        });
+        let line = loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) => break line,
+                Err(RecvTimeoutError::Timeout) if !cancel.is_set() => {}
+                Err(_) => {
+                    eprintln!();
+                    return Err(vec![]);
+                }
+            }
+        };
+        let Some(line) = line else {
+            eprintln!();
+            return Ok(None);
+        };
+        let answer = line.trim();
+        let number = answer.parse::<usize>().ok().and_then(|n| names.get(n.checked_sub(1)?));
+        if let Some(name) = number {
+            return Ok(Some((*name).to_owned()));
+        }
+        if is_name(answer) {
+            return Ok(Some(answer.to_owned()));
+        }
+        if !answer.is_empty() {
+            ui.say(&style.warn(&format!("There is no {:?} to choose.", clean(answer))));
+        }
+    }
 }
 
 fn starter(from: &Side, to: &Side) -> String {
