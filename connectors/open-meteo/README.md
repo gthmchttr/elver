@@ -1,7 +1,6 @@
 # elver-connector-open-meteo
 
-Reads weather history and forecasts from [Open-Meteo](https://open-meteo.com). **Beta**: history is
-tested on the real service, forecasts only with answers as its documents describe them. It only
+Reads weather history and forecasts from [Open-Meteo](https://open-meteo.com). It only
 reads.
 
 **The free service is for non-commercial use only.** For commercial use, buy access and set `key`. The

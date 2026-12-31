@@ -156,7 +156,7 @@ A rerun after a crash neither duplicates nor loses rows in the selected window.
 - **`Retry-After` is obeyed,** for all requests to that server. A wait of more than five minutes ends the run and says when to try again.
 - **They are sources only,** as such APIs take no data.
 
-**Tested** against servers on this machine that answer as the documents of each API say. The real services are asked by tests that only run by hand: Frankfurter, Nager.Date and Open-Meteo's history work. Open-Meteo's forecasts and `rest` are beta.
+**Tested** against servers on this machine that answer as the documents of each API say. The real services are asked by tests that only run by hand: Frankfurter, Nager.Date and Open-Meteo work. `rest` is beta.
 
 ## Beyond plain tables
 - **Change data capture.** A change lane has two extra columns: `_elver_deleted` and `_elver_seq`. The sequence orders changes across lanes, so reading stays parallel. Merge applies changes; append keeps them as a history.

@@ -149,7 +149,6 @@ path = "connectors/nager"
 [[connector]]
 name = "open-meteo"
 path = "connectors/open-meteo"
-beta = true
 
 [[connector]]
 name = "kafka"

@@ -3,7 +3,7 @@
 
 [package]
 name = "elver-connector-open-meteo"
-description = "Reads weather history and forecasts from Open-Meteo (beta)"
+description = "Reads weather history and forecasts from Open-Meteo"
 version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
