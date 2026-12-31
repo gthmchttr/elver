@@ -607,8 +607,10 @@ fn infinity_can_be_read_as_empty_column_by_column() {
     let source = with(json!({"a": "null", "far": "null"}), json!("null")).unwrap();
     let (rows, rejected) = read(&source, 0, &plan(&source, 0, spec(1)).unwrap()).unwrap();
     assert_eq!((rows, rejected.count), (vec![vec![Cell::Null, Cell::Null, Cell::Int(10_957)]], 0));
+    // For all, it leaves what cannot be empty at reject.
+    with(json!("null"), json!(null)).unwrap();
     for (dates, why) in [
-        (json!("null"), "cannot be empty"),
+        (json!({"n": "null"}), "cannot be empty"),
         (json!({"missing": "null"}), "no date column \"missing\""),
         (json!("keep"), "not supported"),
     ] {

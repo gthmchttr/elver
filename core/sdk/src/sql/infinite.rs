@@ -73,11 +73,11 @@ impl Infinite {
         let emptied = |(name, timestamp, nullable): (&str, Option<bool>, bool)| {
             let Some(timestamp) = timestamp else { return Ok(false) };
             let (setting, rule) = (NAMES[usize::from(timestamp)], &self.0[usize::from(timestamp)]);
-            let empty = rule.named.get(name).copied().unwrap_or(rule.others);
+            // What was not said about this column by name stays reject where it cannot be empty.
+            let Some(&empty) = rule.named.get(name) else { return Ok(rule.others && nullable) };
             if empty && !nullable {
                 return Err(Error::config(format!(
-                    "{setting}: column {name:?} of {table} cannot be empty; set it to reject, as \
-                     in {{\"*\": \"null\", {name:?}: \"reject\"}}"
+                    "{setting}: column {name:?} of {table} cannot be empty; leave it at reject"
                 )));
             }
             Ok(empty)
@@ -136,9 +136,10 @@ mod tests {
             |dates, broad| rules(dates, broad).emptied("x", columns(), |name, _| Ok(name == "far"));
         let got = emptied(json!({"*": null, "b": "reject"}), false).unwrap();
         assert_eq!(got, [true, false, false]);
+        assert_eq!(emptied(json!("null"), false).unwrap(), got);
+        assert_eq!(emptied(json!({"*": "null"}), false).unwrap(), got);
         assert_eq!(emptied(json!({"a": "null", "far": "null"}), true).unwrap(), got);
         for (dates, broad, why) in [
-            (json!("null"), false, "cannot be empty"),
             (json!({"b": "null"}), false, "cannot be empty"),
             (json!({"far": "null"}), false, "no date column \"far\" in x"),
             (json!({"t": "null"}), true, "no date column \"t\" in any table"),

@@ -57,7 +57,7 @@ DuckDB lets one process write a file, or several read it. While Elver loads into
 infinite_dates: { valid_to: "null", created: reject, "*": reject }
 ```
 
-`"*"` is for the columns not named (default `reject`). A named column must be a date or timestamp column, matching the setting, of the stream, or for the whole source of some table. `"null"` for a column that is `NOT NULL` is an error.
+`"*"` is for the columns not named (default `reject`). A named column must be a date or timestamp column, matching the setting, of the stream, or for the whole source of some table. A `NOT NULL` column cannot be empty: naming it with `"null"` is an error, and a `"null"` for the source, a stream or `"*"` leaves it at `reject`.
 
 ## Sink
 

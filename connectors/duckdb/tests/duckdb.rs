@@ -751,13 +751,15 @@ fn infinity_can_be_read_as_empty_column_by_column() {
     let (rows, rejected) = read(&source, &plan(&source, spec(1)).unwrap()).unwrap();
     let day = Cell::Int(10_957);
     assert_eq!((rows, rejected), (vec![vec![Cell::Null, Cell::Null, Cell::Null, day]], 0));
+    // For all, it leaves what cannot be empty at reject.
+    with(json!("null"), json!(null)).unwrap();
     // What is not named is rejected as before.
     let source = with(json!(null), json!({"b": null})).unwrap();
     let allowed = ReadSpec { max_rejected: 1, ..spec(1) };
     let (rows, rejected) = read(&source, &plan(&source, allowed).unwrap()).unwrap();
     assert_eq!((rows.len(), rejected), (0, 1));
     for (dates, why) in [
-        (json!("null"), "cannot be empty"),
+        (json!({"n": "null"}), "cannot be empty"),
         (json!({"missing": "null"}), "no date column \"missing\""),
     ] {
         let e = with(dates, json!(null)).map(drop).unwrap_err();

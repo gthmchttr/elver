@@ -79,7 +79,7 @@ Infinite dates and timestamps, years that Elver cannot hold, NaN in a `numeric(p
 infinite_dates: { valid_to: "null", created: reject, "*": reject }
 ```
 
-`"*"` is for the columns not named (default `reject`). A named column must be a date or timestamp column, matching the setting, of the stream, or for the whole source of some table. `"null"` for a column that is `NOT NULL` is an error. Cursor columns that hold infinity are refused either way. Infinity in arrays, composites, ranges and `interval` stays text such as `"infinity"`.
+`"*"` is for the columns not named (default `reject`). A named column must be a date or timestamp column, matching the setting, of the stream, or for the whole source of some table. A `NOT NULL` column cannot be empty: naming it with `"null"` is an error, and a `"null"` for the source, a stream or `"*"` leaves it at `reject`. Cursor columns that hold infinity are refused either way. Infinity in arrays, composites, ranges and `interval` stays text such as `"infinity"`.
 
 ## Reading changes
 
