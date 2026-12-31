@@ -577,6 +577,34 @@
     }
    }
   ],
+  "nws": [
+   {
+    "version": "0.0.1",
+    "tag": "nws-v0.0.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-nws-0.0.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "02830c3c23db02a251cb7c55613a02fa5111829a63e4ab8213957ad9122f9d88"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-nws-0.0.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "95f56e28b18f6c517e07f3ba75b8ba67a677ae5e37e484d68f77474a7524c157"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-nws-0.0.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "836350fbf745c3c7555f387bb9c5266dbe774038f791cdd68bc6c2b68354cfd8"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-nws-0.0.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "b5a441f93bc8a86f172d2bde460233f070668d80d211cf5b328165e1b722ba7d"
+     }
+    }
+   }
+  ],
   "open-meteo": [
    {
     "version": "0.1.0",
@@ -627,6 +655,34 @@
      "x86_64-unknown-linux-gnu": {
       "name": "elver-connector-open-meteo-0.0.1-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "0d369fdbc94d5e98bed06c523c41c7b6d3e07337b52846840ef38d344b5d80d1"
+     }
+    }
+   }
+  ],
+  "openholidays": [
+   {
+    "version": "0.0.1",
+    "tag": "openholidays-v0.0.1",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-openholidays-0.0.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "03eee351437da8a379b13dc8e9ebb2b8c0b100f7e4815c44e2961e8f9548aa3b"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-openholidays-0.0.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "52e362640c15c67911b4f7b5f34c80b598af3d2fea55a574c0421fe8cca90a1f"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-openholidays-0.0.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "3c7e5aeb25758a9d83a76b4bc9eb6ca8be1f7f601e0ccfd304c9cb4edc4b31fe"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-openholidays-0.0.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "dae68183f9f5125d3df42481d2f31b16ab071bc7b8d1885e5f9020c9e6ec27cd"
      }
     }
    }
