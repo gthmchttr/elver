@@ -65,7 +65,7 @@ A stream is a table or view. Without a schema, `public` is meant, whatever the `
 | `timestamptz` | timestamp in UTC |
 | `json`, `jsonb` | JSON |
 | `oid` | 64-bit integer |
-| arrays, composites | JSON |
+| arrays, composites | JSON, with infinity and NaN inside them as the texts `"infinity"` and `"NaN"` |
 | domains | their base type |
 | `interval`, `timetz`, ranges, bit strings, network, geometric, search, XML and all other types | text, exactly as Postgres writes it |
 

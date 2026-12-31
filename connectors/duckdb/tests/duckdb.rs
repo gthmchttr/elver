@@ -766,3 +766,15 @@ fn infinity_can_be_read_as_empty_column_by_column() {
         assert!(e.class == ErrorClass::Config && e.message.contains(why), "{e}");
     }
 }
+
+#[test]
+fn json_that_duckdb_rounds_is_named() {
+    let files = Files::new();
+    let path = files.db("a.db", "CREATE TABLE t (plain JSON, l INTEGER[], s STRUCT(a JSON))");
+    let source = connector(Role::Source, &path);
+    let loses = driver::discover(&source).unwrap().remove(0).loses.unwrap();
+    assert!(
+        loses.contains("\"s\"") && !loses.contains("plain") && !loses.contains("\"l\""),
+        "{loses}"
+    );
+}
