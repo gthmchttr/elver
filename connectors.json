@@ -413,6 +413,34 @@
     }
    }
   ],
+  "kafka": [
+   {
+    "version": "0.1.0",
+    "tag": "kafka-v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-kafka-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "7e8f9cb55489c51566afa0912876df8823ddaef548aab815aa720499c32ed432"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-kafka-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e0b49811213c0f59ae9f69b02ab51e2dfeea5cf37f4e5d8c0e37c41c555461be"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-kafka-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "5d682b467dd6b2e9db90be197c14ada2810bebcd74a80ef88f0b729158971af7"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-kafka-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "0a269a1615ad2ae18123f7957e278725dabaf10f92fc377f045246fda5419326"
+     }
+    }
+   }
+  ],
   "lines": [
    {
     "version": "0.1.0",
