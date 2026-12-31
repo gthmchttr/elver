@@ -12,7 +12,7 @@
 
 use crate::catalog::Relation;
 use crate::cdc::{end_of_log, position_lost, Lsn, Tracked};
-use crate::decode::{Bad, Fields, Reader, SIGNATURE};
+use crate::decode::{Bad, Fields, Reader, ENDLESS, SIGNATURE};
 use crate::raw;
 use crate::text;
 use crate::types::Shape;
@@ -552,6 +552,7 @@ struct Output<'a> {
     scale: i8,
     /// What turns printed values into what the first copy read, if that is needed.
     convert: Option<String>,
+    empties: bool,
 }
 
 /// One row on its way to a lane.
@@ -610,7 +611,8 @@ impl Changes {
                 )
             });
             let scale = if let ColumnType::Decimal { scale, .. } = ty { scale } else { 0 };
-            Ok(Output { name: &column.name, shape, scale, convert })
+            let empties = column.empties;
+            Ok(Output { name: &column.name, shape, scale, convert, empties })
         };
         let columns = &fields[..fields.len() - 2];
         let columns = columns.iter().map(output).collect::<Result<Vec<_>>>()?;
@@ -704,6 +706,9 @@ impl Changes {
                 match text::read(value, column.scale, column.shape, to) {
                     Ok(()) => {}
                     Err(Bad::Read(e)) => return Err(e),
+                    Err(Bad::Value(why)) if column.empties && ENDLESS.contains(&why) => {
+                        to.append_null();
+                    }
                     Err(Bad::Value(why)) => {
                         bad = Some(Reject::new(why).column(column.name));
                         break;
@@ -760,7 +765,7 @@ impl Changes {
         for field in fields {
             let column = relation.column(field.name())?;
             let (ty, shape) = column.ty.read();
-            readers.push(Reader::new(&ty, shape));
+            readers.push((Reader::new(&ty, shape), column.empties));
             select.push(column.ty.select(&format!("t.{}", quote(&column.name))));
         }
         let mut same = vec![];
@@ -798,13 +803,16 @@ impl Changes {
             let mut fields = Fields::new(row, columns + 1)?;
             let mut bad = None;
             let (to, extra) = rows.columns().split_at_mut(columns);
-            for ((reader, to), f) in readers.iter().zip(to).zip(schema.fields()) {
+            for (((reader, empties), to), f) in readers.iter().zip(to).zip(schema.fields()) {
                 match fields.next()? {
                     _ if bad.is_some() => {}
                     None => to.append_null(),
                     Some(value) => match reader.read(value, to) {
                         Ok(()) => {}
                         Err(Bad::Read(e)) => return Err(e),
+                        Err(Bad::Value(why)) if *empties && ENDLESS.contains(&why) => {
+                            to.append_null();
+                        }
                         Err(Bad::Value(why)) => {
                             bad = Some(Reject::new(why).column(f.name()));
                         }

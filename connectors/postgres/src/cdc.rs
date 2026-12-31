@@ -15,11 +15,11 @@
 use crate::catalog::{self, Column, Relation, UNIQUE};
 use crate::changes::{end_change, Changes, Log, Past};
 use crate::settings::Settings;
-use crate::source::{self, chosen, View};
+use crate::source::{self, chosen, infinite, View};
 use crate::wire::{code, garbled, Connection};
 use elver_sdk::arrow::datatypes::SchemaRef;
 use elver_sdk::protocol::{Field, Partition, ReadEnd, ReadSpec, Schema, StreamId, StreamPlan};
-use elver_sdk::sql::{hash, list, literal, quote, Table};
+use elver_sdk::sql::{hash, list, literal, quote, Infinite, Table};
 use elver_sdk::{ByStream, Cancel, Error, ErrorClass, LaneWriter, Result, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,6 +32,7 @@ const PATIENCE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct Options {
+    pub infinite: ByStream<Infinite>,
     /// Made by the user. By default Elver makes its own.
     pub publication: Option<String>,
     /// Rows of partitions that were dropped stay in the destination.
@@ -516,8 +517,10 @@ pub fn first_copy((settings, options, tables, cancel): Read) -> Result<Box<dyn S
     let _guard = db.cut_on(cancel)?;
     db.batch("SET search_path = ''")?;
     check_server(&mut db)?;
-    let relations: Vec<Relation> =
+    let mut relations: Vec<Relation> =
         tables.iter().map(|t| catalog::find(&mut db, t)).collect::<Result<_>>()?;
+    // A setting that does not fit fails before anything is made on the server.
+    infinite(&mut db, &options.infinite, &mut relations)?;
     // Before publishing: a published table without an identity refuses its users' updates.
     for relation in &relations {
         key(&mut db, relation)?;
@@ -543,7 +546,8 @@ pub fn first_copy((settings, options, tables, cancel): Read) -> Result<Box<dyn S
     let mut row = row.into_iter().skip(1).flatten();
     let lsn: Lsn = row.next().ok_or_else(garbled)?.parse()?;
     let snapshot = row.next().ok_or_else(garbled)?;
-    let (snapshot, relations) = source::snapshot(&mut db, &whole, Some(&snapshot))?;
+    let (snapshot, mut relations) = source::snapshot(&mut db, &whole, Some(&snapshot))?;
+    infinite(&mut db, &options.infinite, &mut relations)?;
     let streams = track_all(&mut db, &publication, &relations)?;
     let generated = publishes_generated(&mut db, &publication)?;
     let position = Position {
@@ -830,6 +834,7 @@ fn follow(
         })?;
         relations.push(found);
     }
+    infinite(&mut db, &options.infinite, &mut relations)?;
     let mut now = track_all(&mut db, &old.publication, &relations)?;
     for ((was, now), relation) in tracked.iter().zip(&now).zip(&relations) {
         same_table(&mut db, was, now, relation)?;

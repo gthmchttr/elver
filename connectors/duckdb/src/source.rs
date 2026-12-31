@@ -6,7 +6,7 @@ use crate::types::{self, Read, Shape};
 use duckdb::Connection;
 use elver_sdk::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use elver_sdk::arrow::compute::{
-    cast_with_options, concat_batches, filter_record_batch, CastOptions,
+    cast_with_options, concat_batches, filter_record_batch, nullif, CastOptions,
 };
 use elver_sdk::arrow::datatypes::{
     DataType, Date32Type, SchemaRef, TimeUnit, TimestampMicrosecondType,
@@ -18,7 +18,7 @@ use elver_sdk::protocol::{
 };
 use elver_sdk::reject::{json_object, json_value};
 use elver_sdk::rows::is_json;
-use elver_sdk::sql::{condition, literal, not_own, quote, Cursor, Table, Where};
+use elver_sdk::sql::{condition, literal, not_own, quote, Cursor, Infinite, Table, Where};
 use elver_sdk::{
     ByStream, Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source,
 };
@@ -34,6 +34,7 @@ const VECTOR: u64 = 2048;
 pub struct DuckDbSource {
     pub settings: Settings,
     pub filters: ByStream<Option<Where>>,
+    pub infinite: ByStream<Infinite>,
 }
 
 /// A table or view as it is in the file.
@@ -48,6 +49,8 @@ struct Column {
     name: String,
     duck: String,
     nullable: bool,
+    /// Infinity is read as an empty value.
+    empties: bool,
     /// `None` if Elver cannot carry the type.
     read: Option<Read>,
 }
@@ -129,6 +132,8 @@ impl Source for DuckDbSource {
             if let Some(filter) = &relation.filter {
                 check(&connection, &relation.table, filter)?;
             }
+            let id = &stream.stream;
+            infinite(&db, &connection, self.infinite.of(id)?, &mut relation)?;
             bounds.push(match &stream.cursor {
                 Some(cursor) => Some(cursor_bounds(&db, &connection, &relation, cursor)?),
                 None => None,
@@ -137,6 +142,37 @@ impl Source for DuckDbSource {
         }
         Ok(Box::new(View { db: std::sync::Mutex::new(db), relations, bounds }))
     }
+}
+
+/// Marks the columns that read infinity as an empty value.
+fn infinite(
+    db: &Db,
+    connection: &Connection,
+    rules: &Infinite,
+    relation: &mut Relation,
+) -> Result<()> {
+    let kind = |c: &Column| match c.read.as_ref()?.ty {
+        T::Date => Some(false),
+        T::Timestamp { .. } => Some(true),
+        _ => None,
+    };
+    let columns = relation.columns.iter().map(|c| (c.name.as_str(), kind(c), c.nullable));
+    let elsewhere = |name: &str, timestamp: bool| {
+        let types = match timestamp {
+            true => "'TIMESTAMP', 'TIMESTAMP_S', 'TIMESTAMP_MS', 'TIMESTAMP WITH TIME ZONE'",
+            false => "'DATE'",
+        };
+        let sql = format!(
+            "SELECT 'true' FROM duckdb_columns() WHERE database_name = $1 AND column_name = $2 \
+             AND data_type IN ({types}) LIMIT 1"
+        );
+        Ok(!db::query(connection, &sql, &[&db.catalog, name])?.is_empty())
+    };
+    let emptied = rules.emptied(&relation.table.sql(), columns, elsewhere)?;
+    for (column, empties) in relation.columns.iter_mut().zip(emptied) {
+        column.empties = empties;
+    }
+    Ok(())
 }
 
 /// Every table and view, with DuckDB's estimate of its rows.
@@ -190,7 +226,7 @@ fn describe(db: &Db, connection: &Connection, table: &Table) -> Result<Relation>
         // A view cannot promise it.
         let nullable = next().as_deref() == Some("true") || view;
         let read = types::of(&duck, next().as_deref());
-        Column { name, duck, nullable, read }
+        Column { name, duck, nullable, empties: false, read }
     };
     let columns = db::query(connection, columns, &params)?.into_iter().map(column).collect();
     Ok(Relation { table: table.clone(), columns, view, filter: None })
@@ -531,8 +567,8 @@ fn endless(column: &ArrayRef, row: usize) -> Option<&'static str> {
     Some(if positive { "infinity" } else { "-infinity" })
 }
 
-/// Rejects rows with values that only DuckDB has: infinite dates and timestamps, and JSON made of
-/// numbers JSON does not have. Also those without a value that the target needs. A row is rejected
+/// Rejects rows with values that only DuckDB has: infinite dates and timestamps, unless they are to
+/// be empty, and JSON made of numbers JSON does not have. Also those without a value that the target needs. A row is rejected
 /// once, for the first of its columns that is bad.
 fn drop_bad(
     batch: RecordBatch,
@@ -541,11 +577,18 @@ fn drop_bad(
     out: &mut LaneWriter,
 ) -> Result<RecordBatch> {
     let mut bad: BTreeMap<usize, (usize, Option<&str>)> = BTreeMap::new();
+    let schema = batch.schema();
+    let mut columns = batch.columns().to_vec();
     for (i, (column, &nested)) in batch.columns().iter().zip(nested).enumerate() {
         let mut add = |row, why| {
             bad.entry(row).or_insert((i, why));
         };
         let present = |row: &usize| column.is_valid(*row);
+        if relation.column(schema.field(i).name())?.empties {
+            let infinite = (0..batch.num_rows()).map(|row| Some(endless(column, row).is_some()));
+            columns[i] = nullif(column, &infinite.collect()).map_err(arrow_failed)?;
+            continue;
+        }
         match column.data_type() {
             DataType::Date32 => {
                 let values = column.as_primitive::<Date32Type>().values();
@@ -570,10 +613,10 @@ fn drop_bad(
             (0..batch.num_rows()).filter(|row| !present(row)).for_each(|row| add(row, None));
         }
     }
+    let emptied = RecordBatch::try_new(schema.clone(), columns).map_err(arrow_failed)?;
     if bad.is_empty() {
-        return Ok(batch);
+        return Ok(emptied);
     }
-    let schema = batch.schema();
     let mut keep = vec![true; batch.num_rows()];
     for (row, (column, why)) in bad {
         keep[row] = false;
@@ -586,7 +629,7 @@ fn drop_bad(
         });
         out.reject(reject.of(relation.table.label()))?;
     }
-    filter_record_batch(&batch, &BooleanArray::from(keep)).map_err(arrow_failed)
+    filter_record_batch(&emptied, &BooleanArray::from(keep)).map_err(arrow_failed)
 }
 
 fn only_json(text: &str) -> bool {

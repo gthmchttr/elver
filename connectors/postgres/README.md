@@ -26,6 +26,7 @@ Only the source:
 | Setting | Default | What it is |
 |---|---|---|
 | `where` | all rows | Read only rows for which this condition is true, such as `status = 'paid'`. Functions, types and tables outside of `pg_catalog` need their schema: `public.mood`. Times without a zone are in UTC. |
+| `infinite_dates`, `infinite_timestamps` | `reject` | See [Infinity](#infinity). |
 
 Only the source, and only for reading changes:
 
@@ -69,6 +70,16 @@ A stream is a table or view. Without a schema, `public` is meant, whatever the `
 | `interval`, `timetz`, ranges, bit strings, network, geometric, search, XML and all other types | text, exactly as Postgres writes it |
 
 Infinite dates and timestamps, years that Elver cannot hold, NaN in a `numeric(p,s)`, the time `24:00:00`, and arrays whose indexes do not start at one have no counterpart. Such a row is a bad row: it fails the run unless you allow rejected rows.
+
+### Infinity
+
+`infinite_dates` and `infinite_timestamps` say what the source does with `infinity` and `-infinity`: `reject` (default) makes the row a bad row, `"null"` reads an empty value. Keeping infinity is not supported. Set them for the source, for a stream, or for columns:
+
+```yaml
+infinite_dates: { valid_to: "null", created: reject, "*": reject }
+```
+
+`"*"` is for the columns not named (default `reject`). A named column must be a date or timestamp column, matching the setting, of the stream, or for the whole source of some table. `"null"` for a column that is `NOT NULL` is an error. Cursor columns that hold infinity are refused either way. Infinity in arrays, composites, ranges and `interval` stays text such as `"infinity"`.
 
 ## Reading changes
 

@@ -26,8 +26,10 @@ impl From<Error> for Bad {
 
 pub type Decoded = Result<(), Bad>;
 
-pub const INFINITE_DATE: Bad = Bad::Value("an infinite date");
-pub const INFINITE_TIMESTAMP: Bad = Bad::Value("an infinite timestamp");
+/// What `infinite_dates` and `infinite_timestamps` may turn into an empty value.
+pub const ENDLESS: [&str; 2] = ["an infinite date", "an infinite timestamp"];
+pub const INFINITE_DATE: Bad = Bad::Value(ENDLESS[0]);
+pub const INFINITE_TIMESTAMP: Bad = Bad::Value(ENDLESS[1]);
 pub const LATE_DATE: Bad = Bad::Value("a date later than Elver can carry");
 pub const LATE_TIMESTAMP: Bad = Bad::Value("a timestamp later than Elver can carry");
 pub const MIDNIGHT: Bad = Bad::Value("the time 24:00:00, which most systems lack");

@@ -17,7 +17,7 @@ mod wire;
 
 use elver_sdk::protocol::settings::{Setting, SettingKind};
 use elver_sdk::protocol::Capabilities;
-use elver_sdk::sql::Where;
+use elver_sdk::sql::{Infinite, Where};
 use elver_sdk::{serve, Config, Connector, Result, Sink, Source};
 use settings::{Settings, POSTGRES};
 use std::process::ExitCode;
@@ -52,6 +52,7 @@ impl Connector for Postgres {
                  destination; by default that is an error",
             ),
         ]);
+        source_settings.extend(Infinite::settings());
         let mut sink_settings = POSTGRES.settings();
         sink_settings.extend([
             Setting::optional(
@@ -80,6 +81,7 @@ impl Connector for Postgres {
             settings: Settings::new(config.all()?)?,
             filters: config.each(Where::read)?,
             changes: cdc::Options {
+                infinite: Infinite::read(config)?,
                 publication: config.all()?["publication"].as_str().map(Into::into),
                 keep_dropped_partitions: config
                     .each(|c| Ok(c["keep_dropped_partitions"] == true))?,

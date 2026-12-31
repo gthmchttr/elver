@@ -587,3 +587,37 @@ fn estimates_are_of_the_rows_a_filter_leaves() {
     assert_eq!(refused(&some[0]), None);
     assert!(refused(&some[1]).unwrap().contains("column \"id\" does not exist"));
 }
+
+#[test]
+fn infinity_can_be_read_as_empty_column_by_column() {
+    let db = Database::new();
+    db.run(
+        "CREATE DOMAIN day AS date; \
+         CREATE TABLE t (a day, b timestamptz, n date NOT NULL); \
+         CREATE TABLE other (far date); \
+         INSERT INTO t VALUES ('infinity', '-infinity', '2000-01-01')",
+    );
+    let with = |dates: Value, timestamps: Value| {
+        let mut config = db.settings();
+        config["infinite_dates"] = dates;
+        config["infinite_timestamps"] = timestamps;
+        let source = try_connector(Role::Source, &config)?;
+        open(&source, &["t"], None, ReadMode::Table).map(|_| source)
+    };
+    let source = with(json!({"a": "null", "far": "null"}), json!("null")).unwrap();
+    let (rows, rejected) = read(&source, 0, &plan(&source, 0, spec(1)).unwrap()).unwrap();
+    assert_eq!((rows, rejected.count), (vec![vec![Cell::Null, Cell::Null, Cell::Int(10_957)]], 0));
+    for (dates, why) in [
+        (json!("null"), "cannot be empty"),
+        (json!({"missing": "null"}), "no date column \"missing\""),
+        (json!("keep"), "not supported"),
+    ] {
+        let e = with(dates, json!(null)).map(drop).unwrap_err();
+        assert!(e.class == ErrorClass::Config && e.message.contains(why), "{e}");
+    }
+    // A table of its own: the column must be in it.
+    let own = [("t", json!({"infinite_dates": {"far": "null"}}))];
+    let source = connector_for(Role::Source, &db.settings(), &own).unwrap();
+    let e = open(&source, &["t"], None, ReadMode::Table).unwrap_err();
+    assert!(e.message.contains("no date column \"far\" in \"public\".\"t\""), "{e}");
+}

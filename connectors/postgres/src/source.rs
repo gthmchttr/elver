@@ -2,7 +2,7 @@
 
 use crate::catalog::{self, Column, Relation};
 use crate::cdc;
-use crate::decode::{Bad, Fields, Reader, SIGNATURE};
+use crate::decode::{Bad, Fields, Reader, ENDLESS, SIGNATURE};
 use crate::raw;
 use crate::settings::Settings;
 use crate::types::{BPCHAR, NUMERIC, TEXT, VARCHAR};
@@ -14,7 +14,7 @@ use elver_sdk::protocol::{
     ReadMode, ReadSpec, Schema, StreamId, StreamInfo, StreamPlan, Window,
 };
 use elver_sdk::rows;
-use elver_sdk::sql::{condition, literal, quote, Cursor, Table, Where};
+use elver_sdk::sql::{condition, literal, quote, Cursor, Infinite, Table, Where};
 use elver_sdk::{
     ByStream, Cancel, Error, ErrorClass, LaneWriter, Reject, Result, Snapshot, Source,
 };
@@ -93,6 +93,7 @@ impl Source for PostgresSource {
                 check(&mut db, relation)?;
             }
         }
+        infinite(&mut db, &self.changes.infinite, &mut relations)?;
         let mut bounds = vec![];
         for (stream, relation) in spec.streams.iter().zip(&relations) {
             if relation.filter.is_some() {
@@ -108,6 +109,39 @@ impl Source for PostgresSource {
     fn acknowledge(&self, position: &Value, cancel: &Cancel) -> Result<()> {
         cdc::acknowledge(&self.settings, position, cancel)
     }
+}
+
+/// Marks the columns that read infinity as an empty value.
+pub fn infinite(
+    db: &mut Connection,
+    rules: &ByStream<Infinite>,
+    relations: &mut [Relation],
+) -> Result<()> {
+    for relation in relations {
+        let table = &relation.table;
+        let id = StreamId { namespace: table.namespace.clone(), name: table.name.clone() };
+        let kind = |c: &Column| match c.read_type() {
+            T::Date => Some(false),
+            T::Timestamp { .. } => Some(true),
+            _ => None,
+        };
+        let columns = relation.columns.iter().map(|c| (c.name.as_str(), kind(c), c.nullable));
+        let elsewhere = |name: &str, timestamp: bool| {
+            // The numbers of date, or of timestamp and timestamptz.
+            let types = if timestamp { "{1114,1184}" } else { "{1082}" };
+            let sql = "SELECT FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+                       JOIN pg_class c ON c.oid = a.attrelid \
+                       WHERE a.attname = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+                       AND coalesce(nullif(t.typbasetype, 0), t.oid) = ANY ($2::oid[]) \
+                       AND c.relnamespace <> 'pg_catalog'::regnamespace LIMIT 1";
+            Ok(!db.query(sql, &[name, types])?.is_empty())
+        };
+        let emptied = rules.of(&id)?.emptied(&table.sql(), columns, elsewhere)?;
+        for (column, empties) in relation.columns.iter_mut().zip(emptied) {
+            column.empties = empties;
+        }
+    }
+    Ok(())
 }
 
 /// Names inside values, such as those of tables, are always complete without a path. A view may
@@ -424,8 +458,9 @@ impl View {
         let sql = sql.ok_or_else(|| Error::fatal("unreadable partition"))?;
         let fields = &schema.fields()[..columns];
         let readers = fields.iter().map(|f| {
-            let (ty, shape) = relation.column(f.name())?.ty.read();
-            Ok(Reader::new(&ty, shape))
+            let column = relation.column(f.name())?;
+            let (ty, shape) = column.ty.read();
+            Ok((Reader::new(&ty, shape), column.empties))
         });
         let readers = readers.collect::<Result<Vec<_>>>()?;
 
@@ -451,12 +486,15 @@ impl View {
             let mut values = Fields::new(row, columns)?;
             let mut bad = None;
             let (to, more) = rows.columns().split_at_mut(columns);
-            for ((reader, to), field) in readers.iter().zip(to).zip(fields) {
+            for (((reader, empties), to), field) in readers.iter().zip(to).zip(fields) {
                 match values.next()? {
                     None => to.append_null(),
                     Some(value) => match reader.read(value, to) {
                         Ok(()) => {}
                         Err(Bad::Read(e)) => return Err(e),
+                        Err(Bad::Value(why)) if *empties && ENDLESS.contains(&why) => {
+                            to.append_null();
+                        }
                         Err(Bad::Value(why)) => {
                             bad = Some((field.name(), why));
                             break;

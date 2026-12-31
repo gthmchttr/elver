@@ -35,6 +35,8 @@ pub struct Column {
     /// The transaction that last changed the column itself.
     pub changed: u32,
     pub nullable: bool,
+    /// Infinity is read as an empty value.
+    pub empties: bool,
     /// The server fills it in if it is left out.
     pub filled: bool,
     /// Existing rows may have got a value when the column was added.
@@ -148,6 +150,7 @@ pub fn columns(db: &mut Connection, oids: &[u32]) -> Result<HashMap<u32, Vec<Col
             declared,
             changed,
             nullable,
+            empties: false,
             filled,
             backfilled,
             generated,

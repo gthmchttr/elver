@@ -922,3 +922,25 @@ fn positions_of_others_are_lost() {
         assert!(e.message.contains(words), "{e}");
     }
 }
+
+#[test]
+fn infinite_changes_can_be_read_as_empty() {
+    let db = Database::new();
+    db.run(
+        "CREATE TABLE t (id int PRIMARY KEY, d date, big text); \
+         INSERT INTO t VALUES (1, 'infinity', \
+         (SELECT string_agg(md5(i::text), '') FROM generate_series(1, 500) AS i))",
+    );
+    let mut config = db.settings();
+    config["infinite_dates"] = json!("null");
+    // The key is a number, which the setting does not touch.
+    let mut copy = Follower::with(config, "t");
+    copy.read(None).unwrap();
+    let empty = |copy: &Follower| copy.rows.values().all(|r| r[1] == Cell::Null);
+    assert!(empty(&copy));
+    // A whole new row from the log, and one whose large value is looked up.
+    db.run("INSERT INTO t VALUES (2, '-infinity'); UPDATE t SET d = '-infinity' WHERE id = 1");
+    copy.read(None).unwrap();
+    assert_eq!(copy.rows.len(), 2);
+    assert!(empty(&copy));
+}

@@ -16,6 +16,7 @@ The same for source and sink, except for `where`.
 | `memory_limit` | no | 80% of the machine's memory | Most memory DuckDB may use, such as `4GB`. Larger work spills to disk next to the file. |
 | `threads` | no | one per core | Threads DuckDB uses. |
 | `where` | no | all rows | Only the source: read only rows for which this condition is true, such as `status = 'paid'`. It must give a boolean: `active <> 0`, not `active`. |
+| `infinite_dates`, `infinite_timestamps` | no | `reject` | Only the source: see [Infinity](#infinity). |
 
 A stream is a table or view. Without a schema, `main` is meant. A sink creates missing schemas and tables.
 
@@ -46,7 +47,17 @@ DuckDB lets one process write a file, or several read it. While Elver loads into
 | lists, arrays, structs, maps, unions | JSON text |
 | `GEOMETRY`, `VARIANT` and other types | refused; leave the column out or convert it in a view |
 
-`infinity` dates and timestamps, and NaN or infinity inside JSON or nested values, exist in no other system. Such a row is a bad row: it fails the run unless you allow rejected rows.
+`infinity` dates and timestamps, and NaN or infinity inside JSON or nested values, exist in no other system. Such a row is a bad row: it fails the run unless you allow rejected rows. An infinite date inside a nested value, or in a `TIMESTAMP_NS`, is carried as the text `"infinity"`.
+
+### Infinity
+
+`infinite_dates` and `infinite_timestamps` say what the source does with `infinity` and `-infinity`: `reject` (default) makes the row a bad row, `"null"` reads an empty value. Keeping infinity is not supported. Set them for the source, for a stream, or for columns:
+
+```yaml
+infinite_dates: { valid_to: "null", created: reject, "*": reject }
+```
+
+`"*"` is for the columns not named (default `reject`). A named column must be a date or timestamp column, matching the setting, of the stream, or for the whole source of some table. `"null"` for a column that is `NOT NULL` is an error.
 
 ## Sink
 

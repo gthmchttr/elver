@@ -40,6 +40,7 @@
 mod apply;
 mod dialect;
 mod filter;
+mod infinite;
 mod params;
 mod pending;
 mod ranges;
@@ -50,6 +51,7 @@ mod window;
 pub use apply::{Apply, Assign};
 pub use dialect::{Ddl, Dialect, Stage, Swap};
 pub use filter::Where;
+pub use infinite::Infinite;
 pub use params::{named, positional};
 pub use ranges::{cuts, ranges};
 pub use tally::Tally;

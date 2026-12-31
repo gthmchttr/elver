@@ -733,3 +733,34 @@ fn a_filter_is_one_condition_and_runs_nothing_else() {
         assert_eq!(read(&source, &plan).unwrap().0.len(), expected, "{name}");
     }
 }
+
+#[test]
+fn infinity_can_be_read_as_empty_column_by_column() {
+    let files = Files::new();
+    let sql = "CREATE TABLE t (a DATE, b TIMESTAMP_S, c TIMESTAMPTZ, n DATE NOT NULL);
+               INSERT INTO t VALUES ('infinity', '-infinity', 'infinity', '2000-01-01')";
+    let path = files.db("t.db", sql);
+    let with = |dates: serde_json::Value, timestamps: serde_json::Value| {
+        let config =
+            json!({"path": path, "infinite_dates": dates, "infinite_timestamps": timestamps});
+        let binary = env!("CARGO_BIN_EXE_elver-connector-duckdb");
+        let source = driver::start(binary, Role::Source, &config, &[]).unwrap();
+        open(&source, "t", None).map(|_| source)
+    };
+    let source = with(json!({"a": "null"}), json!("null")).unwrap();
+    let (rows, rejected) = read(&source, &plan(&source, spec(1)).unwrap()).unwrap();
+    let day = Cell::Int(10_957);
+    assert_eq!((rows, rejected), (vec![vec![Cell::Null, Cell::Null, Cell::Null, day]], 0));
+    // What is not named is rejected as before.
+    let source = with(json!(null), json!({"b": null})).unwrap();
+    let allowed = ReadSpec { max_rejected: 1, ..spec(1) };
+    let (rows, rejected) = read(&source, &plan(&source, allowed).unwrap()).unwrap();
+    assert_eq!((rows.len(), rejected), (0, 1));
+    for (dates, why) in [
+        (json!("null"), "cannot be empty"),
+        (json!({"missing": "null"}), "no date column \"missing\""),
+    ] {
+        let e = with(dates, json!(null)).map(drop).unwrap_err();
+        assert!(e.class == ErrorClass::Config && e.message.contains(why), "{e}");
+    }
+}
