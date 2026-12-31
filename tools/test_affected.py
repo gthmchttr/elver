@@ -96,7 +96,7 @@ class AffectedTests(unittest.TestCase):
         for trigger in ["core/protocol/src/lib.rs", "core/sdk/src/lib.rs", "core/avro/src/lib.rs",
                         "core/files/src/lib.rs", "core/lake/src/lib.rs",
                         "core/testkit/src/lib.rs", "tools/affected.py",
-                        ".github/workflows/ci.yml", "connectors/index.toml"]:
+                        "tools/ci_plan.py", ".github/workflows/connectors.yml", "connectors/index.toml"]:
             with self.subTest(trigger=trigger):
                 base = self.base_with("alpha", "beta", "gamma")
                 head = self.repo.commit([trigger])
@@ -104,7 +104,8 @@ class AffectedTests(unittest.TestCase):
 
     def test_docs_and_other_core_crates_select_nothing(self):
         for changed in ["docs/design.md", "README.md", "core/runner/src/lib.rs",
-                        "core/config/src/lib.rs", "core/Cargo.lock"]:
+                        "core/config/src/lib.rs", "core/Cargo.lock", "tools/release.py",
+                        ".github/workflows/release.yml", ".github/workflows/ci.yml"]:
             with self.subTest(changed=changed):
                 base = self.base_with("alpha")
                 head = self.repo.commit([changed])

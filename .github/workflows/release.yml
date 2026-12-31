@@ -34,14 +34,21 @@ on:
           - sqlserver
           - all
   pull_request:
-    paths: [.github/workflows/release.yml, install.sh, docker/**, tools/**]
+    paths:
+      - .github/workflows/release.yml
+      - install.sh
+      - docker/**
+      - tools/**
+      # Only for tests.
+      - "!tools/test_*.py"
+      - "!tools/{affected,check_index,ci_plan,cloud_service,coverage,nightly_report,service}.py"
 
 permissions:
   contents: read
 
 concurrency:
   group: release-${{ inputs.name || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -91,6 +98,9 @@ jobs:
   connectors:
     if: github.event_name == 'workflow_dispatch'
     needs: gate
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/connectors.yml
     with: { name: "${{ inputs.name }}" }
 

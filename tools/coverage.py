@@ -40,7 +40,7 @@ SHARED = "elver-avro,elver-cloud,elver-files,elver-lake,elver-protocol,elver-sdk
 # for files, tables of a data lake and web APIs.
 WITH_CORE = ("avro", "csv", "delta", "json", "rest")
 # A change of how it is measured asks for everything.
-MEASURING = ("tools/coverage.py", "tools/service.py", "tools/get-cargo-llvm-cov.sh", ".github/workflows/ci.yml")
+MEASURING = ("tools/coverage.py", "tools/service.py", "tools/get-cargo-llvm-cov.sh", ".github/workflows/connectors.yml")
 SOURCE = re.compile(r"(core/(?!testkit)[^/]+|connectors/[^/]+)/src/.+\.rs")
 
 

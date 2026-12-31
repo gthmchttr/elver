@@ -155,6 +155,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal --component llvm-tools && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.project == 'core' && 'core' || format('connectors/{0}', matrix.project) }}
+          shared-key: measure-${{ matrix.project }}
       - run: tools/get-cargo-llvm-cov.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - if: matrix.version != ''
         run: python3 tools/service.py start "$PROJECT" "$VERSION"
