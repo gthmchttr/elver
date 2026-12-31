@@ -186,6 +186,7 @@ impl Web {
         let mut names = Keys::growing(usual);
         keys.iter().for_each(|k| _ = names.add(k));
         let mut seen: Vec<Seen> = vec![];
+        let mut more = false;
         for (job, got) in work.jobs.iter().zip(got) {
             for (i, name) in got.keys.names().iter().enumerate() {
                 let at = names.add(name);
@@ -194,10 +195,18 @@ impl Web {
                     seen[at].join(new);
                 }
             }
+            more |= got.more;
             if let Some(last) = got.last {
                 work.position.insert(parts[job.part].name.clone(), last.text.into());
             }
             blocks.extend(got.blocks);
+        }
+        if more && !ask.first {
+            eprintln!(
+                "{}: the API has more pages, and only the first is loaded: set pages, such as \
+                 pages: header",
+                ask.name
+            );
         }
         let columns = if stream.columns.is_empty() {
             keys = names.names().to_vec();

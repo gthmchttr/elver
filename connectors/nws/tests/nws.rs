@@ -14,8 +14,12 @@ fn answer(request: &Request) -> Reply {
         json!({"features": [{"properties": {
             "id": "a", "event": "Flood Warning", "sent": "2026-12-30T20:25:00-05:00",
         }}]})
+    } else if target.contains("cursor=older") {
+        json!({"features": [{"properties": {"timestamp": "2026-12-26T09:53:00+00:00"}}]})
     } else if target.contains("/stations/KNYC/observations") {
-        json!({"features": [{"properties": {
+        let next =
+            format!("http://{}/stations/KNYC/observations?cursor=older", request.header("host"));
+        json!({"pagination": {"next": next}, "features": [{"properties": {
             "timestamp": "2026-12-31T12:51:00+00:00", "textDescription": "Clear",
             "temperature": {"value": 1.1}, "windSpeed": {"value": null},
         }}]})
@@ -41,6 +45,7 @@ fn alerts_observations_and_forecast() {
     let alerts = read_table(&source, "alerts", 1, 0).unwrap().rows;
     assert_eq!(alerts[0][1], Cell::text("Flood Warning"));
     let seen = read_table(&source, "observations", 1, 0).unwrap().rows;
+    assert_eq!(seen.len(), 2, "a page is missing: {seen:?}");
     assert_eq!(seen[0][0], Cell::text("KNYC"));
     assert_eq!(seen[0][2], Cell::text("Clear"));
     let forecast = read_table(&source, "forecast", 1, 0).unwrap().rows;
@@ -58,11 +63,14 @@ fn only_alerts_without_stations_and_grids() {
 #[test]
 #[ignore = "asks the real API"]
 fn the_real_api() {
-    let config = json!({"stations": ["KNYC"], "grids": ["OKX/33,42"], "areas": ["NY", "CA"]});
+    let config = json!({"stations": ["KDEN"], "grids": ["OKX/33,42"], "areas": ["NY", "CA"]});
     let source = driver::start(PROGRAM, Role::Source, &config, &[]).unwrap();
     for stream in ["observations", "forecast", "alerts"] {
         let rows = read_table(&source, stream, 1, 0).unwrap().rows;
-        assert!(stream == "alerts" || rows.len() > 5, "{stream}: {rows:?}");
+        assert!(
+            stream == "alerts" || rows.len() > if stream == "forecast" { 5 } else { 500 },
+            "{stream}: {rows:?}"
+        );
         println!("{stream}: {} rows, {:?}", rows.len(), rows.first());
     }
 }

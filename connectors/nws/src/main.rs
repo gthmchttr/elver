@@ -59,6 +59,7 @@ fn describe(config: &Value) -> Result<Value> {
             json!({
                 "path": "/stations/{station}/observations",
                 "params": {"start": "{since}", "limit": 500},
+                "pages": {"link": "pagination.next"},
                 "rows": "features",
                 "ignore": ["id", "type", "geometry"],
                 "each": {"station": stations},

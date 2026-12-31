@@ -213,6 +213,8 @@ pub struct Got {
     /// For each key, if there are no columns in the description.
     pub seen: Vec<Seen>,
     pub last: Option<Mark>,
+    /// There is a next page, and nothing in the description says to ask for it.
+    pub more: bool,
 }
 
 impl Fetch<'_> {
@@ -250,7 +252,8 @@ impl Fetch<'_> {
     pub fn job(&self, job: &Job) -> Result<Got> {
         let mut keys = Keys::growing(usual);
         self.keys.iter().for_each(|k| _ = keys.add(k));
-        let mut got = Got { blocks: vec![], keys, seen: vec![], last: job.since.clone() };
+        let mut got =
+            Got { blocks: vec![], keys, seen: vec![], last: job.since.clone(), more: false };
         let first = self.address(job)?;
         let mut url = first.clone();
         let mut asked = HashSet::new();
@@ -271,6 +274,7 @@ impl Fetch<'_> {
             if !starts.is_empty() && bytes == before {
                 return Err(again());
             }
+            got.more = self.stream.pages.is_none() && answer.next.is_some();
             let next = self.next(&answer, text, &url)?;
             let count = starts.len() as u64;
             let kept = self.keep(job, &bytes, &starts, &mut got)?;
