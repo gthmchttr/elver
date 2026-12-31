@@ -579,6 +579,32 @@
   ],
   "open-meteo": [
    {
+    "version": "0.1.0",
+    "tag": "open-meteo-v0.1.0",
+    "protocol": {
+     "major": 0,
+     "minor": 2
+    },
+    "files": {
+     "aarch64-apple-darwin": {
+      "name": "elver-connector-open-meteo-0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "7019d0d0907e92eafefa9e53b06ce4a443302421f410f4dfe9dda3056db5ad15"
+     },
+     "aarch64-unknown-linux-gnu": {
+      "name": "elver-connector-open-meteo-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "529880158f3426d5befb05f8aa0cd45f6bc4a0dbb598720f239bf8e40774d394"
+     },
+     "x86_64-apple-darwin": {
+      "name": "elver-connector-open-meteo-0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "954a94146449bcdba142105e600f0c85c705a630676faed3b3b98f8b954b61b3"
+     },
+     "x86_64-unknown-linux-gnu": {
+      "name": "elver-connector-open-meteo-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "5e9c076dca4c9f138d3a811eb4711b4b89442b986c598cbcd9f3cfef346dff4a"
+     }
+    }
+   },
+   {
     "version": "0.0.1",
     "tag": "open-meteo-v0.0.1",
     "protocol": {
