@@ -34,7 +34,7 @@ for program in "$bin"/elver-connector-*; do
 done
 [ "$($run elver:smoke --version)" = "$("$bin/elver" --version)" ] || { echo "smoke.sh: another version" >&2; exit 1; }
 # Without a directory of the host, and as the user of the image.
-[ "$name" != elver ] || $run "$image" init first.yaml >/dev/null
+[ "$name" != elver ] || $run "$image" init first.yaml --from postgres --to duckdb >/dev/null
 # shellcheck disable=SC2086 # words of a command
 WORK="$work/files" "$root/tools/smoke-load.sh" "$bin" \
     $run --interactive --user "$(id -u):$(id -g)" --volume "$work/files:/work" elver:smoke
