@@ -15,7 +15,7 @@ Needs cargo-llvm-cov (tools/get-cargo-llvm-cov.sh) and `rustup component add llv
   counters to a mapped file while it runs.
 - A line of core counts as run if the tests of core or of any connector ran it, since much of
   core/files and core/sdk is there for connectors only. A connector counts only its own src/.
-- A change of a connector asks for that connector. A change of core asks for core, and for two
+- A change of a connector asks for that connector. A change of core asks for core, and for the
   connectors that between them use most of what is there for connectors. The nightly run measures
   everything, so it is what notices a core that only the tests of some other connector covered.
 - Tests never count, neither as run nor as missing: core/testkit*, tests/ and what follows
@@ -36,8 +36,9 @@ RESULTS = os.path.join("target", "coverage")
 FLOOR = 90
 # The crates of core that connectors are built from.
 SHARED = "elver-avro,elver-cloud,elver-files,elver-lake,elver-protocol,elver-sdk,elver-web"
-# Those that run most of core, without a server. The shared code for files and web APIs is most of it.
-WITH_CORE = ("csv", "json", "rest")
+# Those that run most of core, without a server. Each uses a part of the shared code
+# for files, tables of a data lake and web APIs.
+WITH_CORE = ("avro", "csv", "delta", "json", "rest")
 # A change of how it is measured asks for everything.
 MEASURING = ("tools/coverage.py", "tools/service.py", "tools/get-cargo-llvm-cov.sh", ".github/workflows/ci.yml")
 SOURCE = re.compile(r"(core/(?!testkit)[^/]+|connectors/[^/]+)/src/.+\.rs")
