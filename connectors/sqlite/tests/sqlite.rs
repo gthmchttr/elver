@@ -1069,3 +1069,88 @@ fn a_filter_with_a_wrong_name_or_a_parameter_is_refused() {
     assert_eq!(bounds.max, Some(CursorValue::Date(19_724)));
     open(&filtered("id > 0"), "t", Some("at")).unwrap_err();
 }
+
+#[test]
+fn a_merge_does_not_duplicate_exact_decimal_text_keys() {
+    let files = Files::new();
+    let to = files.db(
+        "to.db",
+        "CREATE TABLE t (k NUMERIC_TEXT, v TEXT); INSERT INTO t VALUES ('1.50', 'mine');
+         CREATE TABLE empty (k NUMERIC_TEXT, v TEXT)",
+    );
+    let t = table("t", &[("k", T::NumericText), ("v", T::Text)], &["k"]);
+    let row = |k, v| vec![Cell::text(k), Cell::text(v)];
+    let refused = put(&files, &to, &t, WriteMode::Merge, &[row("1.5", "theirs")]).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::Schema, "{refused}");
+    assert_eq!(query(&to, "SELECT * FROM t"), ["1.50 | mine"]);
+    // The same value written two ways in one load is refused too.
+    let empty = table("empty", &[("k", T::NumericText), ("v", T::Text)], &["k"]);
+    let rows = [row("1.50", "a"), row("1.5", "b")];
+    let refused = put(&files, &to, &empty, WriteMode::Merge, &rows).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::BadData, "{refused}");
+    assert_eq!(query(&to, "SELECT count(*) FROM empty"), ["0"]);
+}
+
+#[test]
+fn a_replace_fails_if_a_trigger_keeps_rows_it_must_delete() {
+    let files = Files::new();
+    let to = files.db(
+        "to.db",
+        "CREATE TABLE t (id INTEGER, v TEXT); INSERT INTO t VALUES (1, 'old'), (2, 'old2');
+         CREATE TRIGGER keep_one BEFORE DELETE ON t WHEN old.id = 1
+         BEGIN SELECT RAISE(IGNORE); END",
+    );
+    let t = table("t", &[("id", T::Int64), ("v", T::Text)], &[]);
+    let rows = [vec![Cell::Int(3), Cell::text("new")]];
+    let refused = put(&files, &to, &t, WriteMode::Replace, &rows).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::BadData, "{refused}");
+    assert_eq!(query(&to, "SELECT * FROM t"), ["1 | old", "2 | old2"]);
+}
+
+#[test]
+fn sniffing_an_undeclared_column_only_looks_at_rows_a_filter_leaves() {
+    let files = Files::new();
+    let path = files.db(
+        "a.db",
+        "CREATE TABLE t (id INTEGER, v, keep INTEGER); INSERT INTO t VALUES (1, 10, 1), (2, 'x', 0)",
+    );
+    let source = connector_with(Role::Source, json!({ "path": path, "where": "keep = 1" }));
+    open(&source, "t", None).unwrap();
+    let plan = plan(&source, spec(1)).unwrap();
+    assert_eq!(types_of(&plan), [T::Int64, T::Int64, T::Int64]);
+    let (rows, rejected) = read(&source, &plan).unwrap();
+    assert_eq!((rows.len(), rejected), (1, 0));
+}
+
+#[test]
+fn a_generated_column_cannot_be_loaded() {
+    let files = Files::new();
+    let to = files.db("to.db", "CREATE TABLE t (id INTEGER, g INTEGER AS (id + 1) STORED)");
+    let t = table("t", &[("id", T::Int64), ("g", T::Int64)], &[]);
+    let rows = [vec![Cell::Int(1), Cell::Int(2)]];
+    for mode in [WriteMode::Append, WriteMode::Replace] {
+        let refused = put(&files, &to, &t, mode, &rows).unwrap_err();
+        assert_eq!(refused.class, ErrorClass::Schema, "{mode:?}: {refused}");
+        assert!(refused.message.contains("generated"), "{refused}");
+    }
+    assert_eq!(query(&to, "SELECT count(*) FROM t"), ["0"]);
+    // Leaving it out works, and the table computes it.
+    let plain = table("t", &[("id", T::Int64)], &[]);
+    put(&files, &to, &plain, WriteMode::Append, &[vec![Cell::Int(1)]]).unwrap();
+    assert_eq!(query(&to, "SELECT * FROM t"), ["1 | 2"]);
+}
+
+#[test]
+fn an_empty_undeclared_column_has_no_type_to_guess() {
+    let files = Files::new();
+    let path = files.db("a.db", "CREATE TABLE t (v)");
+    let source = connector(Role::Source, &path);
+    let refused = open(&source, "t", None).unwrap_err();
+    assert_eq!(refused.class, ErrorClass::Schema, "{refused}");
+    assert!(refused.message.contains("types"), "{refused}");
+    // Saying the type makes it readable, empty or not.
+    let typed = connector_with(Role::Source, json!({ "path": path, "types": { "v": "text" } }));
+    open(&typed, "t", None).unwrap();
+    let plan = plan(&typed, spec(1)).unwrap();
+    assert_eq!(types_of(&plan), [T::Text]);
+}

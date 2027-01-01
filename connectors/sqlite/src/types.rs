@@ -327,6 +327,17 @@ pub fn canonical(value: ValueRef, ty: &T) -> Sql {
                 (utc || offset.is_none()).then_some(())?;
                 write_timestamp(&mut out, micros, utc).then_some(())?;
             }
+            T::NumericText => {
+                let (negative, whole, fraction) = parts(text)?;
+                if negative {
+                    out.push('-');
+                }
+                out.push_str(if whole.is_empty() { "0" } else { whole });
+                if !fraction.is_empty() {
+                    out.push('.');
+                    out.push_str(fraction);
+                }
+            }
             T::Uuid => out = text.to_ascii_lowercase(),
             _ => return None,
         }

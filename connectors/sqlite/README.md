@@ -51,7 +51,7 @@ SQLite's types belong to values, not columns, so the declared type of a column d
 
 A value that does not fit is a bad row. It fails the run unless you allow rejected rows, and is never converted or cut.
 
-A column with no declared type, `ANY`, or a name not listed (such as `STRING` or `INTERVAL`) takes its type from all the values it holds: integers, reals, or bytes if it holds nothing else; decimal text for reals mixed with integers too large for a float; otherwise text. This scans the column when the read is planned.
+A column with no declared type, `ANY`, or a name not listed (such as `STRING` or `INTERVAL`) takes its type from all the values it holds: integers, reals, or bytes if it holds nothing else; decimal text for reals mixed with integers too large for a float; otherwise text. This scans the column when the read is planned, over only the rows a `where` leaves. An undeclared column of a table with no rows is refused, since its type is not known; give it one with `types`.
 
 A real is the number SQLite stored. `DECIMAL(10,2)` accepts the real 0.1, but not the result of `0.1 + 0.2`, and a long number that SQLite itself turned into a real has already lost digits. A `REAL` column holding large integers holds them only as closely as a float does.
 
@@ -95,7 +95,8 @@ What SQLite cannot hold is refused: NaN (it would become null), and dates outsid
 
 - Indexes, constraints, defaults, collations, your own types and your own extra columns are kept.
 - A column whose declared type would change incoming values (a `DECIMAL` or `NUMERIC` column and a number with more than 15 digits, a `STRING` column and the text `0123`) refuses them. Declare it `TEXT`.
-- Nothing is skipped or replaced silently: `ON CONFLICT IGNORE` and `REPLACE` clauses are overridden with an error, and a trigger that drops appended or replaced rows fails the load. In a merge, a trigger with `RAISE(IGNORE)` has its say.
+- Nothing is skipped or replaced silently: `ON CONFLICT IGNORE` and `REPLACE` clauses are overridden with an error, and a trigger that drops appended or replaced rows, or keeps rows a replace must delete, fails the load. In a merge, a trigger with `RAISE(IGNORE)` has its say.
+- A generated column cannot be loaded; leave it out of the load and the table computes it.
 - Triggers fire as for any insert, update and delete. A replace deletes all rows and inserts the new ones, so delete and insert triggers both fire.
 - Foreign keys are never cascaded. A load that would leave more rows pointing to nothing than before is refused.
 - Views keep working after a replace.

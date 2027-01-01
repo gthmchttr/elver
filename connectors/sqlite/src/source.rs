@@ -222,22 +222,54 @@ impl SqliteSource {
             let nullable = kind == "view" || !(alias || text(row, 2) == "1");
             columns.push(Column { name: column, declared, ty, form, nullable });
         }
+        let filter = self.filters.of(&id(name))?.clone();
+        if let Some(filter) = &filter {
+            check(connection, name, filter)?;
+        }
         let names: Vec<&str> = unknown.iter().map(|&i| columns[i].name.as_str()).collect();
-        let types = sniff(connection, name, &names)?;
+        let types = sniff(connection, name, &names, filter.as_ref())?;
+        // A table with no rows at all gives no evidence for an undeclared column:
+        // guessing text now would make a later load of numbers fail against a
+        // target made from the guess. Rows that are all null still guess text.
+        let empty = types.iter().any(Option::is_none) && {
+            let narrowed =
+                filter.as_ref().map_or_else(String::new, |f| format!(" WHERE {}", f.sql()));
+            let sql = format!("SELECT EXISTS (SELECT 1 FROM {}{narrowed})", quote(name));
+            db::query(connection, &sql, &[])?.first().is_some_and(|r| r[0].as_deref() == Some("0"))
+        };
         for (i, ty) in unknown.into_iter().zip(types) {
-            columns[i].ty = ty;
+            columns[i].ty = match ty {
+                Some(ty) => ty,
+                None if empty => {
+                    let why = format!(
+                        "column {:?} of {} has no declared type and the table has no rows, \
+                         so its type is not known; give it one, as in types: {{{}: text}}",
+                        columns[i].name,
+                        quote(name),
+                        columns[i].name
+                    );
+                    return Err(Error::new(ErrorClass::Schema, why));
+                }
+                None => T::Text,
+            };
         }
 
         let taken = |n: &str| columns.iter().any(|c| c.name.eq_ignore_ascii_case(n));
         let rowid = ["rowid", "_rowid_", "oid"].into_iter().find(|n| !taken(n));
         let (name, rowid) = (name.clone(), rowid.filter(|_| has_rowid));
-        let filter = self.filters.of(&id(&name))?.clone();
         Ok(Relation { name, columns, key, rowid, filter })
     }
 }
 
 /// The types of columns whose declaration says nothing, from the values they hold.
-pub fn sniff(connection: &Connection, table: &str, columns: &[&str]) -> Result<Vec<T>> {
+/// Only rows a filter leaves count, as those are the rows that will be read.
+/// `None` for a column with no value that is not null.
+pub fn sniff(
+    connection: &Connection,
+    table: &str,
+    columns: &[&str],
+    filter: Option<&Where>,
+) -> Result<Vec<Option<T>>> {
     let mut types = vec![];
     for some in columns.chunks(SNIFFED_TOGETHER) {
         let looks: Vec<String> = some
@@ -252,17 +284,19 @@ pub fn sniff(connection: &Connection, table: &str, columns: &[&str]) -> Result<V
                 )
             })
             .collect();
-        let sql = format!("SELECT {} FROM {}", looks.join(", "), quote(table));
+        let narrowed = filter.map_or_else(String::new, |f| format!(" WHERE {}", f.sql()));
+        let sql = format!("SELECT {} FROM {}{narrowed}", looks.join(", "), quote(table));
         let found = db::query(connection, &sql, &[])?.into_iter().next().unwrap_or_default();
         // Text mixed with anything stays text, and what is not text is then a bad row.
         types.extend(found.into_iter().map(|bits| {
             match bits.and_then(|b| b.parse::<u8>().ok()).unwrap_or(0) {
-                1 | 17 => T::Int64,
-                2 | 3 => T::Float64,
+                0 => None,
+                1 | 17 => Some(T::Int64),
+                2 | 3 => Some(T::Float64),
                 // Integers that would lose digits next to fractions.
-                18 | 19 => T::NumericText,
-                8 => T::Binary,
-                _ => T::Text,
+                18 | 19 => Some(T::NumericText),
+                8 => Some(T::Binary),
+                _ => Some(T::Text),
             }
         }));
     }
