@@ -189,7 +189,10 @@ impl Client {
         }
         let path = url.path().trim_end_matches('/').to_owned();
         url.set_path(&path);
-        let (headers, query) = login(api.login.as_ref())?;
+        // The login belongs to the server of `url`; a stream or registry address
+        // on another server gets none of it.
+        let own = Url::parse(&api.url).is_ok_and(|own| server(&own) == server(&url));
+        let (headers, query) = login(api.login.as_ref().filter(|_| own))?;
         tls();
         // Redirects are followed by us, as the library would take the login along.
         let http = Http::builder()
@@ -206,7 +209,7 @@ impl Client {
             key: String::new(),
             query: None,
         };
-        let hint = match api.login {
+        let hint = match api.login.as_ref().filter(|_| own) {
             Some(_) => {
                 "it does not accept the login in the settings, or the login may not see this"
             }
@@ -256,6 +259,21 @@ mod tests {
         {
             assert_eq!(base64(text.into()), code);
         }
+    }
+
+    #[test]
+    fn a_login_only_goes_to_the_server_of_the_url() {
+        let api: Api = serde_json::from_value(serde_json::json!({
+            "url": "https://api.example.com/v1",
+            "login": {"bearer": "SECRET"},
+            "streams": {},
+        }))
+        .unwrap();
+        let own = Client::new(&api, "https://api.example.com/v1").unwrap();
+        assert!(own.inner.headers.contains_key(header::AUTHORIZATION));
+        let other = Client::new(&api, "https://elsewhere.example.com/v1").unwrap();
+        assert!(!other.inner.headers.contains_key(header::AUTHORIZATION));
+        assert!(other.inner.query.is_empty());
     }
 
     #[test]

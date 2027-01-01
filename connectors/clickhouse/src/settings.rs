@@ -58,7 +58,10 @@ impl Settings {
                     _ => Ok(false),
                 }
             })?;
-            let chosen = !config["sslmode"].is_null() || url.contains("sslmode=");
+            let in_query = url
+                .split_once('?')
+                .is_some_and(|(_, q)| q.split('&').any(|p| p.starts_with("sslmode=")));
+            let chosen = !config["sslmode"].is_null() || in_query;
             // Naming an authority already asks for more than `https://` does.
             if let Some(tls) = wanted.filter(|_| !chosen && server.tls == Tls::Prefer) {
                 server.tls = match (tls, &server.root_cert) {
@@ -125,6 +128,9 @@ mod tests {
         assert_eq!(tls(json!({"url": "clickhouse://h/d?secure=0"})), Tls::Disable);
         assert_eq!(tls(json!({"url": "https://h", "sslrootcert": "ca.pem"})), Tls::VerifyCa);
         assert_eq!(tls(json!({"url": "https://h", "sslrootcert": "system"})), Tls::VerifyFull);
+        // A password that merely contains the text is not a setting.
+        assert_eq!(tls(json!({"url": "https://u:sslmode=@h/d"})), Tls::Require);
+        assert_eq!(tls(json!({"url": "https://u:p@h/sslmode=/d"})), Tls::Require);
     }
 
     #[test]

@@ -427,6 +427,18 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
+fn random() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    // SplitMix64 of the time, the process and a counter.
+    let mut z =
+        now ^ (u64::from(std::process::id()) << 32) ^ NEXT.fetch_add(0x9e37_79b9_7f4a_7c15, SeqCst);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Fails if nothing can be written at a path, of which not even the folder needs to be there.
 pub fn can_write(target: &Path) -> Result<()> {
     let mut folder = parent(target);
@@ -436,10 +448,19 @@ pub fn can_write(target: &Path) -> Result<()> {
     if !folder.is_dir() {
         return Err(Error::config(format!("{} is not a folder", folder.display())));
     }
-    let probe = folder.join(format!("{HOME}-check-{}", std::process::id()));
-    File::create(&probe)
-        .map_err(|e| Error::config(format!("cannot write to {}: {e}", folder.display())))?;
-    remove(&probe)
+    // A name nobody can plant in advance, and never an existing file: creating
+    // it must not truncate or delete what someone else put there.
+    for _ in 0..16 {
+        let probe = folder.join(format!("{HOME}-check-{}-{:016x}", std::process::id(), random()));
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(_) => return remove(&probe),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Error::config(format!("cannot write to {}: {e}", folder.display())))
+            }
+        }
+    }
+    Err(Error::config(format!("cannot write to {}: every probe name was taken", folder.display())))
 }
 
 impl<F: Format> elver_sdk::Sink for Files<F> {
@@ -1116,5 +1137,17 @@ mod tests {
 
         prune(&new, &[new.join("a=1/both")]).unwrap();
         assert!(new.join("a=1/both").exists() && !new.join("a=1/deep").exists());
+    }
+
+    #[test]
+    fn checking_a_target_deletes_nothing_that_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let planted = dir.path().join(format!("{HOME}-check-{}", std::process::id()));
+        fs::write(&planted, "important").unwrap();
+        can_write(&dir.path().join("orders")).unwrap();
+        assert_eq!(fs::read_to_string(&planted).unwrap(), "important");
+        // And nothing of the probe is left behind.
+        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1);
     }
 }

@@ -224,7 +224,7 @@ impl Run {
             (Ok(()) | Err(None), Err(e)) => (ErrorClass::CommitUnknown, format!("was lost: {e}")),
             (Err(Some(Fault { class, why })), _) => (class, why),
         };
-        let said = tail.shown(&self.env);
+        let said = tail.shown(&self.env, &self.program[1..]);
         let said = if said.is_empty() { said } else { format!(". It said:\n{said}") };
         Err(Fault { class, why: format!("{} {why}{said}", self.name()) })
     }
@@ -377,12 +377,18 @@ impl Tail {
     }
 
     /// Secrets go first: one that is cut in two would not be found.
-    fn shown(&self, env: &[(String, String)]) -> String {
+    fn shown(&self, env: &[(String, String)], arguments: &[String]) -> String {
         let mut secrets: Vec<&str> = vec![];
         for (_, value) in env {
             secrets.push(value);
             // A program may repeat one line of a key.
             secrets.extend(value.lines().map(str::trim));
+        }
+        // Arguments may be a login too, whole or after `--token=` or `Bearer `.
+        for argument in arguments {
+            secrets.push(argument);
+            secrets.extend(argument.split_once('=').map(|(_, value)| value));
+            secrets.extend(argument.split_once(' ').map(|(_, value)| value.trim()));
         }
         // Shorter ones are switches, like DEBUG=1.
         secrets.retain(|s| s.len() > 2 && !["true", "false"].contains(s));
@@ -521,12 +527,16 @@ mod tests {
         tail.add(b"key abcdef, abc, one\ntwo");
         let secret = |v: &str| (String::from("X"), String::from(v));
         let shown =
-            tail.shown(&[secret("abc"), secret("abcdef"), secret("one\ntwo\n"), secret("")]);
+            tail.shown(&[secret("abc"), secret("abcdef"), secret("one\ntwo\n"), secret("")], &[]);
         assert!(shown.starts_with("... line ") && shown.len() < 2100, "{shown}");
         assert!(shown.ends_with("line 99999\nkey ***, ***, ***\n***"), "{shown}");
         let mut tail = Tail::default();
+        tail.add(b"token SECRETARG123 and --token=SECRETARG123 and Bearer SECRETARG123");
+        let shown = tail.shown(&[], &["--token=SECRETARG123".into(), "Bearer SECRETARG123".into()]);
+        assert!(!shown.contains("SECRETARG123"), "{shown}");
+        let mut tail = Tail::default();
         tail.add("ä".repeat(3000).as_bytes());
-        assert!(tail.shown(&[]).ends_with('ä'));
+        assert!(tail.shown(&[], &[]).ends_with('ä'));
     }
 
     #[test]
