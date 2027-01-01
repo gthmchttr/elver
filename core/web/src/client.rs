@@ -191,7 +191,9 @@ impl Client {
         url.set_path(&path);
         // The login belongs to the server of `url`; a stream or registry address
         // on another server gets none of it.
-        let own = Url::parse(&api.url).is_ok_and(|own| server(&own) == server(&url));
+        let own = std::iter::once(&api.url)
+            .chain(&api.login_also)
+            .any(|own| Url::parse(own).is_ok_and(|own| server(&own) == server(&url)));
         let (headers, query) = login(api.login.as_ref().filter(|_| own))?;
         tls();
         // Redirects are followed by us, as the library would take the login along.
@@ -274,6 +276,16 @@ mod tests {
         let other = Client::new(&api, "https://elsewhere.example.com/v1").unwrap();
         assert!(!other.inner.headers.contains_key(header::AUTHORIZATION));
         assert!(other.inner.query.is_empty());
+        // An API on two servers says so, and only those two get the login.
+        let api: Api = serde_json::from_value(serde_json::json!({
+            "url": "https://api.example.com/v1",
+            "login": {"bearer": "SECRET"},
+            "login_also": ["https://archive.example.com/v1"],
+            "streams": {},
+        }))
+        .unwrap();
+        let archive = Client::new(&api, "https://archive.example.com/v1").unwrap();
+        assert!(archive.inner.headers.contains_key(header::AUTHORIZATION));
     }
 
     #[test]

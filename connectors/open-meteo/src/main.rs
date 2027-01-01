@@ -113,6 +113,9 @@ fn describe(config: &Value) -> Result<Value> {
     if let Some(key) = config["key"].as_str() {
         api = json!({"url": api["url"], "at_once": 4, "login": {"header": {"X-Api-Key": key}}});
     }
+    // The key belongs on both servers, forecast and archive alike.
+    let urls: Vec<_> = streams.values().filter_map(|s| s["url"].as_str()).collect();
+    api["login_also"] = json!(urls);
     api["streams"] = streams.into();
     Ok(api)
 }

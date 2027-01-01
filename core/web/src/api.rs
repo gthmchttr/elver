@@ -19,6 +19,11 @@ pub struct Api {
     pub url: String,
     #[serde(default)]
     pub login: Option<Login>,
+    /// Other addresses whose server may have the login too, for an API that
+    /// lives on more than one server. Named connectors set this; a stream
+    /// address alone never earns the login.
+    #[serde(default)]
+    pub login_also: Vec<String>,
     /// Most requests in a time, like `60/min`.
     #[serde(default, deserialize_with = "rate")]
     pub limit: Duration,
